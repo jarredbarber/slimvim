@@ -2,8 +2,16 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#16181d" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="slimvim" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
     <title>slimvim</title>
     <style>
       :root {
@@ -108,6 +116,174 @@
       .banner--recovery {
         background: rgba(246, 193, 119, 0.12);
         color: var(--text);
+      }
+      .banner--external {
+        background: rgba(246, 193, 119, 0.14);
+        color: var(--text);
+      }
+      .banner--notice {
+        background: rgba(243, 139, 168, 0.16);
+        color: var(--text);
+      }
+      .conflict-modal-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 40;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        background: rgba(12, 14, 18, 0.78);
+        backdrop-filter: blur(4px);
+      }
+      .conflict-modal-backdrop[hidden] {
+        display: none;
+      }
+      .conflict-modal {
+        width: min(720px, 100%);
+        max-height: min(86vh, 680px);
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        padding: 16px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+      }
+      .conflict-modal-header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .conflict-modal-title-wrap {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .conflict-modal-title {
+        margin: 0;
+        font-size: 16px;
+        color: var(--accent);
+      }
+      .conflict-modal-uri {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--muted);
+        word-break: break-all;
+      }
+      .conflict-modal-status {
+        margin: 0;
+        font-size: 13px;
+        color: var(--text);
+      }
+      .conflict-modal-error {
+        padding: 8px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--danger);
+        background: rgba(243, 139, 168, 0.14);
+        color: var(--danger);
+        font-size: 12px;
+      }
+      .conflict-modal-error[hidden],
+      .conflict-diff-section[hidden] {
+        display: none;
+      }
+      .conflict-diff-section {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: var(--bg);
+        overflow: hidden;
+      }
+      .conflict-diff-summary {
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--border);
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .conflict-diff-body {
+        overflow: auto;
+        max-height: 280px;
+        padding: 6px 0;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        line-height: 1.4;
+      }
+      .conflict-diff-line {
+        display: flex;
+        gap: 8px;
+        padding: 1px 10px;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .conflict-diff-line--local_only {
+        background: rgba(243, 139, 168, 0.14);
+        color: var(--danger);
+      }
+      .conflict-diff-line--remote_only {
+        background: rgba(166, 227, 161, 0.14);
+        color: var(--success);
+      }
+      .conflict-diff-gutter {
+        flex: 0 0 auto;
+        color: var(--muted);
+        user-select: none;
+      }
+      .conflict-diff-text {
+        flex: 1 1 auto;
+        min-width: 0;
+      }
+      .conflict-modal-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .conflict-save-as-form {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+      }
+      .conflict-save-as-input {
+        flex: 1 1 auto;
+        min-width: 0;
+        height: 32px;
+        padding: 0 10px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--font-mono);
+        font-size: 12px;
+      }
+      .conflict-btn {
+        height: 32px;
+        padding: 0 12px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--text);
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .conflict-btn:hover:not(:disabled) {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .conflict-btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+      .conflict-btn--accent {
+        border-color: var(--accent);
+        color: var(--accent);
       }
       .banner-actions {
         display: flex;
@@ -252,6 +428,21 @@
         <div class="banner-actions">
           <button id="discard-wal-btn" class="banner-btn" type="button">Discard</button>
           <button id="dismiss-recovery-btn" class="banner-btn" type="button">Dismiss</button>
+        </div>
+      </div>
+      <div id="external-banner" class="banner banner--external" role="status" hidden>
+        <span id="external-banner-text">File modified on disk.</span>
+        <div class="banner-actions">
+          <button id="external-diff-btn" class="banner-btn" type="button">Diff</button>
+          <button id="external-adopt-btn" class="banner-btn" type="button">Adopt Remote</button>
+          <button id="external-keep-btn" class="banner-btn" type="button">Keep Local</button>
+          <button id="external-dismiss-btn" class="banner-btn" type="button">Dismiss</button>
+        </div>
+      </div>
+      <div id="notice-banner" class="banner banner--notice" role="alert" hidden>
+        <span id="notice-banner-text"></span>
+        <div class="banner-actions">
+          <button id="notice-dismiss-btn" class="banner-btn" type="button">Dismiss</button>
         </div>
       </div>
       <main class="canvas-wrap">

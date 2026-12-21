@@ -5,6 +5,7 @@
 
 pub mod clipboard;
 pub mod config;
+pub mod conflict;
 pub mod context;
 pub mod fuzzy;
 pub mod host;
@@ -19,6 +20,11 @@ pub use clipboard::ClipboardPlugin;
 pub use config::{
     ConfigCache, ConfigError, MemoryConfigCache, parse_config_auto, parse_config_json,
     parse_config_or_default, parse_config_toml, validate_config,
+};
+pub use conflict::{
+    ConflictHandle, ConflictModalState, ConflictPlugin, ConflictSnapshot, ConflictSource,
+    DiffLine, DiffLineKind, DiffSummary, ErrorNotice, ExternalChangeFlag, ExternalChangeKind,
+    compute_line_diff,
 };
 pub use context::{
     OverlayItem, OverlayKind, OverlaySpec, PluginContext, ViewAction,

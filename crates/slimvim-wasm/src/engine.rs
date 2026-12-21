@@ -9,8 +9,10 @@ use slimvim_core::{
     clamp_byte_to_char_boundary, diff_utf8_strings, line_content_col_utf16_to_utf8_byte,
     rope_line_content_byte_len,
 };
-use slimvim_plugins::ResolvedTheme;
-use slimvim_protocol::{BaseRevision, ThemeTokens, Uri, UriError};
+use slimvim_plugins::{
+    ConflictHandle, ConflictPlugin, HostBootstrap, HostError, PluginDispatch, ResolvedTheme,
+};
+use slimvim_protocol::{BaseRevision, SystemResponseEnvelope, ThemeTokens, Uri, UriError};
 use slimvim_render::RenderError;
 use slimvim_render::atlas::GlyphAtlas;
 use slimvim_render::frame::{
@@ -29,6 +31,8 @@ pub enum EngineError {
     Render(#[from] RenderError),
     #[error(transparent)]
     Core(#[from] CoreError),
+    #[error(transparent)]
+    Host(#[from] HostError),
     #[error(transparent)]
     Wal(#[from] WalError),
     #[error(transparent)]
@@ -89,9 +93,10 @@ pub struct DomTouchSnapshot {
     pub selections: Vec<DomTouchSelectionUtf16>,
 }
 
-/// Pure-Rust synchronous editor engine combining `Workspace`, `GlyphAtlas`, and `RenderFrame`.
+/// Pure-Rust synchronous editor engine combining `HostBootstrap`, `GlyphAtlas`, and `RenderFrame`.
 pub struct EditorEngine {
-    workspace: Workspace,
+    host: HostBootstrap,
+    conflict: ConflictHandle,
     atlas: GlyphAtlas,
     frame: RenderFrame,
     theme: ThemeTokens,
@@ -113,8 +118,13 @@ impl EditorEngine {
         dpr: f32,
     ) -> Result<Self, EngineError> {
         let atlas = GlyphAtlas::new(primary_font, fallback_font, font_size_css, line_height, dpr)?;
+        let mut host = HostBootstrap::new(Workspace::new());
+        let conflict_plugin = ConflictPlugin::new();
+        let conflict = conflict_plugin.handle();
+        host.register_plugin(Box::new(conflict_plugin), 0)?;
         let mut engine = Self {
-            workspace: Workspace::new(),
+            host,
+            conflict,
             atlas,
             frame: RenderFrame::default(),
             theme: ThemeTokens::default(),
@@ -134,7 +144,7 @@ impl EditorEngine {
         let changed = self.atlas.set_metrics(font_size_css, line_height, dpr);
         if changed {
             self.sync_active_viewport_dimensions();
-            if let Some(view_id) = self.workspace.active_view_id() {
+            if let Some(view_id) = self.host.workspace().active_view_id() {
                 self.ensure_cursor_visible(view_id);
             }
             self.rebuild_frame();
@@ -149,7 +159,7 @@ impl EditorEngine {
             self.width_px = w;
             self.height_px = h;
             self.sync_active_viewport_dimensions();
-            if let Some(view_id) = self.workspace.active_view_id() {
+            if let Some(view_id) = self.host.workspace().active_view_id() {
                 self.ensure_cursor_visible(view_id);
             }
             self.rebuild_frame();
@@ -171,7 +181,9 @@ impl EditorEngine {
             let _ = language_id;
             None
         };
-        self.workspace.open_buffer(uri, text, base_revision, lang)?;
+        self.host
+            .workspace_mut()
+            .open_buffer(uri, text, base_revision, lang)?;
         self.sync_active_viewport_dimensions();
         self.rebuild_frame();
         Ok(())
@@ -185,13 +197,18 @@ impl EditorEngine {
         language_id: Option<&str>,
     ) -> Result<(), EngineError> {
         let uri = Uri::parse(uri_str)?;
-        self.workspace.replace_or_open_buffer(
+        self.host.workspace_mut().replace_or_open_buffer(
             uri.clone(),
             text,
             base_revision,
             BufferRevision(0),
             language_id,
         )?;
+        let _ = self.host.dispatch_command(
+            "conflict.dismiss_external",
+            &[uri.as_str().to_owned()],
+            0,
+        );
         if !self.read_only {
             self.pending_wal_ops.push_back(PendingWalOp {
                 meta: WalOpMeta {
@@ -217,15 +234,16 @@ impl EditorEngine {
 
     pub fn has_open_buffer(&self, uri_str: &str) -> Result<bool, EngineError> {
         let uri = Uri::parse(uri_str)?;
-        Ok(self.workspace.buffer_id_for_uri(&uri).is_some())
+        Ok(self.host.workspace().buffer_id_for_uri(&uri).is_some())
     }
 
     pub fn is_buffer_dirty(&self, uri_str: &str) -> Result<bool, EngineError> {
         let uri = Uri::parse(uri_str)?;
         Ok(self
-            .workspace
+            .host
+            .workspace()
             .buffer_id_for_uri(&uri)
-            .and_then(|id| self.workspace.buffer(id))
+            .and_then(|id| self.host.workspace().buffer(id))
             .is_some_and(Buffer::is_dirty))
     }
 
@@ -245,14 +263,14 @@ impl EditorEngine {
     }
 
     pub fn replay_wal_bytes(&mut self, bytes: &[u8]) -> Result<WalReplayReport, EngineError> {
-        let report = core_replay_wal_bytes(&mut self.workspace, bytes)?;
+        let report = core_replay_wal_bytes(self.host.workspace_mut(), bytes)?;
         self.next_wal_seq = self
             .next_wal_seq
             .max((report.applied_tx_count as u64).saturating_add(1));
         self.pending_wal_ops.clear();
         self.last_wal_frame.clear();
         self.sync_active_viewport_dimensions();
-        if let Some(view_id) = self.workspace.active_view_id() {
+        if let Some(view_id) = self.host.workspace().active_view_id() {
             self.ensure_cursor_visible(view_id);
         }
         self.rebuild_frame();
@@ -265,6 +283,74 @@ impl EditorEngine {
         Ok(())
     }
 
+    pub fn handle_system_response_json(&mut self, envelope_json: &str) -> Result<bool, EngineError> {
+        let envelope: SystemResponseEnvelope = serde_json::from_str(envelope_json)?;
+        let prev_uri = self.active_uri();
+        let prev_snapshot = self.conflict.snapshot();
+        let report = self.host.handle_system_response(envelope, 0)?;
+        self.drain_conflict_wal_clears();
+        let next_uri = self.active_uri();
+        let next_snapshot = self.conflict.snapshot();
+        let workspace_changed = !report.transactions.is_empty() || prev_uri != next_uri;
+        if workspace_changed {
+            self.sync_active_viewport_dimensions();
+            if let Some(view_id) = self.host.workspace().active_view_id() {
+                self.ensure_cursor_visible(view_id);
+            }
+            self.rebuild_frame();
+        }
+        Ok(workspace_changed || prev_snapshot != next_snapshot)
+    }
+
+    pub fn take_outbound_requests_json(&mut self) -> Result<String, EngineError> {
+        let reqs = self.host.drain_system_requests();
+        Ok(serde_json::to_string(&reqs)?)
+    }
+
+    pub fn dispatch_conflict_command(
+        &mut self,
+        command: &str,
+        args: &[String],
+    ) -> Result<bool, EngineError> {
+        let prev_uri = self.active_uri();
+        let prev_snapshot = self.conflict.snapshot();
+        let report = self.host.dispatch_command(command, args, 0)?;
+        self.drain_conflict_wal_clears();
+        let next_uri = self.active_uri();
+        let next_snapshot = self.conflict.snapshot();
+        let workspace_changed = !report.transactions.is_empty() || prev_uri != next_uri;
+        if workspace_changed {
+            self.sync_active_viewport_dimensions();
+            if let Some(view_id) = self.host.workspace().active_view_id() {
+                self.ensure_cursor_visible(view_id);
+            }
+            self.rebuild_frame();
+        }
+        Ok(report.dispatch != PluginDispatch::Pass
+            || workspace_changed
+            || prev_snapshot != next_snapshot)
+    }
+
+    pub fn conflict_snapshot_json(&self) -> Result<String, EngineError> {
+        Ok(serde_json::to_string(&self.conflict.snapshot())?)
+    }
+
+    fn drain_conflict_wal_clears(&mut self) {
+        let uris = self.conflict.take_wal_clear_uris();
+        if self.read_only {
+            return;
+        }
+        for uri in uris {
+            self.pending_wal_ops.push_back(PendingWalOp {
+                meta: WalOpMeta {
+                    kind: "clear",
+                    uri: uri.as_str().to_owned(),
+                },
+                frame_bytes: Vec::new(),
+            });
+        }
+    }
+
     pub fn apply_edit_intent_json(&mut self, intent_json: &str) -> Result<bool, EngineError> {
         let intent: EditIntent = serde_json::from_str(intent_json)?;
         self.apply_edit_intent(intent)
@@ -275,10 +361,10 @@ impl EditorEngine {
             return Ok(false);
         }
 
-        let Some(view_id) = self.workspace.active_view_id() else {
+        let Some(view_id) = self.host.workspace().active_view_id() else {
             return Ok(false);
         };
-        let Some(view) = self.workspace.view(view_id) else {
+        let Some(view) = self.host.workspace().view(view_id) else {
             return Ok(false);
         };
         let buffer_id = view.buffer_id;
@@ -366,24 +452,25 @@ impl EditorEngine {
     pub fn set_touch_viewport_rows(&mut self, height_rows: Option<usize>, keep_cursor_visible: bool) {
         self.touch_viewport_rows = height_rows.map(|r| r.max(1));
         self.sync_active_viewport_dimensions();
-        if keep_cursor_visible && let Some(view_id) = self.workspace.active_view_id() {
+        if keep_cursor_visible && let Some(view_id) = self.host.workspace().active_view_id() {
             self.ensure_cursor_visible(view_id);
         }
         self.rebuild_frame();
     }
 
     pub fn set_scroll_line(&mut self, scroll_line: usize) {
-        let Some(view_id) = self.workspace.active_view_id() else {
+        let Some(view_id) = self.host.workspace().active_view_id() else {
             return;
         };
         let total_lines = self
-            .workspace
+            .host
+            .workspace()
             .view(view_id)
-            .and_then(|v| self.workspace.buffer(v.buffer_id))
+            .and_then(|v| self.host.workspace().buffer(v.buffer_id))
             .map_or(1, Buffer::len_lines)
             .max(1);
         let clamped = scroll_line.min(total_lines.saturating_sub(1));
-        if let Some(view) = self.workspace.view_mut(view_id) {
+        if let Some(view) = self.host.workspace_mut().view_mut(view_id) {
             view.viewport.scroll_line = clamped;
         }
         self.rebuild_frame();
@@ -396,10 +483,10 @@ impl EditorEngine {
         head_line: usize,
         head_col_utf16: usize,
     ) -> Result<bool, EngineError> {
-        let Some(view) = self.workspace.active_view() else {
+        let Some(view) = self.host.workspace().active_view() else {
             return Ok(false);
         };
-        let Some(buf) = self.workspace.buffer(view.buffer_id) else {
+        let Some(buf) = self.host.workspace().buffer(view.buffer_id) else {
             return Ok(false);
         };
         let rope = buf.rope();
@@ -418,10 +505,10 @@ impl EditorEngine {
         new_block_text: &str,
         is_composition_commit: bool,
     ) -> Result<bool, EngineError> {
-        let Some(view) = self.workspace.active_view() else {
+        let Some(view) = self.host.workspace().active_view() else {
             return Ok(false);
         };
-        let Some(buf) = self.workspace.buffer(view.buffer_id) else {
+        let Some(buf) = self.host.workspace().buffer(view.buffer_id) else {
             return Ok(false);
         };
         let total_lines = buf.len_lines();
@@ -479,8 +566,8 @@ impl EditorEngine {
 
     #[must_use]
     pub fn dom_touch_snapshot(&self) -> Option<DomTouchSnapshot> {
-        let view = self.workspace.active_view()?;
-        let buf = self.workspace.buffer(view.buffer_id)?;
+        let view = self.host.workspace().active_view()?;
+        let buf = self.host.workspace().buffer(view.buffer_id)?;
         let rope = buf.rope();
 
         let projection = view.project_viewport(buf);
@@ -573,36 +660,40 @@ impl EditorEngine {
 
     #[must_use]
     pub fn utf8_byte_to_utf16(&self, byte_offset: usize) -> usize {
-        self.workspace
+        self.host
+            .workspace()
             .active_view()
-            .and_then(|v| self.workspace.buffer(v.buffer_id))
+            .and_then(|v| self.host.workspace().buffer(v.buffer_id))
             .map_or(0, |b| b.utf8_byte_to_utf16(byte_offset))
     }
 
     #[must_use]
     pub fn utf16_to_utf8_byte(&self, utf16_offset: usize) -> usize {
-        self.workspace
+        self.host
+            .workspace()
             .active_view()
-            .and_then(|v| self.workspace.buffer(v.buffer_id))
+            .and_then(|v| self.host.workspace().buffer(v.buffer_id))
             .map_or(0, |b| b.utf16_to_utf8_byte(utf16_offset))
     }
 
     #[must_use]
     pub fn undo_node_count(&self) -> usize {
-        self.workspace
+        self.host
+            .workspace()
             .active_view()
-            .and_then(|v| self.workspace.buffer(v.buffer_id))
+            .and_then(|v| self.host.workspace().buffer(v.buffer_id))
             .map_or(0, |b| b.undo_tree().node_count())
     }
 
     pub fn mark_saved(&mut self, base_revision: Option<BaseRevision>) -> Result<(), EngineError> {
-        let Some(view) = self.workspace.active_view() else {
+        let Some(view) = self.host.workspace().active_view() else {
             return Err(EngineError::NoActiveDocument);
         };
         let buffer_id = view.buffer_id;
         let view_id = view.id;
         let uri_str = self
-            .workspace
+            .host
+            .workspace()
             .buffer(buffer_id)
             .map(|b| b.uri().as_str().to_owned());
         let tx = Transaction::builder(buffer_id)
@@ -612,7 +703,12 @@ impl EditorEngine {
             .mark_dirty(false)
             .base_revision(base_revision)
             .build();
-        self.workspace.apply_transaction(tx)?;
+        self.host.workspace_mut().apply_transaction(tx)?;
+        if let Some(ref uri) = uri_str {
+            let _ = self
+                .host
+                .dispatch_command("conflict.dismiss_external", std::slice::from_ref(uri), 0);
+        }
         if !self.read_only
             && let Some(uri) = uri_str
         {
@@ -627,7 +723,7 @@ impl EditorEngine {
 
     pub fn rebuild_frame(&mut self) {
         self.frame.rebuild(
-            &self.workspace,
+            self.host.workspace(),
             &self.theme,
             &mut self.atlas,
             self.width_px,
@@ -662,7 +758,7 @@ impl EditorEngine {
 
     #[must_use]
     pub fn active_viewport(&self) -> Option<slimvim_core::Viewport> {
-        self.workspace.active_view().map(|v| v.viewport)
+        self.host.workspace().active_view().map(|v| v.viewport)
     }
 
     #[must_use]
@@ -796,10 +892,11 @@ impl EditorEngine {
 
     #[must_use]
     pub fn active_text(&self) -> String {
-        let Some(view) = self.workspace.active_view() else {
+        let Some(view) = self.host.workspace().active_view() else {
             return String::new();
         };
-        self.workspace
+        self.host
+            .workspace()
             .buffer(view.buffer_id)
             .map(slimvim_core::Buffer::text)
             .unwrap_or_default()
@@ -807,24 +904,26 @@ impl EditorEngine {
 
     #[must_use]
     pub fn active_uri(&self) -> Option<String> {
-        let view = self.workspace.active_view()?;
-        let buf = self.workspace.buffer(view.buffer_id)?;
+        let view = self.host.workspace().active_view()?;
+        let buf = self.host.workspace().buffer(view.buffer_id)?;
         Some(buf.uri().as_str().to_owned())
     }
 
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.workspace
+        self.host
+            .workspace()
             .active_view()
-            .and_then(|v| self.workspace.buffer(v.buffer_id))
+            .and_then(|v| self.host.workspace().buffer(v.buffer_id))
             .is_some_and(slimvim_core::Buffer::is_dirty)
     }
 
     #[must_use]
     pub fn base_revision(&self) -> Option<BaseRevision> {
-        self.workspace
+        self.host
+            .workspace()
             .active_view()
-            .and_then(|v| self.workspace.buffer(v.buffer_id))
+            .and_then(|v| self.host.workspace().buffer(v.buffer_id))
             .and_then(|b| b.base_revision().cloned())
     }
 
@@ -834,10 +933,10 @@ impl EditorEngine {
         view_id: ViewId,
         text_intent: TextIntent,
     ) -> Result<IntentOutcome, EngineError> {
-        let Some(buf) = self.workspace.buffer(buffer_id) else {
+        let Some(buf) = self.host.workspace().buffer(buffer_id) else {
             return Ok(IntentOutcome::no_change());
         };
-        let Some(view) = self.workspace.view(view_id) else {
+        let Some(view) = self.host.workspace().view(view_id) else {
             return Ok(IntentOutcome::no_change());
         };
         let primary = view.selections().primary();
@@ -964,19 +1063,19 @@ impl EditorEngine {
             mark_dirty: tx.mark_dirty,
             base_revision_update: tx.base_revision_update.clone(),
         };
-        let receipt = self.workspace.apply_transaction(tx)?;
+        let receipt = self.host.workspace_mut().apply_transaction(tx)?;
         Ok(IntentOutcome::changed(receipt, wal_kind))
     }
 
     fn apply_undo_with_wal(&mut self, view_id: ViewId) -> Result<IntentOutcome, EngineError> {
-        let Some(receipt) = self.workspace.undo(view_id)? else {
+        let Some(receipt) = self.host.workspace_mut().undo(view_id)? else {
             return Ok(IntentOutcome::no_change());
         };
         Ok(IntentOutcome::changed(receipt, WalTxKind::Undo))
     }
 
     fn apply_redo_with_wal(&mut self, view_id: ViewId) -> Result<IntentOutcome, EngineError> {
-        let Some(receipt) = self.workspace.redo(view_id)? else {
+        let Some(receipt) = self.host.workspace_mut().redo(view_id)? else {
             return Ok(IntentOutcome::no_change());
         };
         Ok(IntentOutcome::changed(receipt, WalTxKind::Redo))
@@ -988,10 +1087,10 @@ impl EditorEngine {
         view_id: ViewId,
         movement: CursorMove,
     ) -> Result<IntentOutcome, EngineError> {
-        let Some(buf) = self.workspace.buffer(buffer_id) else {
+        let Some(buf) = self.host.workspace().buffer(buffer_id) else {
             return Ok(IntentOutcome::no_change());
         };
-        let Some(view) = self.workspace.view(view_id) else {
+        let Some(view) = self.host.workspace().view(view_id) else {
             return Ok(IntentOutcome::no_change());
         };
         let rope = buf.rope();
@@ -1068,8 +1167,8 @@ impl EditorEngine {
     }
 
     fn capture_pre_wal_state(&self, buffer_id: BufferId, view_id: ViewId) -> Option<PreWalState> {
-        let buf = self.workspace.buffer(buffer_id)?;
-        let view = self.workspace.view(view_id)?;
+        let buf = self.host.workspace().buffer(buffer_id)?;
+        let view = self.host.workspace().view(view_id)?;
         let snapshot = if buf.is_dirty() {
             None
         } else {
@@ -1098,7 +1197,7 @@ impl EditorEngine {
         if self.read_only {
             return Ok(());
         }
-        let Some(buf) = self.workspace.buffer(buffer_id) else {
+        let Some(buf) = self.host.workspace().buffer(buffer_id) else {
             return Ok(());
         };
         if !buf.is_dirty() {
@@ -1155,14 +1254,15 @@ impl EditorEngine {
             .touch_viewport_rows
             .unwrap_or_else(|| RenderFrame::text_rows_for_total_rows(total_rows));
 
-        if let Some(view_id) = self.workspace.active_view_id() {
+        if let Some(view_id) = self.host.workspace().active_view_id() {
             let line_count = self
-                .workspace
+                .host
+                .workspace()
                 .view(view_id)
-                .and_then(|view| self.workspace.buffer(view.buffer_id))
+                .and_then(|view| self.host.workspace().buffer(view.buffer_id))
                 .map_or(1, Buffer::len_lines);
             let text_cols = RenderFrame::text_cols_for_line_count(total_cols, line_count);
-            if let Some(view) = self.workspace.view_mut(view_id) {
+            if let Some(view) = self.host.workspace_mut().view_mut(view_id) {
                 view.viewport.width_cols = text_cols;
                 view.viewport.height_rows = text_rows;
             }
@@ -1170,11 +1270,11 @@ impl EditorEngine {
     }
 
     fn ensure_cursor_visible(&mut self, view_id: slimvim_core::ViewId) {
-        let Some(view) = self.workspace.view(view_id) else {
+        let Some(view) = self.host.workspace().view(view_id) else {
             return;
         };
         let buffer_id = view.buffer_id;
-        let Some(buf) = self.workspace.buffer(buffer_id) else {
+        let Some(buf) = self.host.workspace().buffer(buffer_id) else {
             return;
         };
         let head = view.selections().primary().head.min(buf.len_bytes());
@@ -1198,7 +1298,7 @@ impl EditorEngine {
             scroll_col = cursor_col.saturating_add(1).saturating_sub(width);
         }
 
-        if let Some(view_mut) = self.workspace.view_mut(view_id) {
+        if let Some(view_mut) = self.host.workspace_mut().view_mut(view_id) {
             view_mut.viewport.scroll_line = scroll_line;
             view_mut.viewport.scroll_col = scroll_col;
         }

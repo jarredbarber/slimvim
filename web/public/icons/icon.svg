@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="108" fill="#16181d" />
+  <rect x="28" y="28" width="456" height="456" rx="88" fill="#1f232b" stroke="#2e3440" stroke-width="8" />
+  <!-- Left ribbon -->
+  <polygon points="124,132 184,104 184,380 124,408" fill="#f6c177" />
+  <!-- Diagonal ribbon -->
+  <polygon points="184,104 328,348 328,408 184,164" fill="#e4e7ef" />
+  <!-- Right ribbon -->
+  <polygon points="328,132 388,104 388,380 328,408" fill="#a6e3a1" />
+  <!-- Cursor accent -->
+  <rect x="344" y="344" width="28" height="44" rx="4" fill="#16181d" opacity="0.4" />
+</svg>

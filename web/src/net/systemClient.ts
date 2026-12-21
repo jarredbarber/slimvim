@@ -44,6 +44,21 @@ export interface ListResult {
   entries: FileMetadata[];
 }
 
+export type SystemRequestPayload =
+  | { method: 'stat'; params: { uri: string } }
+  | { method: 'read'; params: { uri: string } }
+  | { method: 'write_cas'; params: { uri: string; expected_base: BaseRevision | null; content: string } }
+  | { method: 'list'; params: { uri: string; recursive: boolean } }
+  | { method: 'watch'; params: { uri: string; recursive: boolean } }
+  | { method: 'unwatch'; params: { uri: string } };
+
+export interface SystemRequestEnvelope {
+  jsonrpc: string;
+  id: number | string;
+  method: string;
+  params: Record<string, unknown>;
+}
+
 export type SystemResponseEnvelope =
   | { jsonrpc: string; id: number | string | null; kind: 'stat'; result: FileMetadata }
   | { jsonrpc: string; id: number | string | null; kind: 'read'; result: ReadResult }
@@ -51,6 +66,7 @@ export type SystemResponseEnvelope =
   | { jsonrpc: string; id: number | string | null; kind: 'write_cas_conflict'; result: ConflictInfo }
   | { jsonrpc: string; id: number | string | null; kind: 'list'; result: ListResult }
   | { jsonrpc: string; id: number | string | null; kind: 'watch_ack'; result: { uri: string } }
+  | { jsonrpc: string; id: number | string | null; kind: 'unwatch_ack'; result: { uri: string } }
   | { jsonrpc: string; id: number | string | null; kind: 'watch_event'; result: unknown }
   | { jsonrpc: string; id: number | string | null; kind: 'error'; result: ProtocolError };
 
@@ -65,13 +81,13 @@ export class SystemClient {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly onStatusChange?: (connected: boolean, error?: string) => void;
-  private readonly onWatchEvent?: (event: unknown) => void;
+  private readonly onWatchEvent?: (envelope: SystemResponseEnvelope) => void;
   private closedByCaller = false;
 
   constructor(options: {
     url: string;
     onStatusChange?: (connected: boolean, error?: string) => void;
-    onWatchEvent?: (event: unknown) => void;
+    onWatchEvent?: (envelope: SystemResponseEnvelope) => void;
   }) {
     this.url = options.url;
     this.onStatusChange = options.onStatusChange;
@@ -110,7 +126,7 @@ export class SystemClient {
           return;
         }
         if (parsed.kind === 'watch_event') {
-          this.onWatchEvent?.(parsed.result);
+          this.onWatchEvent?.(parsed);
           return;
         }
         if (typeof parsed.id === 'number') {
@@ -164,6 +180,22 @@ export class SystemClient {
         }),
       );
     });
+  }
+
+  async sendEnvelope(envelope: SystemRequestEnvelope): Promise<SystemResponseEnvelope> {
+    const resp = await this.request(envelope.method, envelope.params);
+    return { ...resp, id: envelope.id };
+  }
+
+  async watch(uri: string, recursive = true): Promise<string> {
+    const resp = await this.request('watch', { uri, recursive });
+    if (resp.kind === 'watch_ack') {
+      return resp.result.uri;
+    }
+    if (resp.kind === 'error') {
+      throw new Error(`${resp.result.code}: ${resp.result.message}`);
+    }
+    throw new Error(`Unexpected response kind for watch: ${resp.kind}`);
   }
 
   async read(uri: string): Promise<ReadResult> {
