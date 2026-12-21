@@ -1774,6 +1774,7 @@ fn is_command_mutating(name: &str, args: &[String]) -> bool {
             | "wq"
             | "vim.undo"
             | "vim.redo"
+            | "conflict.save"
             | "conflict.keep_local"
             | "conflict.adopt_remote"
             | "conflict.save_as"

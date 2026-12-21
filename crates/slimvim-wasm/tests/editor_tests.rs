@@ -1232,6 +1232,7 @@ fn editor_engine_readonly_rejects_mutating_commands_and_conflict_commands() {
 
     // Mutating conflict commands must be rejected in read-only mode
     for (cmd, args) in [
+        ("conflict.save", vec!["file:///tmp/ro.txt".to_owned()]),
         ("conflict.keep_local", vec!["file:///tmp/ro.txt".to_owned()]),
         (
             "conflict.adopt_remote",
