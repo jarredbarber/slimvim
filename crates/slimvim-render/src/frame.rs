@@ -784,7 +784,9 @@ impl RenderFrame {
             CursorShape::Block
         } else if ctx.active_mode == "insert" {
             CursorShape::Beam
-        } else if ctx.active_mode == "normal" && ctx.pending_operator.is_some() {
+        } else if ctx.active_mode == "replace"
+            || (ctx.active_mode == "normal" && ctx.pending_operator.is_some())
+        {
             CursorShape::Underline
         } else if ctx.active_mode.is_empty() {
             // Default tracer/modeless mode preserves thin beam cursor

@@ -1075,3 +1075,55 @@ fn status_line_shows_tab_indicator_only_when_multiple_tabs_exist() {
         frame.status_text()
     );
 }
+
+#[test]
+fn replace_mode_renders_underline_cursor_and_replace_status_badge() {
+    let primary = load_primary_font();
+    let mut atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let theme = ResolvedTheme::default();
+
+    let mut ws = Workspace::new();
+    let uri = Uri::parse("file:///tmp/replace.txt").unwrap();
+    ws.open_buffer(uri, "hello\nworld", None, None).unwrap();
+
+    let mut normal_frame = RenderFrame::default();
+    let normal_ctx = FrameContext {
+        active_mode: "normal",
+        ..FrameContext::default()
+    };
+    normal_frame.rebuild_with_context(&ws, &theme, &normal_ctx, &mut atlas, 800, 600);
+
+    let mut replace_frame = RenderFrame::default();
+    let replace_ctx = FrameContext {
+        active_mode: "replace",
+        ..FrameContext::default()
+    };
+    replace_frame.rebuild_with_context(&ws, &theme, &replace_ctx, &mut atlas, 800, 600);
+
+    assert!(
+        replace_frame.status_text().starts_with(" REPLACE "),
+        "expected REPLACE badge, got {:?}",
+        replace_frame.status_text()
+    );
+
+    let normal_pane = normal_frame
+        .layers
+        .iter()
+        .find(|l| l.kind == LayerKind::Pane)
+        .unwrap();
+    let replace_pane = replace_frame
+        .layers
+        .iter()
+        .find(|l| l.kind == LayerKind::Pane)
+        .unwrap();
+
+    // Block cursor emits 4 border quads in overlay_instances; underline cursor emits 1 bar quad.
+    assert_eq!(normal_pane.overlay.count, 4);
+    assert_eq!(replace_pane.overlay.count, 1);
+
+    let ov = &replace_frame.overlay_instances[replace_pane.overlay.start * QUAD_STRIDE_FLOATS
+        ..(replace_pane.overlay.start + 1) * QUAD_STRIDE_FLOATS];
+    let cursor_h = ov[3];
+    assert!(cursor_h > 0.0 && cursor_h < atlas.cell_height * 0.5);
+    assert!(ov[1] > 0.0, "underline bar should sit near bottom of cell");
+}
