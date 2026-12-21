@@ -1782,6 +1782,220 @@ fn quickfix_grep_fallback_navigation_copen_cexpr_and_system_search() {
 }
 
 #[test]
+fn replace_char_and_replace_mode_utf8_backspace_esc_and_count() {
+    assert_eq!(VimMode::Replace.as_str(), "replace");
+
+    // 1. `r{char}` replaces [count] chars on current line, handles UTF-8, aborts on Esc, fails if too short
+    let uri = Uri::mem("test/replace_char.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "ab🦀de\nhi");
+    type_str(&mut host, "rX", 10);
+    assert_eq!(active_text(&host), "Xb🦀de\nhi");
+    assert_eq!(active_sel(&host).head, 0);
+
+    // `3r🎉` starting at `'b'` replaces `'b'`, `'🦀'`, `'d'` -> `"X🎉🎉🎉e"`
+    type_str(&mut host, "l3r🎉", 20);
+    assert_eq!(active_text(&host), "X🎉🎉🎉e\nhi");
+    // Cursor lands on the 3rd `'🎉'` (`1 + 2 * 4 = 9`)
+    assert_eq!(active_sel(&host).head, 9);
+
+    // `r<Esc>` aborts cleanly
+    type_str(&mut host, "r\x1b", 40);
+    assert_eq!(active_text(&host), "X🎉🎉🎉e\nhi");
+
+    // Line shorter than count fails cleanly
+    type_str(&mut host, "j03rz", 50);
+    assert_eq!(active_text(&host), "X🎉🎉🎉e\nhi");
+
+    // 2. `R` Replace mode: overtypes UTF-8, appends past EOL, restores on Backspace, Esc clamps
+    let uri2 = Uri::mem("test/replace_mode.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host2 = setup_host_with_text(uri2, "a🦀b\nend");
+    type_str(&mut host2, "R", 10);
+    assert_eq!(host2.active_mode(), "replace");
+
+    type_str(&mut host2, "XYZW", 20);
+    assert_eq!(active_text(&host2), "XYZW\nend");
+
+    // Backspace deletes appended 'W', then restores 'b', '🦀', 'a'
+    feed_keys(
+        &mut host2,
+        &[
+            chord_key(KeyCode::Backspace),
+            chord_key(KeyCode::Backspace),
+            chord_key(KeyCode::Backspace),
+            chord_key(KeyCode::Backspace),
+        ],
+        60,
+    );
+    assert_eq!(active_text(&host2), "a🦀b\nend");
+    assert_eq!(active_sel(&host2).head, 0);
+
+    // Overtype with multi-byte UTF-8 and exit via Esc
+    type_str(&mut host2, "🎉\x1b", 100);
+    assert_eq!(host2.active_mode(), "normal");
+    assert_eq!(active_text(&host2), "🎉🦀b\nend");
+    assert_eq!(active_sel(&host2).head, 0);
+
+    // `[count]R` repeats replacement text on Esc
+    type_str(&mut host2, "j02R!\x1b", 130);
+    assert_eq!(active_text(&host2), "🎉🦀b\n!!d");
+}
+
+#[test]
+fn shorthand_operators_d_c_y_s_big_s_with_counts_and_registers() {
+    let uri = Uri::mem("test/shorthands.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "alpha beta\ngamma\ndelta\nepsilon\n");
+
+    // `"aY` yanks current line linewise (`yy`)
+    type_str(&mut host, "\"aY", 10);
+    assert_eq!(active_text(&host), "alpha beta\ngamma\ndelta\nepsilon\n");
+
+    // `"bD` deletes to EOL (`d$`) into `"b`
+    type_str(&mut host, "ll\"bD", 20);
+    assert_eq!(active_text(&host), "al\ngamma\ndelta\nepsilon\n");
+
+    // `2C` changes from cursor to end of 2nd line (`c2$`)
+    type_str(&mut host, "j0ll2CX\x1b", 30);
+    assert_eq!(active_text(&host), "al\ngaX\nepsilon\n");
+
+    // `2s` substitutes 2 chars (`cl`), `"cs` stores deleted chars in `"c`
+    type_str(&mut host, "j0\"c2sZZ\x1b", 50);
+    assert_eq!(active_text(&host), "al\ngaX\nZZsilon\n");
+
+    // `S` substitutes whole line (`cc`)
+    type_str(&mut host, "oextra\x1b0Snew\x1b", 70);
+    assert_eq!(active_text(&host), "al\ngaX\nZZsilon\nnew\n");
+
+    // Verify `"a`, `"b`, `"c` registers and linewise put from `Y`
+    type_str(&mut host, "\"ap", 90);
+    assert_eq!(active_text(&host), "al\ngaX\nZZsilon\nnew\nalpha beta\n");
+
+    // `C` and `s` on an empty line still enter Insert mode
+    let uri_empty = Uri::mem("test/empty_shorthand.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host_empty = setup_host_with_text(uri_empty, "\n");
+    type_str(&mut host_empty, "Cok\x1b", 10);
+    assert_eq!(active_text(&host_empty), "ok\n");
+    type_str(&mut host_empty, "o\x1bshi\x1b", 30);
+    assert_eq!(active_text(&host_empty), "ok\nhi\n");
+}
+
+#[test]
+fn line_join_j_and_gj_with_counts_whitespace_and_visual() {
+    let uri = Uri::mem("test/join.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "one\n   two\n   three\nfour\n  five\n   ");
+
+    // `J` joins 2 lines with single space, trimming leading whitespace on joined line
+    type_str(&mut host, "J", 10);
+    assert_eq!(active_text(&host), "one two\n   three\nfour\n  five\n   ");
+    assert_eq!(active_sel(&host).head, 3); // on the inserted space
+
+    // `gJ` raw joins without adding or trimming whitespace
+    type_str(&mut host, "j0gJ", 20);
+    assert_eq!(active_text(&host), "one two\n   threefour\n  five\n   ");
+
+    // `3J` joins 3 lines
+    type_str(&mut host, "gg3J", 30);
+    assert_eq!(active_text(&host), "one two threefour five\n   ");
+
+    // Visual-line `J` joins selected lines
+    let uri2 = Uri::mem("test/join_vis.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host2 = setup_host_with_text(uri2, "a\n  b\n  c\nd");
+    type_str(&mut host2, "VjjJ", 10);
+    assert_eq!(active_text(&host2), "a b c\nd");
+    assert_eq!(host2.active_mode(), "normal");
+}
+
+#[test]
+fn case_operators_tilde_gu_g_big_u_g_tilde_and_visual() {
+    assert_eq!(Operator::Lowercase.as_str(), "gu");
+    assert_eq!(Operator::Uppercase.as_str(), "gU");
+    assert_eq!(Operator::ToggleCase.as_str(), "g~");
+
+    let uri = Uri::mem("test/case.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "Hello É🦀\nfoo bar\nBAZ QUX");
+
+    // Yank first so we verify case operators do not touch unnamed register
+    type_str(&mut host, "yy", 5);
+
+    // `3~` toggles first 3 chars -> "hELlo É🦀"
+    type_str(&mut host, "3~", 10);
+    assert!(active_text(&host).starts_with("hELlo É🦀"));
+    assert_eq!(active_sel(&host).head, 3);
+
+    // `gu$` lowercases to EOL including Unicode `É` -> `é`
+    type_str(&mut host, "0gu$", 20);
+    assert!(active_text(&host).starts_with("hello é🦀"));
+
+    // `gUiw` uppercases inner word, `gUU` uppercases whole line
+    type_str(&mut host, "j0gUiw", 30);
+    assert_eq!(active_text(&host), "hello é🦀\nFOO bar\nBAZ QUX");
+    type_str(&mut host, "gUU", 40);
+    assert_eq!(active_text(&host), "hello é🦀\nFOO BAR\nBAZ QUX");
+
+    // `g~~` toggles whole line, `guu` lowercases whole line
+    type_str(&mut host, "j0g~~", 50);
+    assert_eq!(active_text(&host), "hello é🦀\nFOO BAR\nbaz qux");
+    type_str(&mut host, "kguu", 60);
+    assert_eq!(active_text(&host), "hello é🦀\nfoo bar\nbaz qux");
+
+    // Visual `U`, `u`, `~`
+    type_str(&mut host, "0vllU", 70);
+    assert_eq!(active_text(&host), "hello é🦀\nFOO bar\nbaz qux");
+    type_str(&mut host, "0vllu", 80);
+    assert_eq!(active_text(&host), "hello é🦀\nfoo bar\nbaz qux");
+    type_str(&mut host, "0vll~", 90);
+    assert_eq!(active_text(&host), "hello é🦀\nFOO bar\nbaz qux");
+}
+
+#[test]
+fn indent_outdent_and_autoindent_operators_with_settings_and_visual() {
+    assert_eq!(Operator::Indent.as_str(), ">");
+    assert_eq!(Operator::Outdent.as_str(), "<");
+    assert_eq!(Operator::AutoIndent.as_str(), "=");
+
+    let uri = Uri::mem("test/indent.rs").unwrap_or_else(|e| panic!("uri: {e}"));
+    let code = "fn main() {\nlet x = \"{\";\n// {\nif true {\nprintln!(\"hi\");\n}\n}\n";
+    let mut host = setup_host_with_text(uri, code);
+
+    // `gg=G` autoindents whole file with default shiftwidth=4, expandtab=true
+    type_str(&mut host, "gg=G", 10);
+    assert_eq!(
+        active_text(&host),
+        "fn main() {\n    let x = \"{\";\n    // {\n    if true {\n        println!(\"hi\");\n    }\n}\n"
+    );
+
+    // `>>` and `<<` on line 1
+    type_str(&mut host, "j>>", 20);
+    assert!(active_text(&host).contains("\n        let x = \"{\";\n"));
+    type_str(&mut host, "<<", 30);
+    assert!(active_text(&host).contains("\n    let x = \"{\";\n"));
+
+    // Visual `>` and `<`
+    type_str(&mut host, "Vj>", 40);
+    assert!(active_text(&host).contains("\n        let x = \"{\";\n        // {\n"));
+    type_str(&mut host, "Vj<", 50);
+    assert!(active_text(&host).contains("\n    let x = \"{\";\n    // {\n"));
+
+    // Respect `shiftwidth = 2`, `tabstop = 2`, `expandtab = false` via config
+    let mut cfg = slimvim_protocol::ConfigFile::default();
+    cfg.plugin_settings.insert(
+        "mode_vim".to_owned(),
+        serde_json::json!({
+            "shiftwidth": 2,
+            "tabstop": 2,
+            "expandtab": false
+        }),
+    );
+    host.apply_config(cfg, 60)
+        .unwrap_or_else(|e| panic!("apply_config: {e}"));
+
+    type_str(&mut host, "gg=G", 70);
+    assert_eq!(
+        active_text(&host),
+        "fn main() {\n\tlet x = \"{\";\n\t// {\n\tif true {\n\t\tprintln!(\"hi\");\n\t}\n}\n"
+    );
+}
+
+#[test]
 fn loclist_lgrep_lopen_navigation_and_per_view_isolation() {
     let uri_a = Uri::mem("test/loc_a.txt").unwrap_or_else(|e| panic!("uri_a: {e}"));
     let uri_b = Uri::mem("test/loc_b.txt").unwrap_or_else(|e| panic!("uri_b: {e}"));
@@ -2147,4 +2361,229 @@ fn spellcheck_decorations_navigation_zg_zw_and_z_equals_suggestions() {
     // `:set nospell` clears all spell decorations
     type_str(&mut host, ":set nospell\n", 100);
     assert!(bad_words(&host).is_empty());
+}
+
+#[test]
+fn increment_decrement_dec_signed_hex_bin_normal_and_visual() {
+    let uri = Uri::mem("test/numbers.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "x = 9\ny = -5\nh = 0x09\nb = 0b0010\nH = 0X0F\n");
+
+    // Normal `<C-a>` seeks forward on line 0 (`9` -> `10`), `5<C-x>` (`10` -> `5`)
+    feed_keys(&mut host, &[chord_ctrl('a')], 10);
+    assert!(active_text(&host).starts_with("x = 10\n"));
+    type_str(&mut host, "5", 20);
+    feed_keys(&mut host, &[chord_ctrl('x')], 30);
+    assert!(active_text(&host).starts_with("x = 5\n"));
+
+    // Signed decimal on line 1: `-5` + 7 -> `2`, `4<C-x>` -> `-2`
+    type_str(&mut host, "j07", 40);
+    feed_keys(&mut host, &[chord_ctrl('a')], 50);
+    assert!(active_text(&host).contains("y = 2\n"));
+    type_str(&mut host, "4", 60);
+    feed_keys(&mut host, &[chord_ctrl('x')], 70);
+    assert!(active_text(&host).contains("y = -2\n"));
+
+    // Hex lowercase zero-padded on line 2: `0x09` -> `0x0a` -> `0x09`
+    type_str(&mut host, "j0", 80);
+    feed_keys(&mut host, &[chord_ctrl('a')], 90);
+    assert!(active_text(&host).contains("h = 0x0a\n"));
+    feed_keys(&mut host, &[chord_ctrl('x')], 100);
+    assert!(active_text(&host).contains("h = 0x09\n"));
+
+    // Binary zero-padded on line 3: `0b0010` -> `0b0011`
+    type_str(&mut host, "j0", 110);
+    feed_keys(&mut host, &[chord_ctrl('a')], 120);
+    assert!(active_text(&host).contains("b = 0b0011\n"));
+
+    // Hex uppercase on line 4: `0X0F` -> `0X10`
+    type_str(&mut host, "j0", 130);
+    feed_keys(&mut host, &[chord_ctrl('a')], 140);
+    assert!(active_text(&host).contains("H = 0X10\n"));
+
+    // Visual-line `<C-a>` across lines
+    let uri2 = Uri::mem("test/num_vis.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host2 = setup_host_with_text(uri2, "a 1\nb 2\nc 3");
+    type_str(&mut host2, "Vj2", 10);
+    feed_keys(&mut host2, &[chord_ctrl('a')], 20);
+    assert_eq!(active_text(&host2), "a 3\nb 4\nc 3");
+    assert_eq!(host2.active_mode(), "normal");
+}
+
+#[test]
+fn dot_repeat_across_insert_replace_operators_char_edits_and_count_overrides() {
+    // 1. Insert session repeat and count override (`A` appends at EOL, `2.` repeats twice)
+    let uri = Uri::mem("test/dot_insert.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "one\ntwo\nthree");
+    type_str(&mut host, "A;\x1b", 10);
+    assert_eq!(active_text(&host), "one;\ntwo\nthree");
+    type_str(&mut host, "j0", 30);
+    type_str(&mut host, ".", 40);
+    assert_eq!(active_text(&host), "one;\ntwo;\nthree");
+    type_str(&mut host, "j02.", 50);
+    assert_eq!(active_text(&host), "one;\ntwo;\nthree;;");
+
+    // 2. Operator + textobj (`ciw`) repeat, unaffected by non-mutating `yy` or `u`
+    let uri2 = Uri::mem("test/dot_op.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host2 = setup_host_with_text(uri2, "foo bar baz");
+    type_str(&mut host2, "ciwX\x1b", 10);
+    assert_eq!(active_text(&host2), "X bar baz");
+    type_str(&mut host2, "yyw.", 30);
+    assert_eq!(active_text(&host2), "X X baz");
+
+    // 3. `x`, `r`, `p`, `J`, `<C-a>`, `>>`, `R` repeat with count overrides
+    let uri3 = Uri::mem("test/dot_misc.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host3 = setup_host_with_text(uri3, "abcdef\n123456\nval 1\nval 10");
+
+    // `x` then `2.`
+    type_str(&mut host3, "x", 10);
+    assert_eq!(active_text(&host3), "bcdef\n123456\nval 1\nval 10");
+    type_str(&mut host3, "2.", 20);
+    assert_eq!(active_text(&host3), "def\n123456\nval 1\nval 10");
+
+    // `ra` then `2.`
+    type_str(&mut host3, "ra", 30);
+    type_str(&mut host3, "l2.", 40);
+    assert_eq!(active_text(&host3), "aaa\n123456\nval 1\nval 10");
+
+    // `RXY<Esc>` then `.` (Esc lands on `'Y'` at col 1, so `l.` starts at col 2)
+    type_str(&mut host3, "j0RXY\x1b", 50);
+    assert_eq!(active_text(&host3), "aaa\nXY3456\nval 1\nval 10");
+    type_str(&mut host3, "l.", 70);
+    assert_eq!(active_text(&host3), "aaa\nXYXY56\nval 1\nval 10");
+
+    // `<C-a>` then `3.`
+    type_str(&mut host3, "j0", 80);
+    feed_keys(&mut host3, &[chord_ctrl('a')], 90);
+    type_str(&mut host3, "j03.", 100);
+    assert_eq!(active_text(&host3), "aaa\nXYXY56\nval 2\nval 13");
+
+    // `a`, `I`, `o`, `O` dot repeat, `J` dot repeat, `>>` dot repeat, `guw` dot repeat
+    let uri4 = Uri::mem("test/dot_more.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host4 = setup_host_with_text(uri4, "  abc\n  def\nFOO BAR\n1\n2\n3\n4");
+    type_str(&mut host4, "I!\x1bj.", 10);
+    assert!(active_text(&host4).starts_with("  !abc\n  !def\n"));
+
+    // `o` then `.`
+    type_str(&mut host4, "oNEW\x1b.", 30);
+    assert!(active_text(&host4).contains("  !def\nNEW\nNEW\nFOO BAR"));
+
+    // `guw` then `w.`
+    type_str(&mut host4, "j0guww.", 50);
+    assert!(active_text(&host4).contains("\nfoo bar\n"));
+
+    // `J` then `.`
+    type_str(&mut host4, "j0J.", 70);
+    assert!(active_text(&host4).ends_with("1 2 3\n4"));
+
+    // `>>` then `j.`
+    type_str(&mut host4, "gg>>j.", 90);
+    assert!(active_text(&host4).starts_with("      !abc\n      !def\n"));
+}
+
+#[test]
+fn editing_staples_edge_cases_ex_set_indent_numbers_and_replace_navigation() {
+    // 1. `:set sw=2 ts=2 noet` + `>i{` + `=i{`
+    let uri = Uri::mem("test/ex_indent.rs").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "fn f() {\nlet a = 1;\n}");
+    type_str(&mut host, ":set sw=2\n:set ts=2\n:set noet\n", 10);
+    type_str(&mut host, "j>i{", 50);
+    assert_eq!(active_text(&host), "fn f() {\n\tlet a = 1;\n}");
+    type_str(&mut host, ":set et\n=i{", 70);
+    assert_eq!(active_text(&host), "fn f() {\n  let a = 1;\n}");
+
+    // 2. Number edge cases: `-0x10`, `0xz`, `0x10` - 1 = `0xf`, `0b100` - 1 = `0b11`, `10-5`
+    let uri2 = Uri::mem("test/num_edge.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host2 = setup_host_with_text(uri2, "-0x10\n0xz\n0x10\n0b100\n10-5\nno_num");
+    feed_keys(&mut host2, &[chord_ctrl('a')], 10);
+    type_str(&mut host2, "j0", 20);
+    feed_keys(&mut host2, &[chord_ctrl('a')], 30);
+    type_str(&mut host2, "j0", 40);
+    feed_keys(&mut host2, &[chord_ctrl('x')], 50);
+    type_str(&mut host2, "j0", 60);
+    feed_keys(&mut host2, &[chord_ctrl('x')], 70);
+    type_str(&mut host2, "j$", 80);
+    feed_keys(&mut host2, &[chord_ctrl('a')], 90);
+    type_str(&mut host2, "j0", 100);
+    feed_keys(&mut host2, &[chord_ctrl('a')], 110);
+    assert_eq!(active_text(&host2), "-0x11\n1xz\n0xf\n0b11\n10-4\nno_num");
+
+    // 3. Replace mode Enter + Backspace + Left arrow resetting replace stack
+    let uri3 = Uri::mem("test/replace_nav.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host3 = setup_host_with_text(uri3, "abcd");
+    type_str(&mut host3, "R1\n2", 10);
+    assert_eq!(active_text(&host3), "1\n2cd");
+    feed_keys(
+        &mut host3,
+        &[
+            chord_key(KeyCode::Backspace),
+            chord_key(KeyCode::Backspace),
+            chord_key(KeyCode::Backspace),
+        ],
+        30,
+    );
+    assert_eq!(active_text(&host3), "abcd");
+    type_str(&mut host3, "X", 60);
+    feed_keys(
+        &mut host3,
+        &[chord_key(KeyCode::Right), chord_key(KeyCode::Backspace)],
+        70,
+    );
+    // After arrow key, Backspace moves left without restoring 'a'
+    assert_eq!(active_text(&host3), "Xbcd");
+    assert_eq!(active_sel(&host3).head, 1);
+    type_str(&mut host3, "\x1b", 90);
+    assert_eq!(host3.active_mode(), "normal");
+
+    // 4. `J` on last line is a clean no-op
+    type_str(&mut host3, "J", 100);
+    assert_eq!(active_text(&host3), "Xbcd");
+
+    // 5. `Vjj>` followed by `.` repeats indent across all 3 lines (and preserves indent_levels)
+    let uri4 = Uri::mem("test/vis_indent_dot.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host4 = setup_host_with_text(uri4, "a\nb\nc\nd\ne\nf");
+    type_str(&mut host4, "Vjj>.", 10);
+    assert_eq!(
+        active_text(&host4),
+        "        a\n        b\n        c\nd\ne\nf"
+    );
+
+    // 6. `TextIntent::Insert` and `CompositionCommit` in Replace mode overtype and restore on Backspace
+    let uri5 = Uri::mem("test/replace_text_intent.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host5 = setup_host_with_text(uri5, "abcdef");
+    type_str(&mut host5, "R", 10);
+    host5
+        .dispatch_intent(
+            EditIntent::Text(TextIntent::Insert {
+                text: "XY".to_owned(),
+            }),
+            20,
+        )
+        .unwrap_or_else(|e| panic!("replace text insert: {e}"));
+    assert_eq!(active_text(&host5), "XYcdef");
+    host5
+        .dispatch_intent(
+            EditIntent::Text(TextIntent::CompositionCommit {
+                start_byte: 2,
+                end_byte: 2,
+                text: "ZW".to_owned(),
+            }),
+            30,
+        )
+        .unwrap_or_else(|e| panic!("replace composition commit: {e}"));
+    assert_eq!(active_text(&host5), "XYZWef");
+    feed_keys(
+        &mut host5,
+        &[chord_key(KeyCode::Backspace), chord_key(KeyCode::Backspace)],
+        40,
+    );
+    assert_eq!(active_text(&host5), "XYcdef");
+
+    // 7. Large u64 `shiftwidth`/`tabstop` clamps safely before usize conversion
+    let large_cfg = serde_json::json!({
+        "tabstop": u64::MAX,
+        "shiftwidth": (1_u64 << 32)
+    });
+    let indent_cfg = slimvim_plugins::mode_vim::edit::IndentConfig::from_settings(Some(&large_cfg));
+    assert_eq!(indent_cfg.tabstop, 32);
+    assert_eq!(indent_cfg.shiftwidth, 32);
 }

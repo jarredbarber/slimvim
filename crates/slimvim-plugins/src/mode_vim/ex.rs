@@ -38,6 +38,9 @@ pub enum ExCommand {
     TabOnly,
     SetWrap(Option<bool>),
     SetSpell(Option<bool>),
+    SetShiftwidth(usize),
+    SetTabstop(usize),
+    SetExpandtab(bool),
     QuickfixOpen,
     QuickfixClose,
     QuickfixNext {
@@ -153,7 +156,12 @@ impl ExCommand {
                 Some("spell") => Self::SetSpell(Some(true)),
                 Some("nospell") => Self::SetSpell(Some(false)),
                 Some("spell!") => Self::SetSpell(None),
-                _ => Self::Unknown(trimmed.to_owned()),
+                Some("expandtab" | "et") => Self::SetExpandtab(true),
+                Some("noexpandtab" | "noet") => Self::SetExpandtab(false),
+                Some(spec) => {
+                    parse_set_numeric(spec).unwrap_or_else(|| Self::Unknown(trimmed.to_owned()))
+                }
+                None => Self::Unknown(trimmed.to_owned()),
             },
             "copen" | "cope" => Self::QuickfixOpen,
             "cclose" | "ccl" => Self::QuickfixClose,
@@ -242,6 +250,17 @@ impl ExCommand {
             "diffupdate" | "diffu" => Self::DiffUpdate,
             _ => Self::Unknown(trimmed.to_owned()),
         }
+    }
+}
+
+fn parse_set_numeric(spec: &str) -> Option<ExCommand> {
+    let (key, val_str) = spec.split_once('=')?;
+    let val = val_str.trim().parse::<usize>().ok()?;
+    let clamped = val.clamp(1, 32);
+    match key.trim() {
+        "shiftwidth" | "sw" => Some(ExCommand::SetShiftwidth(clamped)),
+        "tabstop" | "ts" => Some(ExCommand::SetTabstop(clamped)),
+        _ => None,
     }
 }
 

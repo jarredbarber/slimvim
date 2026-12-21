@@ -1,8 +1,10 @@
 pub mod diff;
+pub mod edit;
 pub mod ex;
 pub mod motion;
 pub mod quickfix;
 pub mod register;
+pub mod repeat;
 pub mod search;
 pub mod spell;
 pub mod text_object;
@@ -20,18 +22,26 @@ use crate::plugin::{
     Plugin, PluginDispatch, TimeoutEvent, build_text_intent_outcome, infer_language_id,
     queue_text_intent_outcome,
 };
+use edit::{
+    CaseTransform, IndentAction, IndentConfig, PlannedEdit, char_range_to_indent_lines,
+    plan_adjust_number_normal, plan_adjust_number_visual, plan_case_range, plan_indent_lines,
+    plan_join_lines, plan_replace_char_step, plan_replace_fixed_chars, plan_replace_range_step,
+    plan_replace_text_step, plan_toggle_chars,
+};
 use ex::resolve_path_to_uri;
 use motion::{
     byte_at_line_char_col, char_col_on_line, char_len_at_byte, clamp_insert_cursor,
     clamp_normal_cursor, ensure_cursor_visible, first_non_blank_byte, line_bounds, linewise_span,
     resolve_motion,
 };
+use repeat::{ActiveInsertSession, InsertEntryKind, RepeatState, RepeatableEdit};
 use ropey::Rope;
 use search::{SearchQuery, find_next_match};
 use slimvim_core::{
     Buffer, BufferId, DeleteDirection, EditIntent, EditOrigin, KeyChord, KeyCode, Selection,
-    SelectionSet, SplitDirection, SplitNode, TextIntent, Transaction, TransactionReceipt, ViewId,
-    Viewport, Workspace, clamp_byte_to_char_boundary, next_char_byte, prev_char_byte,
+    SelectionSet, SplitDirection, SplitNode, TextChange, TextIntent, Transaction,
+    TransactionReceipt, ViewId, Viewport, Workspace, clamp_byte_to_char_boundary, next_char_byte,
+    prev_char_byte,
 };
 use slimvim_protocol::{RequestId, SystemRequest, SystemResponse, Uri};
 use text_object::{resolve_paragraph_lines, resolve_text_object};
@@ -44,6 +54,7 @@ pub enum VimMode {
     #[default]
     Normal,
     Insert,
+    Replace,
     Visual,
     VisualLine,
     Command,
@@ -56,6 +67,7 @@ impl VimMode {
         match self {
             Self::Normal => "normal",
             Self::Insert => "insert",
+            Self::Replace => "replace",
             Self::Visual => "visual",
             Self::VisualLine => "visual_line",
             Self::Command => "command",
@@ -70,6 +82,12 @@ pub enum Operator {
     Delete,
     Change,
     Yank,
+    Lowercase,
+    Uppercase,
+    ToggleCase,
+    Indent,
+    Outdent,
+    AutoIndent,
 }
 
 impl Operator {
@@ -79,6 +97,12 @@ impl Operator {
             Self::Delete => "d",
             Self::Change => "c",
             Self::Yank => "y",
+            Self::Lowercase => "gu",
+            Self::Uppercase => "gU",
+            Self::ToggleCase => "g~",
+            Self::Indent => ">",
+            Self::Outdent => "<",
+            Self::AutoIndent => "=",
         }
     }
 
@@ -88,6 +112,32 @@ impl Operator {
             Self::Delete => 'd',
             Self::Change => 'c',
             Self::Yank => 'y',
+            Self::Lowercase => 'u',
+            Self::Uppercase => 'U',
+            Self::ToggleCase => '~',
+            Self::Indent => '>',
+            Self::Outdent => '<',
+            Self::AutoIndent => '=',
+        }
+    }
+
+    #[must_use]
+    pub const fn case_transform(self) -> Option<CaseTransform> {
+        match self {
+            Self::Lowercase => Some(CaseTransform::Lower),
+            Self::Uppercase => Some(CaseTransform::Upper),
+            Self::ToggleCase => Some(CaseTransform::Toggle),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn indent_action(self) -> Option<IndentAction> {
+        match self {
+            Self::Indent => Some(IndentAction::Indent),
+            Self::Outdent => Some(IndentAction::Outdent),
+            Self::AutoIndent => Some(IndentAction::AutoIndent),
+            _ => None,
         }
     }
 }
@@ -102,6 +152,7 @@ enum PendingPrefix {
     Window,
     RightBracket,
     LeftBracket,
+    ReplaceChar,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +240,7 @@ impl PendingState {
             (None, Some(PendingPrefix::Window)) => "^W".to_owned(),
             (None, Some(PendingPrefix::RightBracket)) => "]".to_owned(),
             (None, Some(PendingPrefix::LeftBracket)) => "[".to_owned(),
+            (None, Some(PendingPrefix::ReplaceChar)) => "r".to_owned(),
             (None, None) => "count".to_owned(),
         };
         let count_u32 = self
@@ -254,6 +306,8 @@ pub struct ModeVimPlugin {
     mode: VimMode,
     pending: PendingState,
     registers: RegisterStore,
+    indent: IndentConfig,
+    repeat: RepeatState,
     cmdline_input: String,
     search_direction: SearchDirection,
     pre_search_mode: VimMode,
@@ -280,6 +334,8 @@ impl ModeVimPlugin {
             mode: VimMode::Normal,
             pending: PendingState::default(),
             registers: RegisterStore::new(),
+            indent: IndentConfig::default(),
+            repeat: RepeatState::default(),
             cmdline_input: String::new(),
             search_direction: SearchDirection::Forward,
             pre_search_mode: VimMode::Normal,
@@ -540,6 +596,15 @@ impl ModeVimPlugin {
             ExCommand::SetSpell(state) => {
                 self.spell.set_spell(*state, self.origin(), ctx);
             }
+            ExCommand::SetShiftwidth(sw) => {
+                self.indent.shiftwidth = *sw;
+            }
+            ExCommand::SetTabstop(ts) => {
+                self.indent.tabstop = *ts;
+            }
+            ExCommand::SetExpandtab(et) => {
+                self.indent.expandtab = *et;
+            }
             ExCommand::QuickfixOpen => self.quickfix.open_list(false, ctx),
             ExCommand::QuickfixClose => self.quickfix.close_list(false, ctx),
             ExCommand::QuickfixNext { count } => {
@@ -674,7 +739,106 @@ impl ModeVimPlugin {
         self.pending_reads.push(PendingRead { request_id, uri });
     }
 
-    fn handle_insert_intent(
+    fn finish_insert_or_replace_on_escape(
+        &mut self,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let rope = &snap.rope;
+        let head = clamp_insert_cursor(rope, snap.selection.head);
+        let session = self.repeat.take_session();
+        self.transition_mode(VimMode::Normal, ctx);
+
+        if let Some(session) = session {
+            let extra = session.initial_count.saturating_sub(1);
+            let mut extra_change: Option<(TextChange, usize)> = None;
+
+            if extra > 0 {
+                if session.is_replace && !session.typed.is_empty() {
+                    let payload = session.typed.repeat(extra);
+                    let (change, next_pos, _) = plan_replace_text_step(rope, head, &payload);
+                    let last_len = payload.chars().next_back().map_or(0, char::len_utf8);
+                    let cursor_after = if payload.ends_with('\n') {
+                        next_pos
+                    } else {
+                        next_pos.saturating_sub(last_len)
+                    };
+                    extra_change = Some((change, cursor_after));
+                } else if matches!(
+                    session.entry,
+                    InsertEntryKind::Insert
+                        | InsertEntryKind::InsertFirstNonBlank
+                        | InsertEntryKind::Append
+                        | InsertEntryKind::AppendEnd
+                        | InsertEntryKind::OpenBelow
+                        | InsertEntryKind::OpenAbove
+                ) {
+                    let unit = if matches!(
+                        session.entry,
+                        InsertEntryKind::OpenBelow | InsertEntryKind::OpenAbove
+                    ) {
+                        format!("\n{}", session.typed)
+                    } else {
+                        session.typed.clone()
+                    };
+                    if !unit.is_empty() {
+                        let payload = unit.repeat(extra);
+                        let next_pos = head.saturating_add(payload.len());
+                        let last_len = payload.chars().next_back().map_or(0, char::len_utf8);
+                        let cursor_after = if payload.ends_with('\n') {
+                            next_pos
+                        } else {
+                            next_pos.saturating_sub(last_len)
+                        };
+                        extra_change = Some((TextChange::new(head, head, payload), cursor_after));
+                    }
+                }
+            }
+
+            if session.is_replace {
+                self.repeat.record(RepeatableEdit::Replace {
+                    count: session.initial_count,
+                    text: session.typed,
+                });
+            } else {
+                self.repeat.record(RepeatableEdit::Insert {
+                    entry: session.entry,
+                    count: session.initial_count,
+                    text: session.typed,
+                });
+            }
+
+            if let Some((change, target)) = extra_change {
+                self.queue_changes_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    vec![change],
+                    Selection::cursor(target),
+                    None,
+                    ctx,
+                );
+                return;
+            }
+        }
+
+        let line = rope.byte_to_line(head);
+        let (line_start, _, _) = line_bounds(rope, line);
+        let stepped = if head > line_start {
+            prev_char_byte(rope, head)
+        } else {
+            head
+        };
+        let target = clamp_normal_cursor(rope, stepped);
+        self.queue_cursor_tx(
+            snap.buf_id,
+            snap.view_id,
+            Selection::cursor(target),
+            ensure_cursor_visible(rope, snap.viewport, target),
+            ctx,
+        );
+    }
+
+    fn handle_insert_or_replace_intent(
         &mut self,
         intent: &EditIntent,
         ctx: &mut PluginContext<'_>,
@@ -682,28 +846,14 @@ impl ModeVimPlugin {
         let Some(snap) = ActiveSnapshot::capture(ctx) else {
             return PluginDispatch::Pass;
         };
+        let is_replace = self.mode == VimMode::Replace;
         let rope = &snap.rope;
         let sel = snap.selection;
 
         match intent {
             EditIntent::KeyChord(chord) => {
                 if is_escape_chord(chord) {
-                    let line = rope.byte_to_line(clamp_insert_cursor(rope, sel.head));
-                    let (line_start, _, _) = line_bounds(rope, line);
-                    let stepped = if sel.head > line_start {
-                        prev_char_byte(rope, sel.head)
-                    } else {
-                        sel.head
-                    };
-                    let target = clamp_normal_cursor(rope, stepped);
-                    self.transition_mode(VimMode::Normal, ctx);
-                    self.queue_cursor_tx(
-                        snap.buf_id,
-                        snap.view_id,
-                        Selection::cursor(target),
-                        ensure_cursor_visible(rope, snap.viewport, target),
-                        ctx,
-                    );
+                    self.finish_insert_or_replace_on_escape(&snap, ctx);
                     return PluginDispatch::Handled;
                 }
                 if chord.modifiers.ctrl || chord.modifiers.alt || chord.modifiers.meta {
@@ -711,23 +861,49 @@ impl ModeVimPlugin {
                 }
                 match chord.key {
                     KeyCode::Char(c) => {
-                        let pos = clamp_insert_cursor(rope, sel.head);
-                        let s = c.to_string();
-                        let next_pos = pos.saturating_add(s.len());
-                        self.queue_edit_tx(
-                            snap.buf_id,
-                            snap.view_id,
-                            pos,
-                            pos,
-                            s,
-                            Selection::cursor(next_pos),
-                            ensure_cursor_visible(rope, snap.viewport, pos),
-                            ctx,
-                        );
+                        if is_replace {
+                            let (change, next_pos, overwritten) =
+                                plan_replace_char_step(rope, sel.head, c);
+                            if let Some(session) = &mut self.repeat.active_session {
+                                session.push_replace_char(c, overwritten);
+                            }
+                            self.queue_changes_tx(
+                                snap.buf_id,
+                                snap.view_id,
+                                vec![change],
+                                Selection::cursor(next_pos),
+                                ensure_cursor_visible(rope, snap.viewport, sel.head),
+                                ctx,
+                            );
+                        } else {
+                            let pos = clamp_insert_cursor(rope, sel.head);
+                            let s = c.to_string();
+                            let next_pos = pos.saturating_add(s.len());
+                            if let Some(session) = &mut self.repeat.active_session {
+                                session.push_insert_char(c);
+                            }
+                            self.queue_edit_tx(
+                                snap.buf_id,
+                                snap.view_id,
+                                pos,
+                                pos,
+                                s,
+                                Selection::cursor(next_pos),
+                                ensure_cursor_visible(rope, snap.viewport, pos),
+                                ctx,
+                            );
+                        }
                         PluginDispatch::Handled
                     }
                     KeyCode::Enter => {
                         let pos = clamp_insert_cursor(rope, sel.head);
+                        if let Some(session) = &mut self.repeat.active_session {
+                            if is_replace {
+                                session.push_replace_char('\n', None);
+                            } else {
+                                session.push_insert_char('\n');
+                            }
+                        }
                         self.queue_edit_tx(
                             snap.buf_id,
                             snap.view_id,
@@ -741,22 +917,88 @@ impl ModeVimPlugin {
                         PluginDispatch::Handled
                     }
                     KeyCode::Tab => {
-                        let pos = clamp_insert_cursor(rope, sel.head);
-                        self.queue_edit_tx(
-                            snap.buf_id,
-                            snap.view_id,
-                            pos,
-                            pos,
-                            "\t".to_owned(),
-                            Selection::cursor(pos.saturating_add(1)),
-                            None,
-                            ctx,
-                        );
+                        if is_replace {
+                            let (change, next_pos, overwritten) =
+                                plan_replace_char_step(rope, sel.head, '\t');
+                            if let Some(session) = &mut self.repeat.active_session {
+                                session.push_replace_char('\t', overwritten);
+                            }
+                            self.queue_changes_tx(
+                                snap.buf_id,
+                                snap.view_id,
+                                vec![change],
+                                Selection::cursor(next_pos),
+                                None,
+                                ctx,
+                            );
+                        } else {
+                            let pos = clamp_insert_cursor(rope, sel.head);
+                            if let Some(session) = &mut self.repeat.active_session {
+                                session.push_insert_char('\t');
+                            }
+                            self.queue_edit_tx(
+                                snap.buf_id,
+                                snap.view_id,
+                                pos,
+                                pos,
+                                "\t".to_owned(),
+                                Selection::cursor(pos.saturating_add(1)),
+                                None,
+                                ctx,
+                            );
+                        }
                         PluginDispatch::Handled
                     }
                     KeyCode::Backspace => {
                         let pos = clamp_byte_to_char_boundary(rope, sel.head);
-                        if pos > 0 {
+                        if is_replace {
+                            let step = self
+                                .repeat
+                                .active_session
+                                .as_mut()
+                                .and_then(ActiveInsertSession::pop_replace_step);
+                            if pos > 0 {
+                                let prev = prev_char_byte(rope, pos);
+                                match step {
+                                    Some(Some(old_ch)) => {
+                                        self.queue_edit_tx(
+                                            snap.buf_id,
+                                            snap.view_id,
+                                            prev,
+                                            pos,
+                                            old_ch.to_string(),
+                                            Selection::cursor(prev),
+                                            None,
+                                            ctx,
+                                        );
+                                    }
+                                    Some(None) => {
+                                        self.queue_edit_tx(
+                                            snap.buf_id,
+                                            snap.view_id,
+                                            prev,
+                                            pos,
+                                            String::new(),
+                                            Selection::cursor(prev),
+                                            None,
+                                            ctx,
+                                        );
+                                    }
+                                    None => {
+                                        self.queue_cursor_tx(
+                                            snap.buf_id,
+                                            snap.view_id,
+                                            Selection::cursor(prev),
+                                            None,
+                                            ctx,
+                                        );
+                                    }
+                                }
+                            }
+                        } else if pos > 0 {
+                            if let Some(session) = &mut self.repeat.active_session {
+                                session.pop_insert_char();
+                            }
                             let prev = prev_char_byte(rope, pos);
                             self.queue_edit_tx(
                                 snap.buf_id,
@@ -772,6 +1014,9 @@ impl ModeVimPlugin {
                         PluginDispatch::Handled
                     }
                     KeyCode::Delete => {
+                        if let Some(session) = &mut self.repeat.active_session {
+                            session.reset_on_cursor_move();
+                        }
                         let pos = clamp_byte_to_char_boundary(rope, sel.head);
                         if pos < rope.len_bytes() {
                             let next = next_char_byte(rope, pos);
@@ -789,6 +1034,9 @@ impl ModeVimPlugin {
                         PluginDispatch::Handled
                     }
                     KeyCode::Left => {
+                        if let Some(session) = &mut self.repeat.active_session {
+                            session.reset_on_cursor_move();
+                        }
                         let pos = prev_char_byte(rope, sel.head);
                         let line = rope.byte_to_line(pos);
                         let col = char_col_on_line(rope, line, pos);
@@ -806,6 +1054,9 @@ impl ModeVimPlugin {
                         PluginDispatch::Handled
                     }
                     KeyCode::Right => {
+                        if let Some(session) = &mut self.repeat.active_session {
+                            session.reset_on_cursor_move();
+                        }
                         let pos = next_char_byte(rope, sel.head);
                         let line = rope.byte_to_line(pos);
                         let col = char_col_on_line(rope, line, pos);
@@ -823,6 +1074,9 @@ impl ModeVimPlugin {
                         PluginDispatch::Handled
                     }
                     KeyCode::Up | KeyCode::Down => {
+                        if let Some(session) = &mut self.repeat.active_session {
+                            session.reset_on_cursor_move();
+                        }
                         let cur_line = rope.byte_to_line(clamp_insert_cursor(rope, sel.head));
                         let desired_col = sel
                             .goal_column
@@ -849,6 +1103,9 @@ impl ModeVimPlugin {
                         PluginDispatch::Handled
                     }
                     KeyCode::Home => {
+                        if let Some(session) = &mut self.repeat.active_session {
+                            session.reset_on_cursor_move();
+                        }
                         let cur_line = rope.byte_to_line(clamp_insert_cursor(rope, sel.head));
                         let (line_start, _, _) = line_bounds(rope, cur_line);
                         self.queue_cursor_tx(
@@ -865,6 +1122,9 @@ impl ModeVimPlugin {
                         PluginDispatch::Handled
                     }
                     KeyCode::End => {
+                        if let Some(session) = &mut self.repeat.active_session {
+                            session.reset_on_cursor_move();
+                        }
                         let cur_line = rope.byte_to_line(clamp_insert_cursor(rope, sel.head));
                         let (_, content_end, _) = line_bounds(rope, cur_line);
                         self.queue_cursor_tx(
@@ -883,7 +1143,55 @@ impl ModeVimPlugin {
                     _ => PluginDispatch::Pass,
                 }
             }
-            EditIntent::Text(text_intent) => self.handle_text_intent(&snap, text_intent, ctx),
+            EditIntent::Text(text_intent) => {
+                if is_replace {
+                    match text_intent {
+                        TextIntent::Insert { text } => {
+                            let (change, next_pos, stack) =
+                                plan_replace_text_step(rope, sel.head, text);
+                            if let Some(session) = &mut self.repeat.active_session {
+                                session.push_replace_batch(text, stack);
+                            }
+                            self.queue_changes_tx(
+                                snap.buf_id,
+                                snap.view_id,
+                                vec![change],
+                                Selection::cursor(next_pos),
+                                None,
+                                ctx,
+                            );
+                            return PluginDispatch::Handled;
+                        }
+                        TextIntent::CompositionCommit {
+                            start_byte,
+                            end_byte,
+                            text,
+                        } => {
+                            let (change, next_pos, stack) =
+                                plan_replace_range_step(rope, *start_byte, *end_byte, text);
+                            if let Some(session) = &mut self.repeat.active_session {
+                                session.push_replace_batch(text, stack);
+                            }
+                            self.queue_changes_tx(
+                                snap.buf_id,
+                                snap.view_id,
+                                vec![change],
+                                Selection::cursor(next_pos),
+                                None,
+                                ctx,
+                            );
+                            return PluginDispatch::Handled;
+                        }
+                        _ => {}
+                    }
+                } else if let TextIntent::Insert { text }
+                | TextIntent::CompositionCommit { text, .. } = text_intent
+                    && let Some(session) = &mut self.repeat.active_session
+                {
+                    session.push_insert_str(text);
+                }
+                self.handle_text_intent(&snap, text_intent, ctx)
+            }
             EditIntent::Command { .. } => PluginDispatch::Pass,
         }
     }
@@ -934,6 +1242,9 @@ impl ModeVimPlugin {
             self.pending.prefix = None;
             if prefix == PendingPrefix::Window {
                 return self.handle_window_followup(chord, &snap, ctx);
+            }
+            if prefix == PendingPrefix::ReplaceChar {
+                return self.handle_replace_char_followup(chord, &snap, ctx);
             }
             let KeyCode::Char(c) = chord.key else {
                 self.clear_pending(ctx);
@@ -1079,6 +1390,19 @@ impl ModeVimPlugin {
                 }
                 PluginDispatch::Handled
             }
+            'a' | 'x' if self.pending.operator.is_none() => {
+                let increment = c.eq_ignore_ascii_case(&'a');
+                let count = self.pending.effective_count();
+                self.clear_pending(ctx);
+                match self.mode {
+                    VimMode::Normal => self.apply_adjust_number_normal(increment, count, snap, ctx),
+                    VimMode::Visual | VimMode::VisualLine => {
+                        self.apply_adjust_number_visual(increment, count, snap, ctx);
+                    }
+                    _ => {}
+                }
+                PluginDispatch::Handled
+            }
             'w' => {
                 self.pending.prefix = Some(PendingPrefix::Window);
                 self.sync_pending_spec(ctx);
@@ -1153,6 +1477,40 @@ impl ModeVimPlugin {
                         ctx.queue_view_action(ViewAction::TabPrev { count });
                     }
                     return PluginDispatch::Handled;
+                }
+                if c == 'J' && self.pending.operator.is_none() {
+                    let count = self.pending.effective_count();
+                    self.clear_pending(ctx);
+                    if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+                        self.apply_visual_join(true, snap, ctx);
+                    } else {
+                        self.apply_normal_join(true, count, snap, ctx);
+                    }
+                    return PluginDispatch::Handled;
+                }
+                if let Some(case_op) = match c {
+                    'u' => Some(Operator::Lowercase),
+                    'U' => Some(Operator::Uppercase),
+                    '~' => Some(Operator::ToggleCase),
+                    _ => None,
+                } {
+                    return if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+                        self.clear_pending(ctx);
+                        self.apply_visual_operator(case_op, None, 1, false, snap, ctx);
+                        PluginDispatch::Handled
+                    } else if self.pending.operator.is_none() {
+                        self.pending.operator = Some(case_op);
+                        self.sync_pending_spec(ctx);
+                        PluginDispatch::Pending
+                    } else if self.pending.operator == Some(case_op) {
+                        let count = self.pending.effective_count();
+                        self.clear_pending(ctx);
+                        self.apply_linewise_operator(case_op, count, None, snap, ctx);
+                        PluginDispatch::Handled
+                    } else {
+                        self.clear_pending(ctx);
+                        PluginDispatch::Handled
+                    };
                 }
                 let op = self.pending.operator;
                 let reg = self.pending.register;
@@ -1250,7 +1608,7 @@ impl ModeVimPlugin {
                 }
                 PluginDispatch::Handled
             }
-            PendingPrefix::Window => PluginDispatch::Handled,
+            PendingPrefix::Window | PendingPrefix::ReplaceChar => PluginDispatch::Handled,
             PendingPrefix::RightBracket => {
                 let count = self.pending.effective_count();
                 self.clear_pending(ctx);
@@ -1272,6 +1630,30 @@ impl ModeVimPlugin {
                 PluginDispatch::Handled
             }
         }
+    }
+
+    fn handle_replace_char_followup(
+        &mut self,
+        chord: &KeyChord,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        let count = self.pending.effective_count();
+        self.clear_pending(ctx);
+        if chord.modifiers.ctrl || chord.modifiers.alt || chord.modifiers.meta {
+            return PluginDispatch::Handled;
+        }
+        let ch = match chord.key {
+            KeyCode::Char(c) => c,
+            KeyCode::Enter => '\n',
+            KeyCode::Tab => '\t',
+            _ => return PluginDispatch::Handled,
+        };
+        if let Some(plan) = plan_replace_fixed_chars(&snap.rope, snap.selection.head, count, ch) {
+            self.repeat.record(RepeatableEdit::ReplaceChar { count, ch });
+            self.queue_planned_edit(snap, plan, ctx);
+        }
+        PluginDispatch::Handled
     }
 
     fn set_soft_wrap(&self, target_wrap: Option<bool>, ctx: &mut PluginContext<'_>) {
@@ -1403,17 +1785,22 @@ impl ModeVimPlugin {
         }
 
         let count = self.pending.effective_count();
+        let raw_count = self.pending.raw_count();
         let reg = self.pending.register;
         self.clear_pending(ctx);
 
         match c {
             'i' => {
+                self.repeat
+                    .begin_session(false, InsertEntryKind::Insert, count);
                 self.transition_mode(VimMode::Insert, ctx);
                 PluginDispatch::Handled
             }
             'I' => {
                 let line = rope.byte_to_line(head);
                 let target = first_non_blank_byte(rope, line, true);
+                self.repeat
+                    .begin_session(false, InsertEntryKind::InsertFirstNonBlank, count);
                 self.transition_mode(VimMode::Insert, ctx);
                 self.queue_cursor_tx(snap.buf_id, snap.view_id, Selection::cursor(target), None, ctx);
                 PluginDispatch::Handled
@@ -1426,6 +1813,8 @@ impl ModeVimPlugin {
                 } else {
                     head
                 };
+                self.repeat
+                    .begin_session(false, InsertEntryKind::Append, count);
                 self.transition_mode(VimMode::Insert, ctx);
                 self.queue_cursor_tx(snap.buf_id, snap.view_id, Selection::cursor(target), None, ctx);
                 PluginDispatch::Handled
@@ -1433,6 +1822,8 @@ impl ModeVimPlugin {
             'A' => {
                 let line = rope.byte_to_line(head);
                 let (_, content_end, _) = line_bounds(rope, line);
+                self.repeat
+                    .begin_session(false, InsertEntryKind::AppendEnd, count);
                 self.transition_mode(VimMode::Insert, ctx);
                 self.queue_cursor_tx(
                     snap.buf_id,
@@ -1447,6 +1838,8 @@ impl ModeVimPlugin {
                 let line = rope.byte_to_line(head);
                 let (_, content_end, _) = line_bounds(rope, line);
                 let target = content_end.saturating_add(1);
+                self.repeat
+                    .begin_session(false, InsertEntryKind::OpenBelow, count);
                 self.transition_mode(VimMode::Insert, ctx);
                 self.queue_edit_tx(
                     snap.buf_id,
@@ -1463,6 +1856,8 @@ impl ModeVimPlugin {
             'O' => {
                 let line = rope.byte_to_line(head);
                 let (line_start, _, _) = line_bounds(rope, line);
+                self.repeat
+                    .begin_session(false, InsertEntryKind::OpenAbove, count);
                 self.transition_mode(VimMode::Insert, ctx);
                 self.queue_edit_tx(
                     snap.buf_id,
@@ -1474,6 +1869,50 @@ impl ModeVimPlugin {
                     ensure_cursor_visible(rope, snap.viewport, line_start),
                     ctx,
                 );
+                PluginDispatch::Handled
+            }
+            'r' => {
+                self.pending.count = raw_count;
+                self.pending.prefix = Some(PendingPrefix::ReplaceChar);
+                self.sync_pending_spec(ctx);
+                PluginDispatch::Pending
+            }
+            'R' => {
+                self.repeat
+                    .begin_session(true, InsertEntryKind::Insert, count);
+                self.transition_mode(VimMode::Replace, ctx);
+                PluginDispatch::Handled
+            }
+            'D' => {
+                self.apply_motion_operator(Operator::Delete, Motion::LineEnd, count, reg, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'C' => {
+                self.apply_motion_operator(Operator::Change, Motion::LineEnd, count, reg, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'Y' => {
+                self.apply_linewise_operator(Operator::Yank, count, reg, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'S' => {
+                self.apply_linewise_operator(Operator::Change, count, reg, snap, ctx);
+                PluginDispatch::Handled
+            }
+            's' => {
+                self.apply_motion_operator(Operator::Change, Motion::Right, count, reg, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'J' => {
+                self.apply_normal_join(false, count, snap, ctx);
+                PluginDispatch::Handled
+            }
+            '~' => {
+                self.apply_toggle_char_case(count, snap, ctx);
+                PluginDispatch::Handled
+            }
+            '.' => {
+                self.apply_dot_repeat(raw_count, snap, ctx);
                 PluginDispatch::Handled
             }
             'v' => {
@@ -1583,6 +2022,7 @@ impl ModeVimPlugin {
         }
 
         let count = self.pending.effective_count();
+        let raw_count = self.pending.raw_count();
         let reg = self.pending.register;
         self.clear_pending(ctx);
 
@@ -1620,15 +2060,69 @@ impl ModeVimPlugin {
                 PluginDispatch::Handled
             }
             'd' | 'x' => {
-                self.apply_visual_operator(Operator::Delete, reg, snap, ctx);
+                self.apply_visual_operator(Operator::Delete, reg, 1, false, snap, ctx);
                 PluginDispatch::Handled
             }
-            'c' => {
-                self.apply_visual_operator(Operator::Change, reg, snap, ctx);
+            'D' | 'X' => {
+                self.apply_visual_operator(Operator::Delete, reg, 1, true, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'c' | 's' => {
+                self.apply_visual_operator(Operator::Change, reg, 1, false, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'C' | 'S' => {
+                self.apply_visual_operator(Operator::Change, reg, 1, true, snap, ctx);
                 PluginDispatch::Handled
             }
             'y' => {
-                self.apply_visual_operator(Operator::Yank, reg, snap, ctx);
+                self.apply_visual_operator(Operator::Yank, reg, 1, false, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'Y' => {
+                self.apply_visual_operator(Operator::Yank, reg, 1, true, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'u' => {
+                self.apply_visual_operator(Operator::Lowercase, None, 1, false, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'U' => {
+                self.apply_visual_operator(Operator::Uppercase, None, 1, false, snap, ctx);
+                PluginDispatch::Handled
+            }
+            '~' => {
+                self.apply_visual_operator(Operator::ToggleCase, None, 1, false, snap, ctx);
+                PluginDispatch::Handled
+            }
+            '>' => {
+                self.apply_visual_operator(
+                    Operator::Indent,
+                    None,
+                    raw_count.unwrap_or(1),
+                    true,
+                    snap,
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            '<' => {
+                self.apply_visual_operator(
+                    Operator::Outdent,
+                    None,
+                    raw_count.unwrap_or(1),
+                    true,
+                    snap,
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            '=' => {
+                self.apply_visual_operator(Operator::AutoIndent, None, 1, true, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'J' => {
+                self.apply_visual_join(false, snap, ctx);
                 PluginDispatch::Handled
             }
             '/' | '?' => {
@@ -1713,15 +2207,38 @@ impl ModeVimPlugin {
             op == Operator::Change,
         );
         let Some((start, end, linewise)) = outcome.op_range else {
+            if op == Operator::Change && matches!(motion, Motion::LineEnd | Motion::Right) {
+                self.repeat.begin_session(
+                    false,
+                    InsertEntryKind::ChangeMotion { motion, count },
+                    1,
+                );
+                self.apply_char_range_operator(op, head, head, reg, snap, ctx);
+            }
             return;
         };
+
+        if op == Operator::Change {
+            self.repeat.begin_session(
+                false,
+                InsertEntryKind::ChangeMotion { motion, count },
+                1,
+            );
+        } else if op != Operator::Yank {
+            self.repeat.record(RepeatableEdit::OperatorMotion {
+                op,
+                motion,
+                count,
+                register: reg,
+            });
+        }
 
         if linewise {
             let start_line = rope.byte_to_line(head);
             let end_line = rope.byte_to_line(outcome.cursor);
             let lo = start_line.min(end_line);
             let hi = start_line.max(end_line);
-            self.apply_line_range_operator(op, lo, hi, reg, snap, ctx);
+            self.apply_line_range_operator(op, lo, hi, reg, 1, snap, ctx);
         } else {
             self.apply_char_range_operator(op, start, end, reg, snap, ctx);
         }
@@ -1739,13 +2256,41 @@ impl ModeVimPlugin {
         if let Some((start_line, end_line)) =
             resolve_paragraph_lines(&snap.rope, snap.selection.head, obj, count)
         {
-            self.apply_line_range_operator(op, start_line, end_line, reg, snap, ctx);
+            if op == Operator::Change {
+                self.repeat.begin_session(
+                    false,
+                    InsertEntryKind::ChangeTextObj { obj, count },
+                    1,
+                );
+            } else if op != Operator::Yank {
+                self.repeat.record(RepeatableEdit::OperatorTextObj {
+                    op,
+                    obj,
+                    count,
+                    register: reg,
+                });
+            }
+            self.apply_line_range_operator(op, start_line, end_line, reg, 1, snap, ctx);
             return;
         }
         let Some((start, end)) = resolve_text_object(&snap.rope, snap.selection.head, obj, count)
         else {
             return;
         };
+        if op == Operator::Change {
+            self.repeat.begin_session(
+                false,
+                InsertEntryKind::ChangeTextObj { obj, count },
+                1,
+            );
+        } else if op != Operator::Yank {
+            self.repeat.record(RepeatableEdit::OperatorTextObj {
+                op,
+                obj,
+                count,
+                register: reg,
+            });
+        }
         self.apply_char_range_operator(op, start, end, reg, snap, ctx);
     }
 
@@ -1835,7 +2380,17 @@ impl ModeVimPlugin {
         let end_line = start_line
             .saturating_add(count.saturating_sub(1))
             .min(rope.len_lines().saturating_sub(1));
-        self.apply_line_range_operator(op, start_line, end_line, reg, snap, ctx);
+        if op == Operator::Change {
+            self.repeat
+                .begin_session(false, InsertEntryKind::ChangeLines { count }, 1);
+        } else if op != Operator::Yank {
+            self.repeat.record(RepeatableEdit::OperatorLinewise {
+                op,
+                count,
+                register: reg,
+            });
+        }
+        self.apply_line_range_operator(op, start_line, end_line, reg, 1, snap, ctx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1845,6 +2400,7 @@ impl ModeVimPlugin {
         start_line: usize,
         end_line: usize,
         reg: Option<char>,
+        indent_levels: usize,
         snap: &ActiveSnapshot,
         ctx: &mut PluginContext<'_>,
     ) {
@@ -1912,6 +2468,43 @@ impl ModeVimPlugin {
                     ctx,
                 );
             }
+            Operator::Lowercase | Operator::Uppercase | Operator::ToggleCase => {
+                let Some(case_mode) = op.case_transform() else {
+                    return;
+                };
+                let (first_start, _, _) = line_bounds(rope, start_line);
+                let (_, last_content_end, _) = line_bounds(rope, end_line);
+                let cursor = first_non_blank_byte(rope, start_line, false);
+                self.transition_mode(VimMode::Normal, ctx);
+                if let Some(plan) =
+                    plan_case_range(rope, first_start, last_content_end, case_mode, cursor)
+                {
+                    self.queue_planned_edit(snap, plan, ctx);
+                } else {
+                    self.queue_cursor_tx(
+                        snap.buf_id,
+                        snap.view_id,
+                        Selection::cursor(cursor),
+                        None,
+                        ctx,
+                    );
+                }
+            }
+            Operator::Indent | Operator::Outdent | Operator::AutoIndent => {
+                let Some(action) = op.indent_action() else {
+                    return;
+                };
+                let plan = plan_indent_lines(
+                    rope,
+                    start_line,
+                    end_line,
+                    action,
+                    indent_levels,
+                    self.indent,
+                );
+                self.transition_mode(VimMode::Normal, ctx);
+                self.queue_planned_edit(snap, plan, ctx);
+            }
         }
     }
 
@@ -1968,23 +2561,77 @@ impl ModeVimPlugin {
                     ctx,
                 );
             }
+            Operator::Lowercase | Operator::Uppercase | Operator::ToggleCase => {
+                let Some(case_mode) = op.case_transform() else {
+                    return;
+                };
+                let cursor = clamp_normal_cursor(rope, s);
+                self.transition_mode(VimMode::Normal, ctx);
+                if let Some(plan) = plan_case_range(rope, s, e, case_mode, cursor) {
+                    self.queue_planned_edit(snap, plan, ctx);
+                } else {
+                    self.queue_cursor_tx(
+                        snap.buf_id,
+                        snap.view_id,
+                        Selection::cursor(cursor),
+                        None,
+                        ctx,
+                    );
+                }
+            }
+            Operator::Indent | Operator::Outdent | Operator::AutoIndent => {
+                let (start_line, end_line) = char_range_to_indent_lines(rope, s, e);
+                self.apply_line_range_operator(op, start_line, end_line, reg, 1, snap, ctx);
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_visual_operator(
         &mut self,
         op: Operator,
         reg: Option<char>,
+        indent_levels: usize,
+        force_linewise: bool,
         snap: &ActiveSnapshot,
         ctx: &mut PluginContext<'_>,
     ) {
         let rope = &snap.rope;
         let sel = snap.selection;
+        let is_linewise =
+            self.mode == VimMode::VisualLine || force_linewise || op.indent_action().is_some();
 
-        if self.mode == VimMode::VisualLine {
+        if is_linewise {
             let l1 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, sel.anchor));
             let l2 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, sel.head));
-            self.apply_line_range_operator(op, l1.min(l2), l1.max(l2), reg, snap, ctx);
+            let lo = l1.min(l2);
+            let hi = l1.max(l2);
+            let line_count = hi.saturating_sub(lo).saturating_add(1);
+            if op == Operator::Change {
+                self.repeat.begin_session(
+                    false,
+                    InsertEntryKind::ChangeVisual {
+                        linewise: true,
+                        char_len: 0,
+                        line_count,
+                    },
+                    1,
+                );
+            } else if op != Operator::Yank {
+                self.repeat.record(RepeatableEdit::VisualOperator {
+                    op,
+                    linewise: true,
+                    char_len: 0,
+                    line_count,
+                    indent_levels: if op.indent_action().is_some() {
+                        indent_levels.max(1)
+                    } else {
+                        1
+                    },
+                    register: reg,
+                });
+            }
+            self.apply_line_range_operator(op, lo, hi, reg, indent_levels, snap, ctx);
             return;
         }
 
@@ -2001,6 +2648,29 @@ impl ModeVimPlugin {
         } else {
             hi
         };
+        let char_len = rope
+            .get_byte_slice(lo..end)
+            .map_or(1, |s| s.chars().count().max(1));
+        if op == Operator::Change {
+            self.repeat.begin_session(
+                false,
+                InsertEntryKind::ChangeVisual {
+                    linewise: false,
+                    char_len,
+                    line_count: 1,
+                },
+                1,
+            );
+        } else if op != Operator::Yank {
+            self.repeat.record(RepeatableEdit::VisualOperator {
+                op,
+                linewise: false,
+                char_len,
+                line_count: 1,
+                indent_levels: 1,
+                register: reg,
+            });
+        }
         self.apply_char_range_operator(op, lo, end, reg, snap, ctx);
     }
 
@@ -2027,12 +2697,16 @@ impl ModeVimPlugin {
             end = next_char_byte(rope, end);
         }
         if end > head {
+            self.repeat.record(RepeatableEdit::DeleteChars {
+                count,
+                register: reg,
+            });
             self.apply_char_range_operator(Operator::Delete, head, end, reg, snap, ctx);
         }
     }
 
     fn put_register(
-        &self,
+        &mut self,
         after: bool,
         count: usize,
         reg: Option<char>,
@@ -2046,6 +2720,13 @@ impl ModeVimPlugin {
         if entry.text.is_empty() {
             return;
         }
+        let kind = entry.kind;
+        let entry_text = entry.text.clone();
+        self.repeat.record(RepeatableEdit::Put {
+            after,
+            count,
+            register: reg,
+        });
 
         let rope = &snap.rope;
         let head = clamp_normal_cursor(rope, snap.selection.head);
@@ -2053,11 +2734,11 @@ impl ModeVimPlugin {
         let (line_start, content_end, _) = line_bounds(rope, cur_line);
         let count = count.max(1);
 
-        match entry.kind {
+        match kind {
             RegisterKind::Charwise => {
-                let mut payload = String::with_capacity(entry.text.len().saturating_mul(count));
+                let mut payload = String::with_capacity(entry_text.len().saturating_mul(count));
                 for _ in 0..count {
-                    payload.push_str(&entry.text);
+                    payload.push_str(&entry_text);
                 }
                 let insert_at = if after && content_end > line_start {
                     next_char_byte(rope, head)
@@ -2080,7 +2761,7 @@ impl ModeVimPlugin {
                 );
             }
             RegisterKind::Linewise => {
-                let line_body = strip_line_ending(&entry.text);
+                let line_body = strip_line_ending(&entry_text);
                 let mut block = String::with_capacity(
                     line_body.len().saturating_mul(count).saturating_add(count),
                 );
@@ -2140,6 +2821,515 @@ impl ModeVimPlugin {
         }
     }
 
+    fn apply_normal_join(
+        &mut self,
+        raw: bool,
+        count: usize,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let rope = &snap.rope;
+        let head = clamp_normal_cursor(rope, snap.selection.head);
+        let start_line = rope.byte_to_line(head);
+        let lines_to_join = count.max(2);
+        let end_line = start_line
+            .saturating_add(lines_to_join.saturating_sub(1))
+            .min(rope.len_lines().saturating_sub(1));
+        if let Some(plan) = plan_join_lines(rope, start_line, end_line, raw) {
+            self.repeat.record(RepeatableEdit::Join { count, raw });
+            self.queue_planned_edit(snap, plan, ctx);
+        }
+    }
+
+    fn apply_visual_join(&mut self, raw: bool, snap: &ActiveSnapshot, ctx: &mut PluginContext<'_>) {
+        let rope = &snap.rope;
+        let l1 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, snap.selection.anchor));
+        let l2 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, snap.selection.head));
+        let lo = l1.min(l2);
+        let mut hi = l1.max(l2);
+        if hi == lo {
+            hi = lo.saturating_add(1).min(rope.len_lines().saturating_sub(1));
+        }
+        self.transition_mode(VimMode::Normal, ctx);
+        if let Some(plan) = plan_join_lines(rope, lo, hi, raw) {
+            let line_count = hi.saturating_sub(lo).saturating_add(1);
+            self.repeat.record(RepeatableEdit::Join {
+                count: line_count,
+                raw,
+            });
+            self.queue_planned_edit(snap, plan, ctx);
+        } else {
+            let cursor = clamp_normal_cursor(rope, snap.selection.head);
+            self.queue_cursor_tx(snap.buf_id, snap.view_id, Selection::cursor(cursor), None, ctx);
+        }
+    }
+
+    fn apply_toggle_char_case(
+        &mut self,
+        count: usize,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        if let Some(plan) = plan_toggle_chars(&snap.rope, snap.selection.head, count) {
+            self.repeat
+                .record(RepeatableEdit::ToggleCharCase { count });
+            self.queue_planned_edit(snap, plan, ctx);
+        }
+    }
+
+    fn apply_adjust_number_normal(
+        &mut self,
+        increment: bool,
+        count: usize,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        if let Some(plan) = plan_adjust_number_normal(&snap.rope, snap.selection.head, increment, count)
+        {
+            self.repeat
+                .record(RepeatableEdit::AdjustNumber { increment, count });
+            self.queue_planned_edit(snap, plan, ctx);
+        }
+    }
+
+    fn apply_adjust_number_visual(
+        &mut self,
+        increment: bool,
+        count: usize,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let linewise = self.mode == VimMode::VisualLine;
+        self.transition_mode(VimMode::Normal, ctx);
+        if let Some(plan) = plan_adjust_number_visual(
+            &snap.rope,
+            snap.selection.anchor,
+            snap.selection.head,
+            linewise,
+            increment,
+            count,
+        ) {
+            self.repeat
+                .record(RepeatableEdit::AdjustNumber { increment, count });
+            self.queue_planned_edit(snap, plan, ctx);
+        } else {
+            let cursor = clamp_normal_cursor(&snap.rope, snap.selection.head);
+            self.queue_cursor_tx(snap.buf_id, snap.view_id, Selection::cursor(cursor), None, ctx);
+        }
+    }
+
+    fn apply_dot_repeat(
+        &mut self,
+        count_override: Option<usize>,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let Some(edit) = self.repeat.last_edit().cloned() else {
+            return;
+        };
+        match edit {
+            RepeatableEdit::Insert { entry, count, text } => {
+                self.replay_insert_repeat(entry, count, count_override, &text, snap, ctx);
+            }
+            RepeatableEdit::Replace { count, text } => {
+                let effective = count_override.unwrap_or(count).max(1);
+                let payload = text.repeat(effective);
+                if payload.is_empty() {
+                    return;
+                }
+                let head = clamp_normal_cursor(&snap.rope, snap.selection.head);
+                let (change, next_pos, _) = plan_replace_text_step(&snap.rope, head, &payload);
+                let last_len = payload.chars().next_back().map_or(0, char::len_utf8);
+                let cursor = if payload.ends_with('\n') {
+                    next_pos
+                } else {
+                    next_pos.saturating_sub(last_len)
+                };
+                self.repeat.record(RepeatableEdit::Replace {
+                    count: effective,
+                    text,
+                });
+                self.queue_changes_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    vec![change],
+                    Selection::cursor(cursor),
+                    None,
+                    ctx,
+                );
+            }
+            RepeatableEdit::OperatorMotion {
+                op,
+                motion,
+                count,
+                register,
+            } => {
+                self.apply_motion_operator(
+                    op,
+                    motion,
+                    count_override.unwrap_or(count),
+                    register,
+                    snap,
+                    ctx,
+                );
+            }
+            RepeatableEdit::OperatorTextObj {
+                op,
+                obj,
+                count,
+                register,
+            } => {
+                self.apply_text_object_operator(
+                    op,
+                    obj,
+                    count_override.unwrap_or(count),
+                    register,
+                    snap,
+                    ctx,
+                );
+            }
+            RepeatableEdit::OperatorLinewise {
+                op,
+                count,
+                register,
+            } => {
+                self.apply_linewise_operator(
+                    op,
+                    count_override.unwrap_or(count),
+                    register,
+                    snap,
+                    ctx,
+                );
+            }
+            RepeatableEdit::VisualOperator {
+                op,
+                linewise,
+                char_len,
+                line_count,
+                indent_levels,
+                register,
+            } => {
+                let rope = &snap.rope;
+                let head = clamp_normal_cursor(rope, snap.selection.head);
+                if linewise || op.indent_action().is_some() {
+                    let start_line = rope.byte_to_line(head);
+                    let target_lines = count_override.unwrap_or(line_count).max(1);
+                    let end_line = start_line
+                        .saturating_add(target_lines.saturating_sub(1))
+                        .min(rope.len_lines().saturating_sub(1));
+                    let levels = indent_levels.max(1);
+                    self.repeat.record(RepeatableEdit::VisualOperator {
+                        op,
+                        linewise: true,
+                        char_len: 0,
+                        line_count: target_lines,
+                        indent_levels: levels,
+                        register,
+                    });
+                    self.apply_line_range_operator(
+                        op,
+                        start_line,
+                        end_line,
+                        register,
+                        levels,
+                        snap,
+                        ctx,
+                    );
+                } else {
+                    let effective = count_override.unwrap_or(char_len).max(1);
+                    let line = rope.byte_to_line(head);
+                    let (_, content_end, _) = line_bounds(rope, line);
+                    let mut end = head;
+                    for _ in 0..effective {
+                        if end >= content_end {
+                            break;
+                        }
+                        end = next_char_byte(rope, end);
+                    }
+                    self.repeat.record(RepeatableEdit::VisualOperator {
+                        op,
+                        linewise: false,
+                        char_len: effective,
+                        line_count: 1,
+                        indent_levels: 1,
+                        register,
+                    });
+                    self.apply_char_range_operator(op, head, end, register, snap, ctx);
+                }
+            }
+            RepeatableEdit::DeleteChars { count, register } => {
+                self.delete_chars_under_cursor(
+                    count_override.unwrap_or(count),
+                    register,
+                    snap,
+                    ctx,
+                );
+            }
+            RepeatableEdit::Put {
+                after,
+                count,
+                register,
+            } => {
+                self.put_register(after, count_override.unwrap_or(count), register, snap, ctx);
+            }
+            RepeatableEdit::ReplaceChar { count, ch } => {
+                let effective = count_override.unwrap_or(count);
+                if let Some(plan) =
+                    plan_replace_fixed_chars(&snap.rope, snap.selection.head, effective, ch)
+                {
+                    self.repeat
+                        .record(RepeatableEdit::ReplaceChar { count: effective, ch });
+                    self.queue_planned_edit(snap, plan, ctx);
+                }
+            }
+            RepeatableEdit::Join { count, raw } => {
+                self.apply_normal_join(raw, count_override.unwrap_or(count), snap, ctx);
+            }
+            RepeatableEdit::ToggleCharCase { count } => {
+                self.apply_toggle_char_case(count_override.unwrap_or(count), snap, ctx);
+            }
+            RepeatableEdit::AdjustNumber { increment, count } => {
+                self.apply_adjust_number_normal(
+                    increment,
+                    count_override.unwrap_or(count),
+                    snap,
+                    ctx,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_insert_repeat(
+        &mut self,
+        entry: InsertEntryKind,
+        recorded_count: usize,
+        count_override: Option<usize>,
+        text: &str,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let rope = &snap.rope;
+        let head = clamp_normal_cursor(rope, snap.selection.head);
+        let cur_line = rope.byte_to_line(head);
+        let (line_start, content_end, _) = line_bounds(rope, cur_line);
+        let effective = count_override.unwrap_or(recorded_count).max(1);
+
+        let (del_start, del_end, payload, is_linewise_change) = match entry.clone() {
+            InsertEntryKind::Insert => (head, head, text.repeat(effective), false),
+            InsertEntryKind::InsertFirstNonBlank => {
+                let pos = first_non_blank_byte(rope, cur_line, true);
+                (pos, pos, text.repeat(effective), false)
+            }
+            InsertEntryKind::Append => {
+                let pos = if content_end > line_start {
+                    next_char_byte(rope, head)
+                } else {
+                    head
+                };
+                (pos, pos, text.repeat(effective), false)
+            }
+            InsertEntryKind::AppendEnd => (content_end, content_end, text.repeat(effective), false),
+            InsertEntryKind::OpenBelow => {
+                let unit = format!("\n{text}");
+                (content_end, content_end, unit.repeat(effective), false)
+            }
+            InsertEntryKind::OpenAbove => {
+                let unit = format!("{text}\n");
+                let payload = unit.repeat(effective);
+                let cursor_after = if text.is_empty() {
+                    line_start
+                } else {
+                    let last_len = text.chars().next_back().map_or(0, char::len_utf8);
+                    line_start.saturating_add(text.len()).saturating_sub(last_len)
+                };
+                self.repeat.record(RepeatableEdit::Insert {
+                    entry,
+                    count: effective,
+                    text: text.to_owned(),
+                });
+                self.queue_edit_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    line_start,
+                    line_start,
+                    payload,
+                    Selection::cursor(cursor_after),
+                    None,
+                    ctx,
+                );
+                return;
+            }
+            InsertEntryKind::ChangeMotion { motion, count } => {
+                let c = count_override.unwrap_or(count);
+                let outcome = resolve_motion(
+                    rope,
+                    head,
+                    snap.selection.goal_column,
+                    snap.viewport,
+                    motion,
+                    c,
+                    true,
+                );
+                if let Some((s, e, linewise)) = outcome.op_range {
+                    if linewise {
+                        let end_line = rope.byte_to_line(outcome.cursor);
+                        let lo = cur_line.min(end_line);
+                        let hi = cur_line.max(end_line);
+                        let (ls, _, _) = line_bounds(rope, lo);
+                        let (_, lc, _) = line_bounds(rope, hi);
+                        (ls, lc, text.to_owned(), true)
+                    } else {
+                        (s, e, text.to_owned(), false)
+                    }
+                } else if matches!(motion, Motion::LineEnd | Motion::Right) {
+                    (head, head, text.to_owned(), false)
+                } else {
+                    return;
+                }
+            }
+            InsertEntryKind::ChangeTextObj { obj, count } => {
+                let c = count_override.unwrap_or(count);
+                if let Some((lo, hi)) = resolve_paragraph_lines(rope, head, obj, c) {
+                    let (ls, _, _) = line_bounds(rope, lo);
+                    let (_, lc, _) = line_bounds(rope, hi);
+                    (ls, lc, text.to_owned(), true)
+                } else {
+                    let Some((s, e)) = resolve_text_object(rope, head, obj, c) else {
+                        return;
+                    };
+                    (s, e, text.to_owned(), false)
+                }
+            }
+            InsertEntryKind::ChangeLines { count } => {
+                let c = count_override.unwrap_or(count).max(1);
+                let end_line = cur_line
+                    .saturating_add(c.saturating_sub(1))
+                    .min(rope.len_lines().saturating_sub(1));
+                let (ls, _, _) = line_bounds(rope, cur_line);
+                let (_, lc, _) = line_bounds(rope, end_line);
+                (ls, lc, text.to_owned(), true)
+            }
+            InsertEntryKind::ChangeVisual {
+                linewise,
+                char_len,
+                line_count,
+            } => {
+                if linewise {
+                    let c = count_override.unwrap_or(line_count).max(1);
+                    let end_line = cur_line
+                        .saturating_add(c.saturating_sub(1))
+                        .min(rope.len_lines().saturating_sub(1));
+                    let (ls, _, _) = line_bounds(rope, cur_line);
+                    let (_, lc, _) = line_bounds(rope, end_line);
+                    (ls, lc, text.to_owned(), true)
+                } else {
+                    let c = count_override.unwrap_or(char_len).max(1);
+                    let mut end = head;
+                    for _ in 0..c {
+                        if end >= content_end {
+                            break;
+                        }
+                        end = next_char_byte(rope, end);
+                    }
+                    (head, end, text.to_owned(), false)
+                }
+            }
+        };
+
+        if del_start == del_end && payload.is_empty() {
+            return;
+        }
+        if del_end > del_start {
+            let mut deleted = rope
+                .get_byte_slice(del_start..del_end)
+                .map_or_else(String::new, |s| s.to_string());
+            let kind = if is_linewise_change {
+                if !deleted.ends_with('\n') {
+                    deleted.push('\n');
+                }
+                RegisterKind::Linewise
+            } else {
+                RegisterKind::Charwise
+            };
+            self.registers.set_delete(None, deleted, kind);
+        }
+
+        let cursor_after = if payload.is_empty() {
+            clamp_post_delete_normal(rope, del_start, del_end)
+        } else if payload.ends_with('\n') {
+            del_start.saturating_add(payload.len())
+        } else {
+            let last_len = payload.chars().next_back().map_or(0, char::len_utf8);
+            del_start
+                .saturating_add(payload.len())
+                .saturating_sub(last_len)
+        };
+
+        self.repeat.record(RepeatableEdit::Insert {
+            entry,
+            count: effective,
+            text: text.to_owned(),
+        });
+        self.queue_edit_tx(
+            snap.buf_id,
+            snap.view_id,
+            del_start,
+            del_end,
+            payload,
+            Selection::cursor(cursor_after),
+            None,
+            ctx,
+        );
+    }
+
+    fn queue_planned_edit(
+        &self,
+        snap: &ActiveSnapshot,
+        plan: PlannedEdit,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        if plan.changes.is_empty() {
+            self.queue_cursor_tx(
+                snap.buf_id,
+                snap.view_id,
+                Selection::cursor(plan.cursor),
+                None,
+                ctx,
+            );
+        } else {
+            self.queue_changes_tx(
+                snap.buf_id,
+                snap.view_id,
+                plan.changes,
+                Selection::cursor(plan.cursor),
+                None,
+                ctx,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_changes_tx(
+        &self,
+        buf_id: BufferId,
+        view_id: ViewId,
+        changes: Vec<TextChange>,
+        selection: Selection,
+        viewport: Option<Viewport>,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let mut builder = Transaction::builder(buf_id)
+            .target_view(view_id)
+            .origin(self.origin())
+            .changes(changes)
+            .set_selections(SelectionSet::single(selection));
+        if let Some(vp) = viewport {
+            builder = builder.viewport(vp);
+        }
+        ctx.queue_transaction(builder.build());
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn queue_edit_tx(
         &self,
@@ -2196,16 +3386,21 @@ impl ModeVimPlugin {
                     self.cmdline_input.clear();
                 }
                 if let Some(snap) = ActiveSnapshot::capture(ctx) {
-                    let target = clamp_normal_cursor(&snap.rope, snap.selection.head);
-                    self.transition_mode(VimMode::Normal, ctx);
-                    self.queue_cursor_tx(
-                        snap.buf_id,
-                        snap.view_id,
-                        Selection::cursor(target),
-                        None,
-                        ctx,
-                    );
+                    if matches!(self.mode, VimMode::Insert | VimMode::Replace) {
+                        self.finish_insert_or_replace_on_escape(&snap, ctx);
+                    } else {
+                        let target = clamp_normal_cursor(&snap.rope, snap.selection.head);
+                        self.transition_mode(VimMode::Normal, ctx);
+                        self.queue_cursor_tx(
+                            snap.buf_id,
+                            snap.view_id,
+                            Selection::cursor(target),
+                            None,
+                            ctx,
+                        );
+                    }
                 } else {
+                    self.repeat.clear_session();
                     self.transition_mode(VimMode::Normal, ctx);
                 }
                 PluginDispatch::Handled
@@ -2329,12 +3524,14 @@ impl Plugin for ModeVimPlugin {
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) {
         self.clear_pending(ctx);
+        self.repeat.clear_session();
         self.cmdline_input.clear();
         self.transition_mode(VimMode::Normal, ctx);
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) {
         self.clear_pending(ctx);
+        self.repeat.clear_session();
         if self.owns_cmdline(ctx) {
             ctx.clear_overlay();
         }
@@ -2354,6 +3551,7 @@ impl Plugin for ModeVimPlugin {
             .and_then(serde_json::Value::as_str)
             .and_then(|raw| Uri::parse(raw).or_else(|_| Uri::file(raw)).ok());
         self.spell.apply_settings(settings, self.origin(), ctx);
+        self.indent = IndentConfig::from_settings(settings);
     }
 
     fn handle_intent(
@@ -2379,7 +3577,9 @@ impl Plugin for ModeVimPlugin {
                 }
             }
             FocusTarget::BufferView(_) => match self.mode {
-                VimMode::Insert => self.handle_insert_intent(intent, ctx),
+                VimMode::Insert | VimMode::Replace => {
+                    self.handle_insert_or_replace_intent(intent, ctx)
+                }
                 VimMode::Normal | VimMode::Visual | VimMode::VisualLine => match intent {
                     EditIntent::KeyChord(chord) => self.handle_modal_chord(chord, ctx),
                     EditIntent::Text(
@@ -2585,6 +3785,7 @@ impl Plugin for ModeVimPlugin {
             && previous != current
             && self.mode != VimMode::Normal
         {
+            self.repeat.clear_session();
             self.transition_mode(VimMode::Normal, ctx);
         }
     }
@@ -2772,6 +3973,9 @@ const fn char_to_operator(c: char) -> Option<Operator> {
         'd' => Some(Operator::Delete),
         'c' => Some(Operator::Change),
         'y' => Some(Operator::Yank),
+        '>' => Some(Operator::Indent),
+        '<' => Some(Operator::Outdent),
+        '=' => Some(Operator::AutoIndent),
         _ => None,
     }
 }
