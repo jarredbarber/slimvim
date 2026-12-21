@@ -351,7 +351,10 @@ impl FileService {
             });
         }
 
-        let bytes = std::fs::read(&canon_path)?;
+        let file = std::fs::File::open(&canon_path)?;
+        let mut bytes = Vec::with_capacity(usize::try_from(disk_len).unwrap_or(0));
+        file.take(self.max_file_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)?;
         let actual_len = bytes.len() as u64;
         if actual_len > self.max_file_bytes {
             return Err(FileServiceError::TooLarge {
@@ -495,6 +498,9 @@ impl FileService {
         let mut queue: Vec<(PathBuf, usize)> = vec![(canon_dir.clone(), 0)];
 
         while let Some((cur_dir, depth)) = queue.pop() {
+            if entries.len() >= MAX_LIST_ENTRIES {
+                break;
+            }
             let Ok(read_dir) = std::fs::read_dir(&cur_dir) else {
                 continue;
             };
@@ -596,13 +602,6 @@ impl FileService {
         let canon_uri = Self::path_to_uri(&target)?;
         Ok(SystemResponse::RemoveOk { uri: canon_uri })
     }
-
-    pub fn mkdir(&self, uri: &Uri) -> Result<Uri, FileServiceError> {
-        Self::ensure_file_uri(uri)?;
-        let target = resolve_target_within_canon_root(&self.canon_root, Path::new(uri.path()))?;
-        std::fs::create_dir(&target)?;
-        Self::path_to_uri(&target)
-    }
 }
 
 enum AtomicWriteError {
@@ -700,22 +699,5 @@ mod tests {
             1,
             "second stat with unchanged mtime and byte_len must skip hashing"
         );
-    }
-
-    #[test]
-    fn mkdir_creates_directory_within_root_and_rejects_outside() {
-        let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
-        let svc = FileService::new(dir.path(), 1024).unwrap_or_else(|e| panic!("service: {e}"));
-        let sub_uri = FileService::path_to_uri(&svc.canon_root().join("nested"))
-            .unwrap_or_else(|e| panic!("uri: {e}"));
-        svc.mkdir(&sub_uri).unwrap_or_else(|e| panic!("mkdir: {e}"));
-        assert!(svc.canon_root().join("nested").is_dir());
-
-        let outside_uri = Uri::file("/tmp/slimvim-should-not-exist-outside")
-            .unwrap_or_else(|e| panic!("outside uri: {e}"));
-        assert!(matches!(
-            svc.mkdir(&outside_uri),
-            Err(FileServiceError::Guard(PathGuardError::OutsideRoot))
-        ));
     }
 }

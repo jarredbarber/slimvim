@@ -23,6 +23,7 @@ type WsStream =
 struct TestServer {
     addr: SocketAddr,
     canon_root: PathBuf,
+    state: AppState,
     _workspace: TempDir,
     _handle: tokio::task::JoinHandle<()>,
 }
@@ -42,7 +43,7 @@ async fn spawn_daemon(config_fn: impl FnOnce(&mut DaemonConfig)) -> TestServer {
     config_fn(&mut cfg);
 
     let state = AppState::new(cfg).unwrap_or_else(|e| panic!("app state: {e}"));
-    let router = build_router(state);
+    let router = build_router(state.clone());
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -58,6 +59,7 @@ async fn spawn_daemon(config_fn: impl FnOnce(&mut DaemonConfig)) -> TestServer {
     TestServer {
         addr,
         canon_root,
+        state,
         _workspace: workspace,
         _handle: handle,
     }
@@ -692,6 +694,87 @@ async fn watch_emits_created_modified_renamed_and_removed_events() {
         SystemResponse::UnwatchAck { .. } => {}
         other => panic!("expected UnwatchAck, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn ws_close_cleans_up_watchers_without_explicit_unwatch() {
+    let srv = spawn_daemon(|_| {}).await;
+    let root_uri = file_uri(&srv.canon_root);
+
+    let mut ws1 = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws1 connect: {code}"));
+    let mut ws2 = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws2 connect: {code}"));
+
+    match rpc_call(
+        &mut ws1,
+        1,
+        SystemRequest::Watch {
+            uri: root_uri.clone(),
+            recursive: true,
+        },
+    )
+    .await
+    {
+        SystemResponse::WatchAck { .. } => {}
+        other => panic!("ws1 expected WatchAck, got {other:?}"),
+    }
+
+    match rpc_call(
+        &mut ws2,
+        1,
+        SystemRequest::Watch {
+            uri: root_uri,
+            recursive: false,
+        },
+    )
+    .await
+    {
+        SystemResponse::WatchAck { .. } => {}
+        other => panic!("ws2 expected WatchAck, got {other:?}"),
+    }
+
+    assert_eq!(srv.state.watch_manager.connection_count(), 2);
+    assert_eq!(srv.state.watch_manager.watched_path_count(), 1);
+
+    // Close ws1 without calling Unwatch; ws2 must still keep the shared path watched.
+    let _ = ws1.close(None).await;
+    drop(ws1);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while srv.state.watch_manager.connection_count() != 1
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(srv.state.watch_manager.connection_count(), 1);
+    assert_eq!(srv.state.watch_manager.watched_path_count(), 1);
+
+    // Verify ws2 still receives events on the shared watch.
+    let probe = srv.canon_root.join("after_ws1_close.txt");
+    let probe_uri = file_uri(&probe);
+    std::fs::write(&probe, "still watched\n").unwrap_or_else(|e| panic!("write probe: {e}"));
+    let ev = recv_watch_event(&mut ws2, Duration::from_secs(3), |ev| {
+        matches!(ev, WatchEvent::Created { uri, .. } if uri == &probe_uri)
+    })
+    .await;
+    assert!(ev.is_some(), "ws2 must still receive WatchEvent after ws1 closes");
+
+    // Close ws2 without calling Unwatch; both connections and watched_paths must drop to 0.
+    let _ = ws2.close(None).await;
+    drop(ws2);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while (srv.state.watch_manager.connection_count() != 0
+        || srv.state.watch_manager.watched_path_count() != 0)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(srv.state.watch_manager.connection_count(), 0);
+    assert_eq!(srv.state.watch_manager.watched_path_count(), 0);
 }
 
 #[tokio::test]

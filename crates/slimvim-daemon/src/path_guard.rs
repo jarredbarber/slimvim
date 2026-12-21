@@ -161,19 +161,6 @@ pub fn resolve_candidate_within_canon_root(
     canonicalize_within_base(canon_base, &clean_abs)
 }
 
-/// Resolves a candidate path that may be either relative to `base` or already absolute inside
-/// `base`, always enforcing `resolve_within_root` containment semantics.
-pub fn resolve_candidate_within_root(
-    base: &Path,
-    candidate: &Path,
-) -> Result<PathBuf, PathGuardError> {
-    if candidate.as_os_str().is_empty() {
-        return Err(PathGuardError::InvalidPath);
-    }
-    let canon_base = canonicalize_root(base)?;
-    resolve_candidate_within_canon_root(&canon_base, candidate)
-}
-
 /// Resolves a target path for `write_cas` creation or `rename` destination where the leaf
 /// file does not yet exist, while still rejecting escaping symlinks and traversal.
 pub fn resolve_target_within_canon_root(
@@ -230,15 +217,6 @@ pub fn resolve_target_within_canon_root(
         return Err(PathGuardError::OutsideRoot);
     }
     Err(PathGuardError::InvalidPath)
-}
-
-/// Resolves a target path against `base`, allowing a nonexistent leaf when its parent exists inside `base`.
-pub fn resolve_target_within_root(
-    base: &Path,
-    candidate: &Path,
-) -> Result<PathBuf, PathGuardError> {
-    let canon_base = canonicalize_root(base)?;
-    resolve_target_within_canon_root(&canon_base, candidate)
 }
 
 /// Resolves a path that may already have been deleted (e.g. a `notify` removal event where both

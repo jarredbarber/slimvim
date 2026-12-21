@@ -146,10 +146,14 @@ impl WatchManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let prev_recursive = guard
-            .connections
-            .get(&conn_id)
-            .and_then(|c| c.watches.get(&canon_path).copied());
+        let Some(conn) = guard.connections.get(&conn_id) else {
+            return Err(FileServiceError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "connection closed before watch registration",
+            )));
+        };
+
+        let prev_recursive = conn.watches.get(&canon_path).copied();
 
         if prev_recursive == Some(recursive) {
             return FileService::path_to_uri(&canon_path);
@@ -172,6 +176,24 @@ impl WatchManager {
         }
 
         FileService::path_to_uri(&canon_path)
+    }
+
+    #[must_use]
+    pub fn connection_count(&self) -> usize {
+        self.registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .connections
+            .len()
+    }
+
+    #[must_use]
+    pub fn watched_path_count(&self) -> usize {
+        self.registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .watched_paths
+            .len()
     }
 
     pub fn unwatch(&self, conn_id: u64, uri: &Uri) -> Result<Uri, FileServiceError> {
@@ -439,4 +461,34 @@ fn build_removed(canon_root: &Path, path: &Path) -> Option<(PathBuf, WatchEvent)
     let canon = resolve_removed_within_canon_root(canon_root, path).ok()?;
     let uri = FileService::path_to_uri(&canon).ok()?;
     Some((canon, WatchEvent::Removed { uri }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn watch_after_unregister_connection_does_not_leak_watcher() {
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let fs = FileService::new(dir.path(), 1024 * 1024)
+            .unwrap_or_else(|e| panic!("file service: {e}"));
+        let wm = WatchManager::new(fs.clone()).unwrap_or_else(|e| panic!("watch manager: {e}"));
+        let root_uri =
+            FileService::path_to_uri(fs.canon_root()).unwrap_or_else(|e| panic!("uri: {e}"));
+
+        let (tx, _rx) = mpsc::channel(8);
+        wm.register_connection(42, tx);
+        assert_eq!(wm.connection_count(), 1);
+        wm.unregister_connection(42);
+        assert_eq!(wm.connection_count(), 0);
+
+        let res = wm.watch(42, &root_uri, true);
+        assert!(res.is_err());
+        assert_eq!(
+            wm.watched_path_count(),
+            0,
+            "watch() for disconnected conn must not leak into watched_paths"
+        );
+    }
 }

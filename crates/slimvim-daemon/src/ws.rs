@@ -27,7 +27,6 @@ struct ParsedOrigin<'a> {
     scheme: &'a str,
     host: &'a str,
     port: Option<u16>,
-    authority: &'a str,
 }
 
 fn parse_origin(raw: &str) -> Option<ParsedOrigin<'_>> {
@@ -89,7 +88,6 @@ fn parse_origin(raw: &str) -> Option<ParsedOrigin<'_>> {
         scheme,
         host,
         port,
-        authority: rest,
     })
 }
 
@@ -99,22 +97,65 @@ fn is_loopback_host(host: &str) -> bool {
         || host.eq_ignore_ascii_case("[::1]")
 }
 
+fn effective_port(scheme: &str, port: Option<u16>) -> Option<u16> {
+    port.or(match scheme {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    })
+}
+
 fn origin_matches(a: &ParsedOrigin<'_>, b: &ParsedOrigin<'_>) -> bool {
-    a.scheme == b.scheme && a.host.eq_ignore_ascii_case(b.host) && a.port == b.port
+    a.scheme == b.scheme
+        && a.host.eq_ignore_ascii_case(b.host)
+        && effective_port(a.scheme, a.port) == effective_port(b.scheme, b.port)
+}
+
+fn parse_host_authority(raw_host: &str) -> Option<(&str, Option<u16>)> {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['/', '?', '#', '@'])
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    if trimmed.starts_with('[') {
+        let close = trimmed.find(']')?;
+        let host = trimmed.get(..=close)?;
+        let after = trimmed.get(close + 1..)?;
+        if after.is_empty() {
+            Some((host, None))
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            Some((host, Some(port_str.parse::<u16>().ok()?)))
+        } else {
+            None
+        }
+    } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return None;
+        }
+        Some((h, Some(p.parse::<u16>().ok()?)))
+    } else {
+        Some((trimmed, None))
+    }
 }
 
 /// Validates the WebSocket upgrade `Origin` header.
 ///
-/// Rejects opaque `"null"` origins and untrusted cross-origin upgrades with `403 Forbidden`,
-/// while allowing absent `Origin` (non-browser clients), loopback hosts, same-origin `Host`
-/// matches, and explicitly configured `allowed_origins`.
+/// Rejects opaque `"null"` origins, multiple `Origin` headers, and untrusted cross-origin
+/// upgrades with `403 Forbidden`, while allowing absent `Origin` (non-browser clients),
+/// loopback hosts, same-origin `Host` matches, and explicitly configured `allowed_origins`.
 pub fn validate_ws_origin(
     headers: &HeaderMap,
     allowed_origins: &[String],
 ) -> Result<(), StatusCode> {
-    let Some(raw_origin) = headers.get(header::ORIGIN) else {
+    let mut origin_iter = headers.get_all(header::ORIGIN).iter();
+    let Some(raw_origin) = origin_iter.next() else {
         return Ok(());
     };
+    if origin_iter.next().is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let Ok(origin_str) = raw_origin.to_str() else {
         return Err(StatusCode::FORBIDDEN);
     };
@@ -132,7 +173,9 @@ pub fn validate_ws_origin(
     }
 
     if let Some(host_hdr) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
-        && parsed.authority.eq_ignore_ascii_case(host_hdr.trim())
+        && let Some((req_host, req_port)) = parse_host_authority(host_hdr)
+        && parsed.host.eq_ignore_ascii_case(req_host)
+        && parsed.port == req_port
     {
         return Ok(());
     }
@@ -436,5 +479,19 @@ mod tests {
             HeaderValue::from_static("http://editor.lan:8086"),
         );
         assert_eq!(validate_ws_origin(&same_host_hdr, &allowed), Ok(()));
+
+        let mut dup_origin_hdr = HeaderMap::new();
+        dup_origin_hdr.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://slimvim.jbarb.io"),
+        );
+        dup_origin_hdr.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert_eq!(
+            validate_ws_origin(&dup_origin_hdr, &allowed),
+            Err(StatusCode::FORBIDDEN)
+        );
     }
 }
