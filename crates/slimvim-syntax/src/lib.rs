@@ -280,10 +280,19 @@ impl SyntaxSession {
         let Some(tree) = self.tree.as_ref() else {
             return Ok(Vec::new());
         };
+        let bytes = source.as_bytes();
+        let clamped_start = start_byte.min(bytes.len());
+        let clamped_end = end_byte.min(bytes.len()).max(clamped_start);
+        if clamped_start == clamped_end {
+            return Ok(Vec::new());
+        }
+
         let mut cursor = QueryCursor::new();
-        cursor.set_byte_range(start_byte..end_byte);
+        cursor.set_byte_range(clamped_start..clamped_end);
         let capture_names = self.highlight_query.capture_names();
-        let mut matches = cursor.matches(&self.highlight_query, tree.root_node(), source.as_bytes());
+        let mut matches = cursor.matches(&self.highlight_query, tree.root_node(), |node: Node<'_>| {
+            core::iter::once(bytes.get(node.byte_range()).unwrap_or(&[]))
+        });
         let mut spans = Vec::new();
         while let Some(m) = matches.next() {
             for capture in m.captures() {

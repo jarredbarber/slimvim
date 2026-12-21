@@ -109,3 +109,19 @@ test('incremental edit, progress-callback cancellation, shifted fallback, and pa
     session.free();
   }
 });
+
+test('highlightCount does not trap on truncated source or inverted byte bounds in WASM', () => {
+  const session = new WasmSyntaxSession('rust');
+  const report = session.parse('pub fn foo() { let CONST = 1; }', null);
+  assert.equal(report.completed, true);
+
+  // Truncated source against stale syntax tree (triggers #match? predicates in tree-sitter-rust)
+  const truncatedCount = session.highlightCount('x', 0, 100);
+  assert.ok(truncatedCount >= 0);
+
+  // Inverted bounds (start > end) must clamp cleanly without trapping
+  const invertedCount = session.highlightCount('pub fn foo() { let CONST = 1; }', 20, 5);
+  assert.equal(invertedCount, 0);
+
+  session.free();
+});

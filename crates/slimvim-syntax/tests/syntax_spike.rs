@@ -120,3 +120,26 @@ fn progress_callback_cancels_mid_parse_keeps_shifted_fallback_and_reuses_parser(
     };
     assert_eq!(recovered_tree.root_node().start_byte(), 0);
 }
+
+#[test]
+fn highlight_range_is_panic_safe_on_truncated_source_and_inverted_bounds() {
+    let mut session = SyntaxSession::new(SyntaxLanguage::Rust)
+        .unwrap_or_else(|err| panic!("rust session: {err}"));
+    let report = session
+        .parse("pub fn foo() { let CONST = 1; }", None)
+        .unwrap_or_else(|err| panic!("rust parse: {err}"));
+    assert!(report.completed);
+
+    // Truncated source against a larger stale syntax tree triggers `#match?` predicate evaluation
+    // on out-of-bounds node ranges; must not panic.
+    let truncated = session
+        .highlight_range("x", 0, 100)
+        .unwrap_or_else(|err| panic!("highlight truncated source: {err}"));
+    let _ = truncated;
+
+    // Inverted byte bounds must clamp cleanly without error or panic.
+    let inverted = session
+        .highlight_range("pub fn foo() { let CONST = 1; }", 20, 5)
+        .unwrap_or_else(|err| panic!("highlight inverted bounds: {err}"));
+    assert!(inverted.is_empty());
+}
