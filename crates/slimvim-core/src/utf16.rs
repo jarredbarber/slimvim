@@ -90,3 +90,26 @@ pub fn str_utf16_to_utf8(s: &str, utf16_offset: usize) -> usize {
     }
     s.len()
 }
+
+fn trailing_eol_len(line: ropey::RopeSlice<'_>) -> usize {
+    let mut chars = line.chars_at(line.len_chars());
+    if let Some(last) = chars.prev()
+        && last == '\n'
+    {
+        if let Some(prev) = chars.prev()
+            && prev == '\r'
+        {
+            return 2;
+        }
+        return 1;
+    }
+    0
+}
+
+pub(crate) fn rope_line_content_byte_len(line: ropey::RopeSlice<'_>) -> usize {
+    line.len_bytes().saturating_sub(trailing_eol_len(line))
+}
+
+pub(crate) fn rope_line_content_char_len(line: ropey::RopeSlice<'_>) -> usize {
+    line.len_chars().saturating_sub(trailing_eol_len(line))
+}

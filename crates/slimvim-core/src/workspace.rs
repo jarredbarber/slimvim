@@ -246,6 +246,8 @@ impl Workspace {
             }
             if let Some(buf) = self.buffers.get(&buffer_id) {
                 active.buffer_id = buffer_id;
+                active.viewport.scroll_line = 0;
+                active.viewport.scroll_col = 0;
                 active.set_selections(SelectionSet::default(), buf);
                 active.clear_folds();
                 active.clear_virtual_lines();
@@ -378,13 +380,12 @@ impl Workspace {
             .get(&view_id)
             .ok_or(CoreError::ViewNotFound(view_id))?;
         let buffer_id = view.buffer_id;
-        let selections_before = Some(view.selections().clone());
 
         let buf = self
             .buffers
             .get_mut(&buffer_id)
             .ok_or(CoreError::BufferNotFound(buffer_id))?;
-        let Some(receipt) = buf.undo(selections_before)? else {
+        let Some(receipt) = buf.undo()? else {
             return Ok(None);
         };
 
@@ -398,13 +399,12 @@ impl Workspace {
             .get(&view_id)
             .ok_or(CoreError::ViewNotFound(view_id))?;
         let buffer_id = view.buffer_id;
-        let selections_before = Some(view.selections().clone());
 
         let buf = self
             .buffers
             .get_mut(&buffer_id)
             .ok_or(CoreError::BufferNotFound(buffer_id))?;
-        let Some(receipt) = buf.redo(selections_before)? else {
+        let Some(receipt) = buf.redo()? else {
             return Ok(None);
         };
 

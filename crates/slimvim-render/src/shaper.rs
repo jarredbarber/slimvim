@@ -92,7 +92,6 @@ pub fn shape_row_cells(
     cells: &[RenderCell],
     cw: f32,
     cursor_col: Option<usize>,
-    _cursor_is_block: bool,
     atlas: &GlyphAtlas,
     faces: &ShapeFaces<'_>,
     scratch_buf: &mut Option<UnicodeBuffer>,

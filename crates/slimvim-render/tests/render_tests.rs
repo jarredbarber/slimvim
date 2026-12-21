@@ -148,7 +148,7 @@ fn shaper_ascii_fast_path_matches_rustybuzz_and_splits_ligatures_at_cursor() {
     let cells: Vec<RenderCell> = sample.chars().map(plain_cell).collect();
     let mut fast_out: Vec<ShapedPlacement> = Vec::new();
     let mut scratch = None;
-    shape_row_cells(&cells, cw, None, false, &atlas, &faces, &mut scratch, &mut fast_out);
+    shape_row_cells(&cells, cw, None, &atlas, &faces, &mut scratch, &mut fast_out);
 
     let mut rb_out: Vec<ShapedPlacement> = Vec::new();
     let mut col = 0usize;
@@ -180,7 +180,7 @@ fn shaper_ascii_fast_path_matches_rustybuzz_and_splits_ligatures_at_cursor() {
     // Ligature sequence `->` shapes to a ligature when cursor is absent
     let lig_cells: Vec<RenderCell> = "->".chars().map(plain_cell).collect();
     let mut lig_out = Vec::new();
-    shape_row_cells(&lig_cells, cw, None, false, &atlas, &faces, &mut scratch, &mut lig_out);
+    shape_row_cells(&lig_cells, cw, None, &atlas, &faces, &mut scratch, &mut lig_out);
     let unshaped_hyphen = atlas.ascii_glyph_ids[b'-' as usize];
     let unshaped_gt = atlas.ascii_glyph_ids[b'>' as usize];
     assert!(
@@ -192,7 +192,7 @@ fn shaper_ascii_fast_path_matches_rustybuzz_and_splits_ligatures_at_cursor() {
 
     // Placing cursor on column 0 splits `->` so ligature does NOT span across cursor
     let mut split_out = Vec::new();
-    shape_row_cells(&lig_cells, cw, Some(0), true, &atlas, &faces, &mut scratch, &mut split_out);
+    shape_row_cells(&lig_cells, cw, Some(0), &atlas, &faces, &mut scratch, &mut split_out);
     assert_eq!(split_out.len(), 2);
     assert_eq!(split_out[0].glyph_id, unshaped_hyphen);
     assert_eq!(split_out[1].glyph_id, unshaped_gt);
@@ -200,7 +200,7 @@ fn shaper_ascii_fast_path_matches_rustybuzz_and_splits_ligatures_at_cursor() {
     // Nerd Font fallback glyph resolves to FONT_NERD_SYMBOLS
     let nerd_cells = vec![plain_cell('\u{f121}')];
     let mut nerd_out = Vec::new();
-    shape_row_cells(&nerd_cells, cw, None, false, &atlas, &faces, &mut scratch, &mut nerd_out);
+    shape_row_cells(&nerd_cells, cw, None, &atlas, &faces, &mut scratch, &mut nerd_out);
     assert_eq!(nerd_out.len(), 1);
     assert_eq!(nerd_out[0].font_id, FONT_NERD_SYMBOLS);
 }
@@ -272,4 +272,163 @@ fn render_frame_packs_workspace_buffer_selections_and_theme_into_gpu_buffers() {
     assert!(frame.row_texts.first().is_some_and(|r| r.contains("hello")));
     assert_eq!(frame.cursor_visual_row, Some(0));
     assert!(frame.cursor_visual_col.is_some());
+}
+
+#[test]
+fn render_frame_hides_cursor_when_scrolled_past_cursor_horizontally() {
+    let primary = load_primary_font();
+    let mut atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let theme = ThemeTokens::default();
+
+    let mut ws = Workspace::new();
+    let uri = Uri::parse("file:///tmp/hscroll.txt").unwrap();
+    let (buf_id, view_id) = ws.open_buffer(uri, "0123456789", None, None).unwrap();
+
+    // Scroll right to col 5 while cursor sits left of scroll_col at byte 2 on a short line
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .set_selections(SelectionSet::single(Selection::cursor(2)))
+            .viewport(slimvim_core::Viewport {
+                scroll_line: 0,
+                scroll_col: 5,
+                width_cols: 80,
+                height_rows: 24,
+                soft_wrap: false,
+            })
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap();
+
+    let mut frame = RenderFrame::default();
+    frame.rebuild(&ws, &theme, &mut atlas, 800, 600);
+    assert_eq!(frame.cursor_visual_row, None);
+    assert_eq!(frame.cursor_visual_col, None);
+    assert!(frame.overlay_instances.is_empty());
+
+    // Cursor at end of line (byte 10) IS visible when scroll_col = 5
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .set_selections(SelectionSet::single(Selection::cursor(10)))
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap();
+    frame.rebuild(&ws, &theme, &mut atlas, 800, 600);
+    assert_eq!(frame.cursor_visual_row, Some(0));
+    assert_eq!(frame.cursor_visual_col, Some(frame.gutter_cols + 5));
+    assert!(!frame.overlay_instances.is_empty());
+
+    // Cursor at end of line (byte 10) is off-screen left when scroll_col = 12
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .viewport(slimvim_core::Viewport {
+                scroll_line: 0,
+                scroll_col: 12,
+                width_cols: 80,
+                height_rows: 24,
+                soft_wrap: false,
+            })
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap();
+    frame.rebuild(&ws, &theme, &mut atlas, 800, 600);
+    assert_eq!(frame.cursor_visual_row, None);
+    assert_eq!(frame.cursor_visual_col, None);
+}
+
+#[test]
+fn glyph_atlas_set_metrics_guards_non_finite_and_non_positive_inputs() {
+    let primary = load_primary_font();
+    let mut atlas =
+        GlyphAtlas::new(&primary, None, f32::NAN, f32::NAN, f32::NAN).unwrap();
+
+    for metric in [
+        atlas.font_size_px,
+        atlas.nerd_font_size_px,
+        atlas.line_height,
+        atlas.cell_width,
+        atlas.cell_height,
+        atlas.baseline,
+    ] {
+        assert!(metric.is_finite() && metric > 0.0, "invalid metric: {metric}");
+    }
+
+    for (font_size, lh, dpr) in [
+        (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY),
+        (0.0, -1.5, -2.0),
+        (-10.0, 0.0, 0.0),
+        (f32::MAX, f32::NAN, f32::MAX),
+    ] {
+        atlas.set_metrics(font_size, lh, dpr);
+        for metric in [
+            atlas.font_size_px,
+            atlas.nerd_font_size_px,
+            atlas.line_height,
+            atlas.cell_width,
+            atlas.cell_height,
+            atlas.baseline,
+        ] {
+            assert!(
+                metric.is_finite() && metric > 0.0,
+                "invalid metric for ({font_size}, {lh}, {dpr}): {metric}"
+            );
+        }
+    }
+}
+
+#[test]
+fn render_frame_emits_single_gutter_bg_quad_without_per_cell_overdraw() {
+    let primary = load_primary_font();
+    let mut atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let theme = ThemeTokens {
+        background: "#16181d".to_owned(),
+        gutter_bg: "#22252e".to_owned(),
+        line_highlight: "#16181d".to_owned(),
+        status_bg: "#1f232b".to_owned(),
+        ..ThemeTokens::default()
+    };
+
+    let mut ws = Workspace::new();
+    let uri = Uri::parse("file:///tmp/gutter.txt").unwrap();
+    ws.open_buffer(uri, "line1\nline2\nline3", None, None).unwrap();
+
+    let mut frame = RenderFrame::default();
+    frame.rebuild(&ws, &theme, &mut atlas, 800, 600);
+    assert!(frame.gutter_cols > 0);
+
+    let gutter_rgba = rgb_to_rgba_f32(0x22252e);
+    let gutter_quads = frame
+        .bg_instances
+        .chunks_exact(QUAD_STRIDE_FLOATS)
+        .filter(|q| q[4..8] == gutter_rgba)
+        .count();
+    assert_eq!(
+        gutter_quads, 1,
+        "expected exactly one full-height gutter background quad, got {gutter_quads}"
+    );
+
+    // When gutter_bg == background and line_highlight != background, cursor line emits 0 gutter quads
+    let theme_same_gutter = ThemeTokens {
+        background: "#16181d".to_owned(),
+        gutter_bg: "#16181d".to_owned(),
+        line_highlight: "#2a2e38".to_owned(),
+        status_bg: "#1f232b".to_owned(),
+        ..ThemeTokens::default()
+    };
+    frame.rebuild(&ws, &theme_same_gutter, &mut atlas, 800, 600);
+    let bg_rgba = rgb_to_rgba_f32(0x16181d);
+    let bg_quads = frame
+        .bg_instances
+        .chunks_exact(QUAD_STRIDE_FLOATS)
+        .filter(|q| q[4..8] == bg_rgba)
+        .count();
+    assert_eq!(
+        bg_quads, 0,
+        "expected zero redundant gutter quads matching canvas bg on cursor line, got {bg_quads}"
+    );
 }

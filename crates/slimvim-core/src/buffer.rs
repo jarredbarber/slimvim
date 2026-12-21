@@ -1,9 +1,11 @@
 use crate::{
     BufferId, BufferRevision, CoreError, DEFAULT_DELTA_RING_CAPACITY, Decoration, DecorationOp,
-    DeltaRing, EditDelta, SelectionSet, StaleRevisionError, SyntaxEngine, TextChange,
+    DeltaRing, EditDelta, MappingBias, SelectionSet, StaleRevisionError, SyntaxEngine, TextChange,
     Transaction, TransactionReceipt, UndoStep, UndoTree, clamp_byte_to_char_boundary,
-    line_col_utf16_to_utf8_byte, utf8_byte_to_line_col_utf16, utf8_byte_to_line_col_utf8,
-    utf8_byte_to_utf16_offset, utf16_offset_to_utf8_byte, MappingBias,
+    line_col_utf16_to_utf8_byte,
+    utf16::{rope_line_content_byte_len, rope_line_content_char_len},
+    utf8_byte_to_line_col_utf8, utf8_byte_to_line_col_utf16, utf8_byte_to_utf16_offset,
+    utf16_offset_to_utf8_byte,
 };
 use ropey::Rope;
 use slimvim_protocol::{BaseRevision, Uri};
@@ -111,6 +113,18 @@ impl Buffer {
     #[must_use]
     pub fn len_lines(&self) -> usize {
         self.rope.len_lines()
+    }
+
+    /// Byte length of `line_idx` excluding a trailing `\n` or `\r\n`, or `None` if out of bounds.
+    #[must_use]
+    pub fn line_content_byte_len(&self, line_idx: usize) -> Option<usize> {
+        self.rope.get_line(line_idx).map(rope_line_content_byte_len)
+    }
+
+    /// Character length of `line_idx` excluding a trailing `\n` or `\r\n`, or `None` if out of bounds.
+    #[must_use]
+    pub fn line_content_char_len(&self, line_idx: usize) -> Option<usize> {
+        self.rope.get_line(line_idx).map(rope_line_content_char_len)
     }
 
     #[must_use]
@@ -321,38 +335,28 @@ impl Buffer {
         })
     }
 
-    pub fn undo(
-        &mut self,
-        selections_before: Option<SelectionSet>,
-    ) -> Result<Option<TransactionReceipt>, CoreError> {
+    pub fn undo(&mut self) -> Result<Option<TransactionReceipt>, CoreError> {
         let Some(step) = self.undo_tree.undo() else {
             return Ok(None);
         };
-        self.apply_undo_step(step, selections_before).map(Some)
+        self.apply_undo_step(step).map(Some)
     }
 
-    pub fn redo(
-        &mut self,
-        selections_before: Option<SelectionSet>,
-    ) -> Result<Option<TransactionReceipt>, CoreError> {
+    pub fn redo(&mut self) -> Result<Option<TransactionReceipt>, CoreError> {
         let Some(step) = self.undo_tree.redo() else {
             return Ok(None);
         };
-        self.apply_undo_step(step, selections_before).map(Some)
+        self.apply_undo_step(step).map(Some)
     }
 
     pub fn redo_branch(&mut self, branch_index: usize) -> Result<Option<TransactionReceipt>, CoreError> {
         let Some(step) = self.undo_tree.redo_branch(branch_index) else {
             return Ok(None);
         };
-        self.apply_undo_step(step, None).map(Some)
+        self.apply_undo_step(step).map(Some)
     }
 
-    fn apply_undo_step(
-        &mut self,
-        step: UndoStep,
-        selections_before: Option<SelectionSet>,
-    ) -> Result<TransactionReceipt, CoreError> {
+    fn apply_undo_step(&mut self, step: UndoStep) -> Result<TransactionReceipt, CoreError> {
         let mut builder = Transaction::builder(self.id)
             .origin(step.origin)
             .changes(step.changes)
@@ -361,7 +365,7 @@ impl Buffer {
             builder = builder.set_selections(sel);
         }
         let tx = builder.build();
-        self.apply_transaction_with_selections(&tx, selections_before)
+        self.apply_transaction_with_selections(&tx, None)
     }
 
     fn validate_and_sort_changes(&self, changes: &[TextChange]) -> Result<Vec<TextChange>, CoreError> {

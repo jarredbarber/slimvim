@@ -1,4 +1,7 @@
-use crate::{Buffer, BufferId, EditDelta, MappingBias, ViewId, clamp_byte_to_char_boundary};
+use crate::{
+    Buffer, BufferId, EditDelta, MappingBias, ViewId, clamp_byte_to_char_boundary,
+    utf16::rope_line_content_byte_len,
+};
 use serde::{Deserialize, Serialize};
 
 /// Directed byte selection range (`anchor` -> `head` cursor).
@@ -260,19 +263,37 @@ impl VisualProjection {
         byte_col: usize,
     ) -> Option<(usize, usize)> {
         let rope = buffer.rope();
-        if logical_line >= rope.len_lines() {
-            return None;
-        }
+        let line_slice = rope.get_line(logical_line)?;
         let line_start_byte = rope.line_to_byte(logical_line);
+        let line_end_byte = line_start_byte.saturating_add(rope_line_content_byte_len(line_slice));
         let target_byte = line_start_byte.saturating_add(byte_col);
+        let len_bytes = rope.len_bytes();
 
-        for row in &self.rows {
+        for (idx, row) in self.rows.iter().enumerate() {
             if row.virtual_line.is_some() || row.logical_line != logical_line {
                 continue;
             }
-            if target_byte >= row.byte_start && target_byte <= row.byte_end {
-                let start_char = rope.byte_to_char(row.byte_start);
-                let target_char = rope.byte_to_char(target_byte.min(rope.len_bytes()));
+            if row.byte_start > len_bytes {
+                continue;
+            }
+            let row_start = row.byte_start;
+            let row_end = row.byte_end.min(len_bytes).max(row_start);
+            let has_next_segment = self.rows.get(idx + 1..).is_some_and(|rest| {
+                rest.iter().any(|r| {
+                    r.virtual_line.is_none()
+                        && r.logical_line == logical_line
+                        && r.byte_start <= len_bytes
+                })
+            });
+            let is_final_segment = !has_next_segment && row_end >= line_end_byte;
+            let in_row = if is_final_segment {
+                target_byte >= row_start && target_byte <= row_end
+            } else {
+                target_byte >= row_start && target_byte < row_end
+            };
+            if in_row {
+                let start_char = rope.byte_to_char(row_start);
+                let target_char = rope.byte_to_char(target_byte.min(len_bytes));
                 return Some((row.visual_row, target_char.saturating_sub(start_char)));
             }
         }
@@ -288,15 +309,23 @@ impl VisualProjection {
         visual_col: usize,
     ) -> Option<(usize, usize)> {
         let row = self.rows.get(visual_row)?;
+        let rope = buffer.rope();
+        let _line = rope.get_line(row.logical_line)?;
         if row.virtual_line.is_some() {
             return Some((row.logical_line, 0));
         }
-        let rope = buffer.rope();
+        let len_bytes = rope.len_bytes();
+        if row.byte_start > len_bytes {
+            return None;
+        }
         let line_start_byte = rope.line_to_byte(row.logical_line);
-        let start_char = rope.byte_to_char(row.byte_start);
-        let end_char = rope.byte_to_char(row.byte_end);
+        let row_start = row.byte_start;
+        let row_end = row.byte_end.min(len_bytes).max(row_start);
+        let start_char = rope.byte_to_char(row_start);
+        let end_char = rope.byte_to_char(row_end);
         let clamped_col = visual_col.min(end_char.saturating_sub(start_char));
-        let target_byte = rope.char_to_byte(start_char.saturating_add(clamped_col));
+        let target_char = start_char.saturating_add(clamped_col).min(rope.len_chars());
+        let target_byte = rope.char_to_byte(target_char);
         Some((row.logical_line, target_byte.saturating_sub(line_start_byte)))
     }
 }
@@ -398,9 +427,11 @@ impl ViewState {
                 .iter()
                 .find(|f| f.start_line == logical_line && f.end_line > f.start_line);
 
-            let line_slice = rope.line(logical_line);
+            let Some(line_slice) = rope.get_line(logical_line) else {
+                break;
+            };
             let line_byte_start = rope.line_to_byte(logical_line);
-            let line_content_bytes = line_content_byte_len(line_slice);
+            let line_content_bytes = rope_line_content_byte_len(line_slice);
             let line_byte_end = line_byte_start.saturating_add(line_content_bytes);
 
             if let Some(active_fold) = fold {
@@ -506,20 +537,4 @@ impl ViewState {
             }
         }
     }
-}
-
-fn line_content_byte_len(line: ropey::RopeSlice<'_>) -> usize {
-    let mut len_bytes = line.len_bytes();
-    let mut chars = line.chars_at(line.len_chars());
-    if let Some(last) = chars.prev()
-        && last == '\n'
-    {
-        len_bytes = len_bytes.saturating_sub(1);
-        if let Some(prev) = chars.prev()
-            && prev == '\r'
-        {
-            len_bytes = len_bytes.saturating_sub(1);
-        }
-    }
-    len_bytes
 }
