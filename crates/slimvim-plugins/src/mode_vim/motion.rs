@@ -1,5 +1,5 @@
-use ropey::{Rope, RopeSlice};
-use slimvim_core::{Viewport, clamp_byte_to_char_boundary};
+use ropey::Rope;
+use slimvim_core::{Viewport, clamp_byte_to_char_boundary, rope_line_content_byte_len};
 
 /// Character class for Vim `w`, `b`, `e`, `iw`, `aw` boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,23 +52,6 @@ pub struct MotionOutcome {
 }
 
 #[must_use]
-pub fn line_content_byte_len(line: RopeSlice<'_>) -> usize {
-    let mut len_bytes = line.len_bytes();
-    let mut chars = line.chars_at(line.len_chars());
-    if let Some(last) = chars.prev()
-        && last == '\n'
-    {
-        len_bytes = len_bytes.saturating_sub(1);
-        if let Some(prev) = chars.prev()
-            && prev == '\r'
-        {
-            len_bytes = len_bytes.saturating_sub(1);
-        }
-    }
-    len_bytes
-}
-
-#[must_use]
 pub fn line_bounds(rope: &Rope, line_idx: usize) -> (usize, usize, usize) {
     let total_lines = rope.len_lines().max(1);
     let safe_line = line_idx.min(total_lines.saturating_sub(1));
@@ -76,7 +59,7 @@ pub fn line_bounds(rope: &Rope, line_idx: usize) -> (usize, usize, usize) {
     let Some(slice) = rope.get_line(safe_line) else {
         return (start, start, start);
     };
-    let content_end = start.saturating_add(line_content_byte_len(slice));
+    let content_end = start.saturating_add(rope_line_content_byte_len(slice));
     let full_end = start.saturating_add(slice.len_bytes());
     (start, content_end, full_end)
 }

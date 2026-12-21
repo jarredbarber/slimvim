@@ -106,7 +106,9 @@ fn trailing_eol_len(line: ropey::RopeSlice<'_>) -> usize {
     0
 }
 
-pub(crate) fn rope_line_content_byte_len(line: ropey::RopeSlice<'_>) -> usize {
+/// Byte length of `line` excluding a trailing `\n` or `\r\n`.
+#[must_use]
+pub fn rope_line_content_byte_len(line: ropey::RopeSlice<'_>) -> usize {
     line.len_bytes().saturating_sub(trailing_eol_len(line))
 }
 

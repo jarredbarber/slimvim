@@ -420,8 +420,13 @@ impl ModeVimPlugin {
         let Some(snap) = ActiveSnapshot::capture(ctx) else {
             return;
         };
-        let text = snap.rope.to_string();
-        let Some(pos) = find_next_match(&text, &query.pattern, snap.selection.head, direction, count)
+        let Some(pos) = find_next_match(
+            &snap.rope,
+            &query.pattern,
+            snap.selection.head,
+            direction,
+            count,
+        )
         else {
             ctx.set_status_message(Some(format!("Pattern not found: {}", query.pattern)));
             return;
