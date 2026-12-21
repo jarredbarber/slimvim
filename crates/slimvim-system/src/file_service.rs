@@ -109,7 +109,7 @@ impl FileServiceError {
             },
             Self::UnsupportedScheme => ProtocolError {
                 code: ErrorCode::InvalidRequest,
-                message: "only file:// URIs are supported by slimvim-daemon".to_owned(),
+                message: "only file:// URIs are supported".to_owned(),
                 retryable: false,
             },
             Self::NotDirectory => ProtocolError {
@@ -334,7 +334,7 @@ impl FileService {
         }
     }
 
-    pub(crate) fn path_to_uri(path: &Path) -> Result<Uri, FileServiceError> {
+    pub fn path_to_uri(path: &Path) -> Result<Uri, FileServiceError> {
         Uri::file(&path.to_string_lossy())
             .map_err(|err| FileServiceError::InvalidTarget(err.to_string()))
     }

@@ -1,10 +1,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-pub mod exec_service;
-pub mod file_service;
-pub mod path_guard;
-pub mod search_service;
-pub mod watch_service;
+pub use slimvim_system::{
+    exec_service, file_service, path_guard, search_service, watch_service,
+};
 pub mod ws;
 
 use std::path::PathBuf;

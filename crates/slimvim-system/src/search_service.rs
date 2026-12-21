@@ -23,7 +23,7 @@ const MAX_WALK_FILES: usize = 20_000;
 const SKIPPED_DIRS: &[&str] = &[".git", "node_modules", "target", ".hg", ".svn"];
 
 #[derive(Debug, Clone)]
-pub(crate) struct SearchParams {
+pub struct SearchParams {
     pub query: String,
     pub root: Option<Uri>,
     pub case_sensitive: bool,
@@ -58,7 +58,7 @@ struct RgSubmatch {
     end: usize,
 }
 
-pub(crate) async fn run_search(
+pub async fn run_search(
     file_service: FileService,
     rg_bin: String,
     params: SearchParams,

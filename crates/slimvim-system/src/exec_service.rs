@@ -12,19 +12,20 @@ use tokio::sync::{mpsc, watch};
 
 use crate::file_service::{FileService, FileServiceError};
 use crate::path_guard::resolve_candidate_within_canon_root;
+use crate::utf8_stream::{decode_utf8_chunk, flush_pending_lossy};
 
 const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_EXEC_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const READ_CHUNK_SIZE: usize = 8 * 1024;
 
 #[derive(Debug, Clone)]
-pub(crate) struct ExecParams {
+pub struct ExecParams {
     pub command: String,
     pub args: Vec<String>,
     pub cwd: Option<Uri>,
 }
 
-pub(crate) async fn run_exec(
+pub async fn run_exec(
     file_service: FileService,
     params: ExecParams,
     req_id: RequestId,
@@ -321,44 +322,4 @@ async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
         Some(reader) => reader.read(buf).await,
         None => Ok(0),
     }
-}
-
-fn decode_utf8_chunk(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
-    pending.extend_from_slice(chunk);
-    let mut out = String::new();
-    loop {
-        match std::str::from_utf8(pending) {
-            Ok(valid) => {
-                out.push_str(valid);
-                pending.clear();
-                break;
-            }
-            Err(err) => {
-                let valid_len = err.valid_up_to();
-                if let Some(prefix) = pending.get(..valid_len)
-                    && let Ok(valid) = std::str::from_utf8(prefix)
-                {
-                    out.push_str(valid);
-                }
-                if let Some(invalid_len) = err.error_len() {
-                    out.push('\u{FFFD}');
-                    let drain_to = valid_len.saturating_add(invalid_len).min(pending.len());
-                    pending.drain(..drain_to);
-                } else {
-                    pending.drain(..valid_len);
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
-fn flush_pending_lossy(pending: &mut Vec<u8>) -> String {
-    if pending.is_empty() {
-        return String::new();
-    }
-    let out = String::from_utf8_lossy(pending).into_owned();
-    pending.clear();
-    out
 }
