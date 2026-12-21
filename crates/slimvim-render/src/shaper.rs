@@ -47,6 +47,8 @@ impl RenderCell {
 /// Borrowed `rustybuzz::Face` handles constructed once per frame from `GlyphAtlas`.
 pub struct ShapeFaces<'a> {
     primary: Option<rustybuzz::Face<'a>>,
+    primary_bold: Option<rustybuzz::Face<'a>>,
+    primary_italic: Option<rustybuzz::Face<'a>>,
     fallback: Option<rustybuzz::Face<'a>>,
 }
 
@@ -55,6 +57,8 @@ impl<'a> ShapeFaces<'a> {
     pub fn new(atlas: &'a GlyphAtlas) -> Self {
         Self {
             primary: atlas.primary_face(),
+            primary_bold: atlas.bold_face(),
+            primary_italic: atlas.italic_face(),
             fallback: atlas.fallback_face(),
         }
     }
@@ -63,16 +67,45 @@ impl<'a> ShapeFaces<'a> {
     pub fn from_bytes(primary: &'a [u8], fallback: Option<&'a [u8]>) -> Self {
         Self {
             primary: rustybuzz::Face::from_slice(primary, 0),
+            primary_bold: None,
+            primary_italic: None,
             fallback: fallback.and_then(|bytes| rustybuzz::Face::from_slice(bytes, 0)),
         }
+    }
+
+    #[must_use]
+    pub fn with_styled_bytes(mut self, bold: Option<&'a [u8]>, italic: Option<&'a [u8]>) -> Self {
+        self.primary_bold = bold.and_then(|bytes| rustybuzz::Face::from_slice(bytes, 0));
+        self.primary_italic = italic.and_then(|bytes| rustybuzz::Face::from_slice(bytes, 0));
+        self
     }
 
     #[inline]
     #[must_use]
     pub fn face(&self, font_id: u8) -> Option<&rustybuzz::Face<'a>> {
+        self.face_for_style(font_id, false, false)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn face_for_style(
+        &self,
+        font_id: u8,
+        bold: bool,
+        italic: bool,
+    ) -> Option<&rustybuzz::Face<'a>> {
         match font_id {
             1 => self.fallback.as_ref().or(self.primary.as_ref()),
-            _ => self.primary.as_ref(),
+            _ => match (bold, italic) {
+                (true, true) => self
+                    .primary_italic
+                    .as_ref()
+                    .or(self.primary_bold.as_ref())
+                    .or(self.primary.as_ref()),
+                (false, true) => self.primary_italic.as_ref().or(self.primary.as_ref()),
+                (true, false) => self.primary_bold.as_ref().or(self.primary.as_ref()),
+                (false, false) => self.primary.as_ref(),
+            },
         }
     }
 }
@@ -231,7 +264,7 @@ fn shape_run_into(
 ) {
     if can_use_ascii_fast_path(font_id, run_text, byte_to_col) {
         for (&b, &(_, col)) in run_text.as_bytes().iter().zip(byte_to_col.iter()) {
-            let glyph_id = atlas.ascii_glyph_id(b);
+            let glyph_id = atlas.ascii_glyph_id_styled(b, bold, italic);
             if glyph_id != 0 {
                 out.push(ShapedPlacement {
                     font_id: FONT_PRIMARY,
@@ -277,7 +310,7 @@ fn shape_run_rustybuzz(
     scratch_buf: &mut Option<UnicodeBuffer>,
     out: &mut Vec<ShapedPlacement>,
 ) {
-    let Some(face) = faces.face(font_id) else {
+    let Some(face) = faces.face_for_style(font_id, bold, italic) else {
         return;
     };
     let mut buf = scratch_buf.take().unwrap_or_default();

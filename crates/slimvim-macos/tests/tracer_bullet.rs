@@ -990,3 +990,94 @@ fn baseline_page_up_page_down_and_normal_mode_on_transaction_clamping() -> TestR
     assert_eq!(view_after_up.viewport.scroll_line, 0);
     Ok(())
 }
+
+#[test]
+fn macos_styled_fonts_relative_window_title_and_translucent_float_blur() -> TestResult {
+    let fonts = load_fonts(None, None)?;
+    assert!(fonts.bold.is_some(), "expected JetBrainsMono-Bold.ttf asset");
+    assert!(
+        fonts.italic.is_some(),
+        "expected JetBrainsMono-Italic.ttf asset"
+    );
+
+    let dir = tempdir()?;
+    let sub = dir.path().join("src");
+    std::fs::create_dir_all(&sub)?;
+    let file_path = sub.join("lib.rs");
+    std::fs::write(&file_path, "pub fn alpha() -> i32 { 42 }\n// comment\n")?;
+    let canon = std::fs::canonicalize(&file_path)?;
+    let uri = Uri::file(canon.to_string_lossy().as_ref())?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let local = Arc::new(rt.block_on(async { LocalSystem::new(dir.path(), 1024 * 1024) })?);
+
+    let mut session = EditorSession::new_with_provider(
+        &fonts.primary,
+        fonts.fallback.as_deref(),
+        14.0,
+        1.25,
+        1.0,
+        ClipboardAdapter::new(Box::new(MemoryClipboard::default())),
+        rt.handle().clone(),
+        local,
+        Some(dir.path()),
+    )?;
+    session.set_styled_fonts(fonts.bold.as_deref(), fonts.italic.as_deref())?;
+    session.load_initial_from_provider(&uri, Some("rust"))?;
+    session.resize(640, 400);
+
+    let title = session.window_title();
+    assert!(
+        title.contains("src/lib.rs"),
+        "expected workspace-relative path in window_title: {title}"
+    );
+    assert!(
+        !title.contains("file://"),
+        "window_title should not show raw file:// URI: {title}"
+    );
+
+    let mut renderer = match WgpuRenderer::new_headless() {
+        Ok(r) => r,
+        Err(OffscreenTargetError::NoAdapter) if !cfg!(target_os = "macos") => {
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let (base_frame, base_atlas) = session.frame_and_atlas_mut();
+    let base_pixels = renderer.render_offscreen_rgba(640, 400, base_frame, base_atlas)?;
+
+    // Open Picker floating overlay (`has_blend == true`) and render with backdrop blur + shadow
+    session.dispatch_intent(
+        EditIntent::Command {
+            name: "picker.files".to_owned(),
+            args: Vec::new(),
+        },
+        20,
+    )?;
+    assert!(
+        session.frame().layers.iter().any(|l| l.has_blend),
+        "expected translucent floating layer for Picker"
+    );
+
+    renderer.set_floating_opacity(0.90);
+    renderer.set_backdrop_blur(true);
+    let (blur_frame, blur_atlas) = session.frame_and_atlas_mut();
+    let blur_pixels = renderer.render_offscreen_rgba(640, 400, blur_frame, blur_atlas)?;
+    assert!(
+        count_differing_pixels(&base_pixels, &blur_pixels) > 500,
+        "expected floating overlay with backdrop blur to change rendered pixels"
+    );
+
+    renderer.set_backdrop_blur(false);
+    renderer.set_floating_opacity(1.0);
+    let (opaque_frame, opaque_atlas) = session.frame_and_atlas_mut();
+    let opaque_pixels = renderer.render_offscreen_rgba(640, 400, opaque_frame, opaque_atlas)?;
+    assert!(
+        count_differing_pixels(&blur_pixels, &opaque_pixels) > 200,
+        "expected translucent blurred float to differ from opaque float"
+    );
+    Ok(())
+}

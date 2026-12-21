@@ -3,14 +3,20 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 const PRIMARY_FONT_FILE: &str = "JetBrainsMono-Regular.ttf";
+const BOLD_FONT_FILE: &str = "JetBrainsMono-Bold.ttf";
+const ITALIC_FONT_FILE: &str = "JetBrainsMono-Italic.ttf";
 const FALLBACK_FONT_FILE: &str = "SymbolsNerdFontMono-Regular.ttf";
 
 #[derive(Debug, Clone)]
 pub struct LoadedFonts {
     pub primary: Vec<u8>,
     pub fallback: Option<Vec<u8>>,
+    pub bold: Option<Vec<u8>>,
+    pub italic: Option<Vec<u8>>,
     pub primary_path: PathBuf,
     pub fallback_path: Option<PathBuf>,
+    pub bold_path: Option<PathBuf>,
+    pub italic_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Error)]
@@ -44,32 +50,49 @@ pub fn load_fonts(
         source,
     })?;
 
-    let fallback_env = std::env::var_os("SLIMVIM_FALLBACK_FONT_PATH").map(PathBuf::from);
-    let fallback_candidate = if let Some(path) = fallback_override {
-        Some(path.to_path_buf())
-    } else if let Some(path) = fallback_env {
-        Some(path)
-    } else {
-        locate_asset_font(FALLBACK_FONT_FILE)
-    };
-
-    let (fallback, fallback_path) = match fallback_candidate {
-        Some(path) => match std::fs::read(&path) {
-            Ok(bytes) => (Some(bytes), Some(path)),
-            Err(source) if fallback_override.is_some() => {
-                return Err(FontLoadError::ReadFailed { path, source });
-            }
-            Err(_) => (None, None),
-        },
-        None => (None, None),
-    };
+    let (fallback, fallback_path) =
+        load_optional_font(fallback_override, "SLIMVIM_FALLBACK_FONT_PATH", FALLBACK_FONT_FILE)?;
+    let (bold, bold_path) =
+        load_optional_font(None, "SLIMVIM_BOLD_FONT_PATH", BOLD_FONT_FILE)?;
+    let (italic, italic_path) =
+        load_optional_font(None, "SLIMVIM_ITALIC_FONT_PATH", ITALIC_FONT_FILE)?;
 
     Ok(LoadedFonts {
         primary,
         fallback,
+        bold,
+        italic,
         primary_path,
         fallback_path,
+        bold_path,
+        italic_path,
     })
+}
+
+fn load_optional_font(
+    override_path: Option<&Path>,
+    env_var: &str,
+    asset_file: &str,
+) -> Result<(Option<Vec<u8>>, Option<PathBuf>), FontLoadError> {
+    let env_path = std::env::var_os(env_var).map(PathBuf::from);
+    let candidate = if let Some(path) = override_path {
+        Some(path.to_path_buf())
+    } else if let Some(path) = env_path {
+        Some(path)
+    } else {
+        locate_asset_font(asset_file)
+    };
+
+    match candidate {
+        Some(path) => match std::fs::read(&path) {
+            Ok(bytes) => Ok((Some(bytes), Some(path))),
+            Err(source) if override_path.is_some() => {
+                Err(FontLoadError::ReadFailed { path, source })
+            }
+            Err(_) => Ok((None, None)),
+        },
+        None => Ok((None, None)),
+    }
 }
 
 fn locate_primary_font() -> Option<PathBuf> {

@@ -17,4 +17,8 @@ pub enum RenderError {
     InvalidPrimaryFont,
     #[error("fallback font bytes are empty or invalid")]
     InvalidFallbackFont,
+    #[error("bold font bytes are empty or invalid")]
+    InvalidBoldFont,
+    #[error("italic font bytes are empty or invalid")]
+    InvalidItalicFont,
 }

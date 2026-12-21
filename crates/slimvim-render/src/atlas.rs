@@ -70,7 +70,46 @@ pub struct GlyphAtlas {
     scale_context: ScaleContext,
     primary_bytes: Arc<[u8]>,
     fallback_bytes: Option<Arc<[u8]>>,
+    bold_bytes: Option<Arc<[u8]>>,
+    italic_bytes: Option<Arc<[u8]>>,
     pub ascii_glyph_ids: [u16; 128],
+    ascii_bold_glyph_ids: Option<[u16; 128]>,
+    ascii_italic_glyph_ids: Option<[u16; 128]>,
+}
+
+fn build_ascii_glyph_ids(font: &FontRef<'_>) -> [u16; 128] {
+    let mut ids = [0_u16; 128];
+    for b in 0x20_u8..=0x7E_u8 {
+        if let Some(slot) = ids.get_mut(b as usize) {
+            *slot = font.charmap().map(b as char);
+        }
+    }
+    ids
+}
+
+struct StyledFontData {
+    bytes: Arc<[u8]>,
+    ascii_glyph_ids: [u16; 128],
+}
+
+fn validate_optional_styled_font(
+    font_bytes: Option<&[u8]>,
+    err: RenderError,
+) -> Result<Option<StyledFontData>, RenderError> {
+    let Some(bytes) = font_bytes else {
+        return Ok(None);
+    };
+    if bytes.is_empty() {
+        return Err(err);
+    }
+    let font_ref = FontRef::from_index(bytes, 0).ok_or_else(|| err.clone())?;
+    if rustybuzz::Face::from_slice(bytes, 0).is_none() {
+        return Err(err);
+    }
+    Ok(Some(StyledFontData {
+        bytes: Arc::<[u8]>::from(bytes),
+        ascii_glyph_ids: build_ascii_glyph_ids(&font_ref),
+    }))
 }
 
 impl GlyphAtlas {
@@ -105,12 +144,7 @@ impl GlyphAtlas {
             None => None,
         };
 
-        let mut ascii_glyph_ids = [0_u16; 128];
-        for b in 0x20_u8..=0x7E_u8 {
-            if let Some(slot) = ascii_glyph_ids.get_mut(b as usize) {
-                *slot = primary_ref.charmap().map(b as char);
-            }
-        }
+        let ascii_glyph_ids = build_ascii_glyph_ids(&primary_ref);
 
         let mut atlas = Self {
             font_size_px: 14.0,
@@ -134,10 +168,67 @@ impl GlyphAtlas {
             scale_context: ScaleContext::new(),
             primary_bytes: Arc::<[u8]>::from(primary_font),
             fallback_bytes: fallback_arc,
+            bold_bytes: None,
+            italic_bytes: None,
             ascii_glyph_ids,
+            ascii_bold_glyph_ids: None,
+            ascii_italic_glyph_ids: None,
         };
         atlas.set_metrics(font_size_css, line_height, dpr);
         Ok(atlas)
+    }
+
+    /// Attach optional bold and italic font faces using builder style.
+    pub fn with_styled_fonts(
+        mut self,
+        bold_font: Option<&[u8]>,
+        italic_font: Option<&[u8]>,
+    ) -> Result<Self, RenderError> {
+        self.set_styled_fonts(bold_font, italic_font)?;
+        Ok(self)
+    }
+
+    /// Set or replace optional bold and italic font faces, resetting cached glyphs so
+    /// subsequent shaping/rasterization uses the updated faces.
+    pub fn set_styled_fonts(
+        &mut self,
+        bold_font: Option<&[u8]>,
+        italic_font: Option<&[u8]>,
+    ) -> Result<(), RenderError> {
+        let bold_data = validate_optional_styled_font(bold_font, RenderError::InvalidBoldFont)?;
+        let italic_data =
+            validate_optional_styled_font(italic_font, RenderError::InvalidItalicFont)?;
+        self.bold_bytes = bold_data.as_ref().map(|d| Arc::clone(&d.bytes));
+        self.ascii_bold_glyph_ids = bold_data.map(|d| d.ascii_glyph_ids);
+        self.italic_bytes = italic_data.as_ref().map(|d| Arc::clone(&d.bytes));
+        self.ascii_italic_glyph_ids = italic_data.map(|d| d.ascii_glyph_ids);
+        self.reset_atlas(INITIAL_ATLAS_SIZE);
+        self.prerasterize_ascii_regular();
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn bold_bytes(&self) -> Option<Arc<[u8]>> {
+        self.bold_bytes.as_ref().map(Arc::clone)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn italic_bytes(&self) -> Option<Arc<[u8]>> {
+        self.italic_bytes.as_ref().map(Arc::clone)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_bold_font(&self) -> bool {
+        self.bold_bytes.is_some()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_italic_font(&self) -> bool {
+        self.italic_bytes.is_some()
     }
 
     #[inline]
@@ -191,6 +282,22 @@ impl GlyphAtlas {
 
     #[inline]
     #[must_use]
+    pub fn bold_face(&self) -> Option<rustybuzz::Face<'_>> {
+        self.bold_bytes
+            .as_deref()
+            .and_then(|bytes| rustybuzz::Face::from_slice(bytes, 0))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn italic_face(&self) -> Option<rustybuzz::Face<'_>> {
+        self.italic_bytes
+            .as_deref()
+            .and_then(|bytes| rustybuzz::Face::from_slice(bytes, 0))
+    }
+
+    #[inline]
+    #[must_use]
     pub fn font_scale_px(&self, font_id: u8) -> f32 {
         match font_id {
             FONT_NERD_SYMBOLS => self.nerd_font_size_px,
@@ -202,6 +309,28 @@ impl GlyphAtlas {
     #[must_use]
     pub fn ascii_glyph_id(&self, byte: u8) -> u16 {
         self.ascii_glyph_ids.get(byte as usize).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn ascii_glyph_id_styled(&self, byte: u8, bold: bool, italic: bool) -> u16 {
+        let table = match (bold, italic) {
+            (true, true) => self
+                .ascii_italic_glyph_ids
+                .as_ref()
+                .or(self.ascii_bold_glyph_ids.as_ref())
+                .unwrap_or(&self.ascii_glyph_ids),
+            (false, true) => self
+                .ascii_italic_glyph_ids
+                .as_ref()
+                .unwrap_or(&self.ascii_glyph_ids),
+            (true, false) => self
+                .ascii_bold_glyph_ids
+                .as_ref()
+                .unwrap_or(&self.ascii_glyph_ids),
+            (false, false) => &self.ascii_glyph_ids,
+        };
+        table.get(byte as usize).copied().unwrap_or(0)
     }
 
     /// Resolve which font slot should render `text` by checking charmaps in fallback order.
@@ -322,6 +451,11 @@ impl GlyphAtlas {
         };
 
         self.reset_atlas(INITIAL_ATLAS_SIZE);
+        self.prerasterize_ascii_regular();
+        true
+    }
+
+    fn prerasterize_ascii_regular(&mut self) {
         for code in 33_u8..=126_u8 {
             let gid = self.ascii_glyph_id(code);
             if gid != 0 {
@@ -333,7 +467,37 @@ impl GlyphAtlas {
                 });
             }
         }
-        true
+    }
+
+    fn resolve_font_arc_and_synth(
+        &self,
+        font_id: u8,
+        bold: bool,
+        italic: bool,
+    ) -> Option<(Arc<[u8]>, bool, bool)> {
+        if font_id == FONT_NERD_SYMBOLS {
+            return self
+                .fallback_bytes
+                .as_ref()
+                .map(|bytes| (Arc::clone(bytes), bold, italic));
+        }
+        let resolved = match (bold, italic) {
+            (false, false) => (Arc::clone(&self.primary_bytes), false, false),
+            (true, false) => match self.bold_bytes.as_ref() {
+                Some(bytes) => (Arc::clone(bytes), false, false),
+                None => (Arc::clone(&self.primary_bytes), true, false),
+            },
+            (false, true) => match self.italic_bytes.as_ref() {
+                Some(bytes) => (Arc::clone(bytes), false, false),
+                None => (Arc::clone(&self.primary_bytes), false, true),
+            },
+            (true, true) => match (self.italic_bytes.as_ref(), self.bold_bytes.as_ref()) {
+                (Some(bytes), _) => (Arc::clone(bytes), true, false),
+                (None, Some(bytes)) => (Arc::clone(bytes), false, true),
+                (None, None) => (Arc::clone(&self.primary_bytes), true, true),
+            },
+        };
+        Some(resolved)
     }
 
     pub fn clear_dirty(&mut self) {
@@ -405,18 +569,14 @@ impl GlyphAtlas {
 
         let scale_px = self.font_scale_px(key.font_id);
         let image = {
-            let font_bytes: &[u8] = match key.font_id {
-                FONT_NERD_SYMBOLS => match self.fallback_bytes.as_deref() {
-                    Some(bytes) => bytes,
-                    None => {
-                        let empty = GlyphEntry::default();
-                        self.entries.insert(key, empty);
-                        return empty;
-                    }
-                },
-                _ => &self.primary_bytes,
+            let Some((font_bytes, synth_bold, synth_italic)) =
+                self.resolve_font_arc_and_synth(key.font_id, key.bold, key.italic)
+            else {
+                let empty = GlyphEntry::default();
+                self.entries.insert(key, empty);
+                return empty;
             };
-            let Some(font) = FontRef::from_index(font_bytes, 0) else {
+            let Some(font) = FontRef::from_index(&font_bytes, 0) else {
                 let empty = GlyphEntry::default();
                 self.entries.insert(key, empty);
                 return empty;
@@ -425,15 +585,15 @@ impl GlyphAtlas {
                 .scale_context
                 .builder(font)
                 .size(scale_px)
-                .hint(!key.italic)
+                .hint(!synth_italic)
                 .build();
 
             let mut render = Render::new(&[Source::Outline]);
-            if key.bold {
+            if synth_bold {
                 let strength = (scale_px * 0.04).clamp(0.4, 2.0);
                 render.embolden(strength);
             }
-            if key.italic {
+            if synth_italic {
                 render.transform(Some(Transform::skew(
                     Angle::from_degrees(14.0),
                     Angle::ZERO,

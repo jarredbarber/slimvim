@@ -63,6 +63,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         provider,
         workspace_root.as_deref(),
     )?;
+    session.set_styled_fonts(fonts.bold.as_deref(), fonts.italic.as_deref())?;
 
     session.load_initial_from_provider(&target.initial_uri, target.language_id.as_deref())?;
 

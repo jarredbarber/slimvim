@@ -9,8 +9,8 @@ use slimvim_syntax::HighlightSpan;
 
 use crate::atlas::{GlyphAtlas, GlyphKey};
 use crate::primitives::{
-    PrimitiveMetrics, UnderlineStyle, emit_box_or_block, emit_strikethrough, emit_underline,
-    is_box_or_block,
+    PrimitiveMetrics, UnderlineStyle, emit_box_or_block, emit_rounded_border, emit_strikethrough,
+    emit_underline, is_box_or_block,
 };
 use crate::shaper::{RenderCell, ShapeFaces, ShapedPlacement, shape_row_cells};
 
@@ -53,6 +53,7 @@ pub struct RenderLayer {
     pub kind: LayerKind,
     pub view_id: Option<u64>,
     pub is_active: bool,
+    pub has_blend: bool,
     pub clip_rect: RenderClipRect,
     pub bg: InstanceRange,
     pub glyph: InstanceRange,
@@ -93,6 +94,7 @@ pub struct FrameContext<'a> {
     pub status_message: Option<&'a str>,
     pub active_overlay: Option<&'a OverlaySpec>,
     pub read_only: bool,
+    pub workspace_root: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +113,8 @@ struct ResolvedHighlightSpan {
     start_byte: usize,
     end_byte: usize,
     color: RgbaColor,
+    bold: bool,
+    italic: bool,
     order: usize,
 }
 
@@ -465,8 +469,11 @@ impl RenderFrame {
         let text_rows = Self::text_rows_for_total_rows(total_rows);
 
         let primary_arc = atlas.primary_bytes();
+        let bold_arc = atlas.bold_bytes();
+        let italic_arc = atlas.italic_bytes();
         let fallback_arc = atlas.fallback_bytes();
-        let faces = ShapeFaces::from_bytes(&primary_arc, fallback_arc.as_deref());
+        let faces = ShapeFaces::from_bytes(&primary_arc, fallback_arc.as_deref())
+            .with_styled_bytes(bold_arc.as_deref(), italic_arc.as_deref());
 
         let split_layout = solve_workspace_split_layout(workspace, atlas, width_px, height_px);
 
@@ -510,6 +517,7 @@ impl RenderFrame {
                 kind: LayerKind::Pane,
                 view_id: Some(pane.view_id.0),
                 is_active,
+                has_blend: false,
                 clip_rect: pane.rect,
                 bg: InstanceRange {
                     start: bg_start,
@@ -562,9 +570,11 @@ impl RenderFrame {
 
                 let status_text = format_status_line(workspace, ctx, total_cols);
                 self.status_line_text = status_text.clone();
+                let mode_badge_len = status_mode_label(ctx.active_mode).chars().count();
                 row_cells.clear();
                 for (col_idx, ch_item) in status_text.chars().take(total_cols).enumerate() {
-                    let fg = if col_idx < 10 && !ctx.active_mode.is_empty() {
+                    let is_mode_badge = mode_badge_len > 0 && col_idx < mode_badge_len;
+                    let fg = if is_mode_badge {
                         theme.cursor
                     } else {
                         theme.status_fg
@@ -574,7 +584,7 @@ impl RenderFrame {
                         fg,
                         bg: theme.status_bg,
                         sp: fg,
-                        bold: false,
+                        bold: is_mode_badge,
                         italic: false,
                         underline: UnderlineStyle::None,
                         strikethrough: false,
@@ -606,6 +616,7 @@ impl RenderFrame {
                 kind: LayerKind::Status,
                 view_id: None,
                 is_active: false,
+                has_blend: false,
                 clip_rect: self.clip_rect,
                 bg: InstanceRange {
                     start: bg_start,
@@ -661,6 +672,7 @@ impl RenderFrame {
                 kind: LayerKind::Overlay,
                 view_id: None,
                 is_active: true,
+                has_blend: overlay.kind != OverlayKind::CommandLine,
                 clip_rect: ov_clip,
                 bg: InstanceRange {
                     start: bg_start,
@@ -1043,32 +1055,30 @@ impl RenderFrame {
         let panel_bg = theme.status_bg;
         let border_rgba = RgbaColor::new(theme.gutter_fg.r, theme.gutter_fg.g, theme.gutter_fg.b, 220)
             .to_f32_array();
+        let divider_rgba = RgbaColor::new(theme.gutter_fg.r, theme.gutter_fg.g, theme.gutter_fg.b, 110)
+            .to_f32_array();
         push_quad(
             &mut self.bg_instances,
-            box_x,
-            box_y,
-            box_w,
-            box_h,
+            box_x + 1.0,
+            box_y + 1.0,
+            (box_w - 2.0).max(0.0),
+            (box_h - 2.0).max(0.0),
             panel_bg.to_f32_array(),
         );
-        // 1px border around modal
-        push_quad(&mut self.bg_instances, box_x, box_y, box_w, 1.0, border_rgba);
-        push_quad(
-            &mut self.bg_instances,
-            box_x,
-            box_y + box_h - 1.0,
-            box_w,
-            1.0,
+        emit_rounded_border(
+            [box_x, box_y, box_w, box_h],
+            4.0,
+            1.5,
             border_rgba,
+            &mut self.primitive_instances,
         );
-        push_quad(&mut self.bg_instances, box_x, box_y, 1.0, box_h, border_rgba);
         push_quad(
             &mut self.bg_instances,
-            box_x + box_w - 1.0,
-            box_y,
+            box_x + 2.0,
+            box_y + ch - 1.0,
+            (box_w - 4.0).max(0.0),
             1.0,
-            box_h,
-            border_rgba,
+            divider_rgba,
         );
 
         // Row 0: Title
@@ -1124,7 +1134,7 @@ impl RenderFrame {
                 fg,
                 bg: panel_bg,
                 sp: fg,
-                bold: false,
+                bold: is_prompt,
                 italic: false,
                 underline: UnderlineStyle::None,
                 strikethrough: false,
@@ -1162,39 +1172,41 @@ impl RenderFrame {
 
         // Candidate items window
         if overlay.items.is_empty() {
-            let item_y = box_y + 2.0 * ch;
-            row_cells.clear();
-            for ch_item in " (no matches)".chars().take(box_cols) {
-                row_cells.push(RenderCell {
-                    text: ch_item.to_string(),
-                    fg: theme.gutter_fg,
-                    bg: panel_bg,
-                    sp: theme.gutter_fg,
-                    bold: false,
-                    italic: true,
-                    underline: UnderlineStyle::None,
-                    strikethrough: false,
-                });
-            }
-            if !self.emit_cells_row(
-                row_cells,
-                box_x,
-                item_y,
-                cw,
-                ch,
-                baseline,
-                0,
-                panel_bg,
-                panel_bg,
-                prim_metrics,
-                None,
-                atlas,
-                faces,
-                scratch_buf,
-                placements,
-                start_gen,
-            ) {
-                return None;
+            if overlay.kind != OverlayKind::Popup {
+                let item_y = box_y + 2.0 * ch;
+                row_cells.clear();
+                for ch_item in " (no matches)".chars().take(box_cols) {
+                    row_cells.push(RenderCell {
+                        text: ch_item.to_string(),
+                        fg: theme.gutter_fg,
+                        bg: panel_bg,
+                        sp: theme.gutter_fg,
+                        bold: false,
+                        italic: true,
+                        underline: UnderlineStyle::None,
+                        strikethrough: false,
+                    });
+                }
+                if !self.emit_cells_row(
+                    row_cells,
+                    box_x,
+                    item_y,
+                    cw,
+                    ch,
+                    baseline,
+                    0,
+                    panel_bg,
+                    panel_bg,
+                    prim_metrics,
+                    None,
+                    atlas,
+                    faces,
+                    scratch_buf,
+                    placements,
+                    start_gen,
+                ) {
+                    return None;
+                }
             }
         } else {
             let selected = overlay
@@ -1226,9 +1238,9 @@ impl RenderFrame {
                 if is_sel {
                     push_quad(
                         &mut self.bg_instances,
-                        box_x + 1.0,
+                        box_x + 2.0,
                         item_y,
-                        (box_w - 2.0).max(0.0),
+                        (box_w - 4.0).max(0.0),
                         ch,
                         row_bg.to_f32_array(),
                     );
@@ -1294,7 +1306,7 @@ impl RenderFrame {
                             bg: row_bg,
                             sp: theme.gutter_fg,
                             bold: false,
-                            italic: false,
+                            italic: true,
                             underline: UnderlineStyle::None,
                             strikethrough: false,
                         });
@@ -1604,6 +1616,27 @@ fn display_col_to_row_char_col(
     char_idx
 }
 
+fn syntax_font_style(capture: &str) -> (bool, bool) {
+    let key = capture.strip_prefix('@').unwrap_or(capture);
+    let top = key.split('.').next().unwrap_or(key);
+    match top {
+        "comment" | "type" => (false, true),
+        "keyword" | "function" | "tag" => (true, false),
+        "text" => {
+            if key == "text.title" || key.starts_with("text.title.") {
+                (true, false)
+            } else if key == "text.emphasis" || key.starts_with("text.emphasis.") {
+                (false, true)
+            } else if key == "text.strong" || key.starts_with("text.strong.") {
+                (true, false)
+            } else {
+                (false, false)
+            }
+        }
+        _ => (false, false),
+    }
+}
+
 fn resolve_viewport_syntax(
     buffer: &Buffer,
     projection: &VisualProjection,
@@ -1633,10 +1666,13 @@ fn resolve_viewport_syntax(
         if span.end_byte > span.start_byte
             && let Some(color) = theme.try_syntax_color(&span.capture_name)
         {
+            let (bold, italic) = syntax_font_style(&span.capture_name);
             resolved.push(ResolvedHighlightSpan {
                 start_byte: span.start_byte,
                 end_byte: span.end_byte,
                 color,
+                bold,
+                italic,
                 order,
             });
         }
@@ -1644,27 +1680,29 @@ fn resolve_viewport_syntax(
     resolved
 }
 
-fn syntax_color_at_byte(
+fn syntax_style_at_byte(
     byte_offset: usize,
     spans: &[ResolvedHighlightSpan],
     default_fg: RgbaColor,
-) -> RgbaColor {
-    let mut best: Option<(usize, usize, RgbaColor)> = None;
+) -> (RgbaColor, bool, bool) {
+    let mut best: Option<(usize, usize, RgbaColor, bool, bool)> = None;
     for span in spans {
         if byte_offset >= span.start_byte && byte_offset < span.end_byte {
             let len = span.end_byte - span.start_byte;
             let replace = match best {
                 None => true,
-                Some((best_len, best_order, _)) => {
+                Some((best_len, best_order, _, _, _)) => {
                     len < best_len || (len == best_len && span.order > best_order)
                 }
             };
             if replace {
-                best = Some((len, span.order, span.color));
+                best = Some((len, span.order, span.color, span.bold, span.italic));
             }
         }
     }
-    best.map_or(default_fg, |(_, _, color)| color)
+    best.map_or((default_fg, false, false), |(_, _, color, bold, italic)| {
+        (color, bold, italic)
+    })
 }
 
 fn decoration_style_at_byte(
@@ -1888,7 +1926,8 @@ fn build_row_text_cells(
             }
 
             let is_selected = byte_in_selections(byte_offset, selections);
-            let fg = syntax_color_at_byte(byte_offset, syntax_spans, theme.foreground);
+            let (fg, bold, italic) =
+                syntax_style_at_byte(byte_offset, syntax_spans, theme.foreground);
             let (deco_bg, underline, sp) =
                 decoration_style_at_byte(byte_offset, decorations, theme);
             let cell_bg = if is_selected {
@@ -1911,8 +1950,8 @@ fn build_row_text_cells(
                             fg,
                             bg: cell_bg,
                             sp,
-                            bold: false,
-                            italic: false,
+                            bold,
+                            italic,
                             underline,
                             strikethrough: false,
                         });
@@ -1931,8 +1970,8 @@ fn build_row_text_cells(
                         fg,
                         bg: cell_bg,
                         sp,
-                        bold: false,
-                        italic: false,
+                        bold,
+                        italic,
                         underline,
                         strikethrough: false,
                     });
@@ -2153,6 +2192,44 @@ fn digits_count(n: usize) -> usize {
     digits.max(1)
 }
 
+/// Format a buffer URI into a clean display path relative to `workspace_root` when possible,
+/// keeping `mem://` scratch URIs intact.
+#[must_use]
+pub fn format_display_path(uri: &str, workspace_root: Option<&str>) -> String {
+    if uri.starts_with("mem://") {
+        return uri.to_owned();
+    }
+    let path = uri.strip_prefix("file://").unwrap_or(uri);
+    if let Some(root) = workspace_root.filter(|r| !r.is_empty()) {
+        let root_raw = root.strip_prefix("file://").unwrap_or(root);
+        let root_clean = root_raw.trim_end_matches('/');
+        if root_clean.is_empty() {
+            if let Some(rel) = path.strip_prefix('/')
+                && !rel.is_empty()
+            {
+                return rel.to_owned();
+            }
+        } else if path == root_clean {
+            return ".".to_owned();
+        } else if let Some(rest) = path.strip_prefix(root_clean)
+            && let Some(rel) = rest.strip_prefix('/')
+            && !rel.is_empty()
+        {
+            return rel.to_owned();
+        }
+    }
+    path.to_owned()
+}
+
+fn status_mode_label(active_mode: &str) -> String {
+    match active_mode {
+        "" => String::new(),
+        "visual_line" => " V-LINE  ".to_owned(),
+        "visual_block" => " V-BLOCK ".to_owned(),
+        other => format!(" {} ", other.to_ascii_uppercase()),
+    }
+}
+
 fn format_status_line(
     workspace: &Workspace,
     ctx: &FrameContext<'_>,
@@ -2167,13 +2244,8 @@ fn format_status_line(
     let cursor_byte = view.selections().primary().head.min(buffer.len_bytes());
     let (line, col) = buffer.utf8_byte_to_line_col_utf8(cursor_byte);
 
-    let uri_str = buffer.uri().as_str();
-    let mode_label = match ctx.active_mode {
-        "" => String::new(),
-        "visual_line" => " V-LINE  ".to_owned(),
-        "visual_block" => " V-BLOCK ".to_owned(),
-        other => format!(" {} ", other.to_ascii_uppercase()),
-    };
+    let uri_str = format_display_path(buffer.uri().as_str(), ctx.workspace_root);
+    let mode_label = status_mode_label(ctx.active_mode);
     let ro_badge = if ctx.read_only { "[RO] " } else { "" };
     let dirty_flag = if buffer.is_dirty() { " [+]" } else { "" };
     let wrap_badge = if view.viewport.soft_wrap { " [WRAP]" } else { "" };
@@ -2202,7 +2274,7 @@ fn format_status_line(
     if left.chars().count().saturating_add(right_len).saturating_add(1) > total_cols
         && let Some(slash_idx) = uri_str.rfind('/')
     {
-        let tail = uri_str.get(slash_idx..).unwrap_or(uri_str);
+        let tail = uri_str.get(slash_idx..).unwrap_or(&uri_str);
         let short_uri = format!("…{tail}");
         left = format!("{mode_label}{ro_badge}{short_uri}{dirty_flag}{wrap_badge}{msg_part}");
     }

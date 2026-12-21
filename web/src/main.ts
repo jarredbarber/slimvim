@@ -30,6 +30,8 @@ import type {
 const DEFAULT_FONT_SIZE_CSS = 14;
 const DEFAULT_LINE_HEIGHT = 1.25;
 const PRIMARY_FONT_URL = '/fonts/JetBrainsMono-Regular.ttf';
+const BOLD_FONT_URL = '/fonts/JetBrainsMono-Bold.ttf';
+const ITALIC_FONT_URL = '/fonts/JetBrainsMono-Italic.ttf';
 const FALLBACK_FONT_URL = '/fonts/SymbolsNerdFontMono-Regular.ttf';
 const CHORD_TIMEOUT_MS = 500;
 
@@ -55,12 +57,16 @@ export interface SlimVimDebugHandle {
   isConnected: () => boolean;
   isWatching: () => boolean;
   activeUri: () => string | null;
+  activeDisplayPath: () => string | null;
   activeMode: () => string;
   activeViewId: () => number | null;
   viewCount: () => number;
   viewScrollLine: (viewId: number) => number | null;
   viewCursorByte: (viewId: number) => number | null;
   layerCount: () => number;
+  layerHasBlend: (idx: number) => boolean;
+  setFloatingOpacity: (opacity: number) => void;
+  setBackdropBlur: (enabled: boolean) => void;
   statusLineText: () => string;
   statusMessage: () => string | null;
   overlayJson: () => string | null;
@@ -156,6 +162,7 @@ async function bootstrap(): Promise<void> {
   const dirtyBadgeEl = document.getElementById('dirty-badge');
   const readonlyBadgeEl = document.getElementById('readonly-badge');
   const wsStatusEl = document.getElementById('ws-status');
+  const settingsBtn = document.getElementById('settings-btn') as HTMLButtonElement | null;
   const saveBtn = document.getElementById('save-btn') as HTMLButtonElement | null;
   const readonlyBannerEl = document.getElementById('readonly-banner');
   const takeoverBtn = document.getElementById('takeover-btn') as HTMLButtonElement | null;
@@ -185,10 +192,18 @@ async function bootstrap(): Promise<void> {
           : 'webgl2';
 
   const fetchedFontUrls: string[] = [];
-  const [wasmOut, primaryFont, fallbackFont] = await Promise.all([
+  const [wasmOut, primaryFont, boldFont, italicFont, fallbackFont] = await Promise.all([
     initWasm(),
     fetchFontBytes(PRIMARY_FONT_URL, true).then((b) => {
       if (b) fetchedFontUrls.push(PRIMARY_FONT_URL);
+      return b;
+    }),
+    fetchFontBytes(BOLD_FONT_URL, false).then((b) => {
+      if (b) fetchedFontUrls.push(BOLD_FONT_URL);
+      return b;
+    }),
+    fetchFontBytes(ITALIC_FONT_URL, false).then((b) => {
+      if (b) fetchedFontUrls.push(ITALIC_FONT_URL);
       return b;
     }),
     fetchFontBytes(FALLBACK_FONT_URL, false).then((b) => {
@@ -208,6 +223,9 @@ async function bootstrap(): Promise<void> {
     DEFAULT_LINE_HEIGHT,
     normalizeDpr(window.devicePixelRatio),
   );
+  if (boldFont || italicFont) {
+    editor.set_styled_fonts(boldFont ?? undefined, italicFont ?? undefined);
+  }
 
   const view = new WebGL2View(canvas, wasmOut.memory);
   const metricsCache = new CanvasMetricsCache(canvas);
@@ -245,9 +263,13 @@ async function bootstrap(): Promise<void> {
 
   const updateToolbar = (): void => {
     const uri = editor.active_uri() ?? 'mem://scratch';
+    const displayPath = editor.active_display_path() ?? uri;
     const dirty = editor.is_dirty();
     const readOnly = editor.is_read_only();
-    if (fileUriEl) fileUriEl.textContent = uri;
+    if (fileUriEl) {
+      fileUriEl.textContent = displayPath;
+      fileUriEl.title = uri;
+    }
     if (dirtyBadgeEl) dirtyBadgeEl.hidden = !dirty;
     if (readonlyBadgeEl) readonlyBadgeEl.hidden = !readOnly;
     if (readonlyBannerEl) readonlyBannerEl.hidden = !readOnly;
@@ -885,6 +907,7 @@ async function bootstrap(): Promise<void> {
     isConnected: () => client.isConnected(),
     isWatching: () => watchingActive,
     activeUri: () => editor.active_uri() ?? null,
+    activeDisplayPath: () => editor.active_display_path() ?? null,
     activeMode: () => editor.active_mode(),
     activeViewId: () => {
       const id = editor.active_view_id();
@@ -894,6 +917,15 @@ async function bootstrap(): Promise<void> {
     viewScrollLine: (viewId: number) => editor.view_scroll_line(BigInt(viewId)) ?? null,
     viewCursorByte: (viewId: number) => editor.view_cursor_byte(BigInt(viewId)) ?? null,
     layerCount: () => editor.layer_count(),
+    layerHasBlend: (idx: number) => editor.layer_has_blend(idx),
+    setFloatingOpacity: (opacity: number) => {
+      view.setFloatingOpacity(opacity);
+      scheduleRender();
+    },
+    setBackdropBlur: (enabled: boolean) => {
+      view.setBackdropBlur(enabled);
+      scheduleRender();
+    },
     statusLineText: () => editor.status_line_text(),
     statusMessage: () => editor.status_message() ?? null,
     overlayJson: () => editor.active_overlay_json() ?? null,
@@ -1009,6 +1041,16 @@ async function bootstrap(): Promise<void> {
     },
   };
 
+  settingsBtn?.addEventListener('click', () => {
+    const opened = editor.apply_edit_intent(
+      JSON.stringify({ Command: { name: 'settings.open', args: [] } }),
+    );
+    flushPostDispatch();
+    if (opened) {
+      scheduleRender();
+    }
+    focusActiveView();
+  });
   saveBtn?.addEventListener('click', () => {
     void saveActiveDocument();
   });

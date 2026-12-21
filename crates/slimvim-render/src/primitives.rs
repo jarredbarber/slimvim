@@ -21,6 +21,7 @@ pub const PRIM_ARC: f32 = 3.0;
 pub const PRIM_UNDERCURL: f32 = 4.0;
 pub const PRIM_UNDERDOTTED: f32 = 5.0;
 pub const PRIM_UNDERDASHED: f32 = 6.0;
+pub const PRIM_ROUNDED_BORDER: f32 = 7.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Weight {
@@ -180,6 +181,27 @@ pub fn emit_strikethrough(
         .round()
         .clamp(y, y + m.ch - t);
     push_solid(out, x, strike_y, w, t, color);
+}
+
+/// Emits a procedural rounded-rectangle border primitive (`PRIM_ROUNDED_BORDER`).
+pub fn emit_rounded_border(
+    rect: [f32; 4],
+    radius_px: f32,
+    thickness_px: f32,
+    color: [f32; 4],
+    out: &mut Vec<f32>,
+) {
+    let [x, y, w, h] = rect;
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    push_prim(
+        out,
+        [x, y, w, h],
+        color,
+        PRIM_ROUNDED_BORDER,
+        [radius_px.max(0.0), thickness_px.max(0.5), 0.0],
+    );
 }
 
 fn emit_box_drawing(

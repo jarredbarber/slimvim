@@ -23,7 +23,7 @@ use slimvim_render::RenderError;
 use slimvim_render::atlas::GlyphAtlas;
 use slimvim_render::frame::{
     FrameContext, GLYPH_STRIDE_FLOATS, HitTarget, LayerKind, QUAD_STRIDE_FLOATS, RenderFrame,
-    RenderLayer, ensure_view_cursor_visible, sync_workspace_viewports,
+    RenderLayer, ensure_view_cursor_visible, format_display_path, sync_workspace_viewports,
 };
 use slimvim_render::primitives::PRIMITIVE_STRIDE_FLOATS;
 use std::collections::{BTreeSet, VecDeque};
@@ -126,6 +126,7 @@ pub struct EditorEngine {
     pointer_anchor_byte: Option<usize>,
     syntax_step_limit: Option<usize>,
     synthetic_clock_ms: u64,
+    workspace_root: Option<String>,
 }
 
 impl EditorEngine {
@@ -164,6 +165,7 @@ impl EditorEngine {
             pointer_anchor_byte: None,
             syntax_step_limit: None,
             synthetic_clock_ms: 1,
+            workspace_root: None,
         };
         engine.rebuild_frame();
         Ok(engine)
@@ -187,7 +189,19 @@ impl EditorEngine {
         self.syntax_step_limit = limit;
     }
 
+    pub fn set_styled_fonts(
+        &mut self,
+        bold_font: Option<&[u8]>,
+        italic_font: Option<&[u8]>,
+    ) -> Result<(), EngineError> {
+        self.atlas.set_styled_fonts(bold_font, italic_font)?;
+        self.rebuild_frame();
+        Ok(())
+    }
+
     pub fn set_workspace_root(&mut self, root_uri: &str) -> Result<(), EngineError> {
+        let trimmed = root_uri.trim();
+        self.workspace_root = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         let mut cfg = self.host.config().clone();
         cfg.plugin_settings.insert(
             "mode_vim".to_owned(),
@@ -203,6 +217,7 @@ impl EditorEngine {
         );
         let now_ms = self.next_clock_ms();
         self.host.apply_config(cfg, now_ms)?;
+        self.rebuild_frame();
         Ok(())
     }
 
@@ -1388,6 +1403,7 @@ impl EditorEngine {
             status_message: self.host.status_message(),
             active_overlay: self.host.active_overlay(),
             read_only: self.read_only,
+            workspace_root: self.workspace_root.as_deref(),
         };
         self.frame.rebuild_with_context(
             self.host.workspace(),
@@ -1631,6 +1647,12 @@ impl EditorEngine {
         let view = self.host.workspace().active_view()?;
         let buf = self.host.workspace().buffer(view.buffer_id)?;
         Some(buf.uri().as_str().to_owned())
+    }
+
+    #[must_use]
+    pub fn active_display_path(&self) -> Option<String> {
+        self.active_uri()
+            .map(|uri| format_display_path(&uri, self.workspace_root.as_deref()))
     }
 
     #[must_use]

@@ -39,6 +39,16 @@ impl SlimVimEditor {
         Ok(Self { inner })
     }
 
+    pub fn set_styled_fonts(
+        &mut self,
+        bold_font: Option<Vec<u8>>,
+        italic_font: Option<Vec<u8>>,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .set_styled_fonts(bold_font.as_deref(), italic_font.as_deref())
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
     pub fn set_metrics(&mut self, font_size_css: f32, line_height: f32, dpr: f32) -> bool {
         self.inner.set_metrics(font_size_css, line_height, dpr)
     }
@@ -342,6 +352,10 @@ impl SlimVimEditor {
             .map_or(0, |l| l.kind as u8)
     }
 
+    pub fn layer_has_blend(&self, idx: usize) -> bool {
+        self.inner.layers().get(idx).is_some_and(|l| l.has_blend)
+    }
+
     pub fn layer_clip_x(&self, idx: usize) -> f32 {
         self.inner.layers().get(idx).map_or(0.0, |l| l.clip_rect.x)
     }
@@ -542,6 +556,10 @@ impl SlimVimEditor {
 
     pub fn active_uri(&self) -> Option<String> {
         self.inner.active_uri()
+    }
+
+    pub fn active_display_path(&self) -> Option<String> {
+        self.inner.active_display_path()
     }
 
     pub fn is_dirty(&self) -> bool {

@@ -2,7 +2,9 @@ use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
 use slimvim_render::atlas::GlyphAtlas;
-use slimvim_render::frame::{GLYPH_STRIDE_FLOATS, QUAD_STRIDE_FLOATS, RenderFrame};
+use slimvim_render::frame::{
+    GLYPH_STRIDE_FLOATS, LayerKind, QUAD_STRIDE_FLOATS, RenderClipRect, RenderFrame,
+};
 use slimvim_render::primitives::PRIMITIVE_STRIDE_FLOATS;
 use thiserror::Error;
 
@@ -214,12 +216,92 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let local_x = glsl_mod(p.x + in.prim_meta.w, pitch);
         let dist = max(local_x - dash_w, -local_x);
         alpha = 1.0 - smoothstep(-0.5, 0.5, dist);
+    } else if kind == 7 {
+        let half_size = in.size * 0.5;
+        let p = abs(in.local * in.size - half_size);
+        let half_t = max(0.5, in.prim_meta.z * 0.5);
+        let r = clamp(in.prim_meta.y, half_t, min(half_size.x, half_size.y));
+        let q = p - (half_size - vec2<f32>(r, r));
+        let sdf = length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+        let dist = abs(sdf + half_t);
+        alpha = 1.0 - smoothstep(half_t - 0.55, half_t + 0.55, dist);
     }
 
     if alpha <= 0.0 {
         discard;
     }
     return vec4<f32>(in.color.rgb, in.color.a * alpha);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BlurUniforms {
+    texel_dir: [f32; 2],
+    _pad: [f32; 2],
+}
+
+const BLUR_WGSL: &str = r#"
+struct BlurUniforms {
+    texel_dir: vec2<f32>,
+    _pad: vec2<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> bu: BlurUniforms;
+
+@group(1) @binding(0)
+var u_tex: texture_2d<f32>;
+@group(1) @binding(1)
+var u_tex_sampler: sampler;
+
+struct FullscreenOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@location(0) pos: vec2<f32>) -> FullscreenOut {
+    var out: FullscreenOut;
+    out.position = vec4<f32>(pos.x * 2.0 - 1.0, 1.0 - pos.y * 2.0, 0.0, 1.0);
+    out.uv = pos;
+    return out;
+}
+
+@fragment
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
+    var sum = textureSample(u_tex, u_tex_sampler, in.uv) * 0.227027;
+    sum += textureSample(u_tex, u_tex_sampler, in.uv + bu.texel_dir * 1.384615) * 0.316216;
+    sum += textureSample(u_tex, u_tex_sampler, in.uv - bu.texel_dir * 1.384615) * 0.316216;
+    sum += textureSample(u_tex, u_tex_sampler, in.uv + bu.texel_dir * 3.230769) * 0.070270;
+    sum += textureSample(u_tex, u_tex_sampler, in.uv - bu.texel_dir * 3.230769) * 0.070270;
+    return vec4<f32>(sum.rgb, 1.0);
+}
+"#;
+
+const BLIT_WGSL: &str = r#"
+@group(0) @binding(0)
+var u_tex: texture_2d<f32>;
+@group(0) @binding(1)
+var u_tex_sampler: sampler;
+
+struct FullscreenOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@location(0) pos: vec2<f32>) -> FullscreenOut {
+    var out: FullscreenOut;
+    out.position = vec4<f32>(pos.x * 2.0 - 1.0, 1.0 - pos.y * 2.0, 0.0, 1.0);
+    out.uv = pos;
+    return out;
+}
+
+@fragment
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let c = textureSample(u_tex, u_tex_sampler, in.uv);
+    return vec4<f32>(c.rgb, 1.0);
 }
 "#;
 
@@ -283,6 +365,21 @@ impl DynamicInstanceBuffer {
     }
 }
 
+const DEFAULT_FLOATING_OPACITY: f32 = 0.90;
+
+struct BlurTargets {
+    width: u32,
+    height: u32,
+    blur_width: u32,
+    blur_height: u32,
+    scene_view: wgpu::TextureView,
+    scene_bind_group: wgpu::BindGroup,
+    blur_temp_view: wgpu::TextureView,
+    blur_temp_bind_group: wgpu::BindGroup,
+    blur_out_view: wgpu::TextureView,
+    blur_out_bind_group: wgpu::BindGroup,
+}
+
 /// Shared `wgpu` Metal (on macOS) / Vulkan+GLES (on Linux) renderer driving both
 /// `winit` window surfaces and headless offscreen RGBA texture readback.
 pub struct WgpuRenderer {
@@ -292,8 +389,15 @@ pub struct WgpuRenderer {
     unit_quad_vbo: wgpu::Buffer,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
+    float_uniform_buffer: wgpu::Buffer,
+    float_uniform_bind_group: wgpu::BindGroup,
+    blur_h_uniform_buffer: wgpu::Buffer,
+    blur_h_bind_group: wgpu::BindGroup,
+    blur_v_uniform_buffer: wgpu::Buffer,
+    blur_v_bind_group: wgpu::BindGroup,
     atlas_bind_group_layout: wgpu::BindGroupLayout,
     atlas_sampler: wgpu::Sampler,
+    linear_sampler: wgpu::Sampler,
     atlas_texture: Option<wgpu::Texture>,
     atlas_bind_group: Option<wgpu::BindGroup>,
     atlas_tex_width: u32,
@@ -301,10 +405,16 @@ pub struct WgpuRenderer {
     quad_pipeline: wgpu::RenderPipeline,
     glyph_pipeline: wgpu::RenderPipeline,
     primitive_pipeline: wgpu::RenderPipeline,
+    blur_pipeline: wgpu::RenderPipeline,
+    blit_pipeline: wgpu::RenderPipeline,
     bg_vbo: DynamicInstanceBuffer,
     glyph_vbo: DynamicInstanceBuffer,
     primitive_vbo: DynamicInstanceBuffer,
     overlay_vbo: DynamicInstanceBuffer,
+    shadow_vbo: DynamicInstanceBuffer,
+    blur_targets: Option<BlurTargets>,
+    floating_opacity: f32,
+    backdrop_blur: bool,
 }
 
 impl WgpuRenderer {
@@ -442,6 +552,71 @@ impl WgpuRenderer {
             }],
         });
 
+        let float_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("slimvim-float-uniforms"),
+            size: uniform_bytes.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&float_uniform_buffer, 0, uniform_bytes);
+        let float_uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("slimvim-float-uniform-bg"),
+            layout: &uniform_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: float_uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let initial_blur = BlurUniforms {
+            texel_dir: [0.0, 0.0],
+            _pad: [0.0, 0.0],
+        };
+        let blur_bytes = bytemuck::bytes_of(&initial_blur);
+        let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("slimvim-blur-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(std::mem::size_of::<BlurUniforms>() as u64),
+                },
+                count: None,
+            }],
+        });
+        let blur_h_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("slimvim-blur-h-uniforms"),
+            size: blur_bytes.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&blur_h_uniform_buffer, 0, blur_bytes);
+        let blur_h_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("slimvim-blur-h-bg"),
+            layout: &blur_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: blur_h_uniform_buffer.as_entire_binding(),
+            }],
+        });
+        let blur_v_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("slimvim-blur-v-uniforms"),
+            size: blur_bytes.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&blur_v_uniform_buffer, 0, blur_bytes);
+        let blur_v_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("slimvim-blur-v-bg"),
+            layout: &blur_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: blur_v_uniform_buffer.as_entire_binding(),
+            }],
+        });
+
         let atlas_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("slimvim-atlas-bgl"),
@@ -476,6 +651,17 @@ impl WgpuRenderer {
             ..Default::default()
         });
 
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("slimvim-linear-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
         let quad_pipeline = create_quad_pipeline(&device, &uniform_bgl, target_format);
         let glyph_pipeline = create_glyph_pipeline(
             &device,
@@ -484,20 +670,42 @@ impl WgpuRenderer {
             target_format,
         );
         let primitive_pipeline = create_primitive_pipeline(&device, &uniform_bgl, target_format);
+        let blur_pipeline = create_fullscreen_pipeline(
+            &device,
+            "slimvim-blur",
+            BLUR_WGSL,
+            &[Some(&blur_bgl), Some(&atlas_bind_group_layout)],
+            target_format,
+        );
+        let blit_pipeline = create_fullscreen_pipeline(
+            &device,
+            "slimvim-blit",
+            BLIT_WGSL,
+            &[Some(&atlas_bind_group_layout)],
+            target_format,
+        );
 
         Self {
             bg_vbo: DynamicInstanceBuffer::new(&device, "slimvim-bg-vbo"),
             glyph_vbo: DynamicInstanceBuffer::new(&device, "slimvim-glyph-vbo"),
             primitive_vbo: DynamicInstanceBuffer::new(&device, "slimvim-primitive-vbo"),
             overlay_vbo: DynamicInstanceBuffer::new(&device, "slimvim-overlay-vbo"),
+            shadow_vbo: DynamicInstanceBuffer::new(&device, "slimvim-shadow-vbo"),
             device,
             queue,
             target_format,
             unit_quad_vbo,
             uniform_buffer,
             uniform_bind_group,
+            float_uniform_buffer,
+            float_uniform_bind_group,
+            blur_h_uniform_buffer,
+            blur_h_bind_group,
+            blur_v_uniform_buffer,
+            blur_v_bind_group,
             atlas_bind_group_layout,
             atlas_sampler,
+            linear_sampler,
             atlas_texture: None,
             atlas_bind_group: None,
             atlas_tex_width: 0,
@@ -505,7 +713,100 @@ impl WgpuRenderer {
             quad_pipeline,
             glyph_pipeline,
             primitive_pipeline,
+            blur_pipeline,
+            blit_pipeline,
+            blur_targets: None,
+            floating_opacity: DEFAULT_FLOATING_OPACITY,
+            backdrop_blur: true,
         }
+    }
+
+    pub fn set_floating_opacity(&mut self, opacity: f32) {
+        self.floating_opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_FLOATING_OPACITY
+        };
+    }
+
+    #[must_use]
+    pub const fn floating_opacity(&self) -> f32 {
+        self.floating_opacity
+    }
+
+    pub fn set_backdrop_blur(&mut self, enabled: bool) {
+        self.backdrop_blur = enabled;
+    }
+
+    #[must_use]
+    pub const fn backdrop_blur(&self) -> bool {
+        self.backdrop_blur
+    }
+
+    fn ensure_blur_targets(&mut self, width: u32, height: u32) {
+        let bw = (width / 2).max(1);
+        let bh = (height / 2).max(1);
+        if let Some(ref targets) = self.blur_targets
+            && targets.width == width
+            && targets.height == height
+        {
+            return;
+        }
+        let (scene_view, scene_bind_group) = self.create_render_target(width, height, "slimvim-scene");
+        let (blur_temp_view, blur_temp_bind_group) =
+            self.create_render_target(bw, bh, "slimvim-blur-temp");
+        let (blur_out_view, blur_out_bind_group) =
+            self.create_render_target(bw, bh, "slimvim-blur-out");
+        self.blur_targets = Some(BlurTargets {
+            width,
+            height,
+            blur_width: bw,
+            blur_height: bh,
+            scene_view,
+            scene_bind_group,
+            blur_temp_view,
+            blur_temp_bind_group,
+            blur_out_view,
+            blur_out_bind_group,
+        });
+    }
+
+    fn create_render_target(
+        &self,
+        width: u32,
+        height: u32,
+        label: &str,
+    ) -> (wgpu::TextureView, wgpu::BindGroup) {
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.atlas_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        });
+        (view, bg)
     }
 
     /// Reconfigure a live `wgpu::Surface` after resize or scale-factor updates.
@@ -776,6 +1077,17 @@ impl WgpuRenderer {
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
+        let float_uniforms = Uniforms {
+            resolution: [width as f32, height as f32],
+            alpha_scale: self.floating_opacity,
+            _pad: 0.0,
+        };
+        self.queue.write_buffer(
+            &self.float_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&float_uniforms),
+        );
+
         let bg_count = (frame.bg_instances.len() / QUAD_STRIDE_FLOATS) as u32;
         let bg_bytes = if bg_count > 0 {
             self.bg_vbo.upload(
@@ -824,6 +1136,54 @@ impl WgpuRenderer {
             0
         };
 
+        let has_translucent_floats = frame
+            .layers
+            .iter()
+            .any(|l| l.kind == LayerKind::Overlay && l.has_blend);
+
+        let mut shadow_floats: Vec<f32> = Vec::new();
+        let mut layer_shadows: Vec<(u32, u32)> = Vec::with_capacity(frame.layers.len());
+        for layer in &frame.layers {
+            if layer.kind == LayerKind::Overlay && layer.has_blend {
+                let start = (shadow_floats.len() / QUAD_STRIDE_FLOATS) as u32;
+                append_elevation_shadow_quads(&mut shadow_floats, &layer.clip_rect);
+                let end = (shadow_floats.len() / QUAD_STRIDE_FLOATS) as u32;
+                layer_shadows.push((start, end.saturating_sub(start)));
+            } else {
+                layer_shadows.push((0, 0));
+            }
+        }
+        let shadow_bytes = if !shadow_floats.is_empty() {
+            self.shadow_vbo.upload(
+                &self.device,
+                &self.queue,
+                "slimvim-shadow-vbo",
+                &shadow_floats,
+            )
+        } else {
+            0
+        };
+
+        let use_blur = has_translucent_floats && self.backdrop_blur && self.floating_opacity < 1.0;
+        if use_blur {
+            self.ensure_blur_targets(width, height);
+            let blur_radius_px = 1.5_f32;
+            let safe_w = (width.max(1)) as f32;
+            let safe_h = (height.max(1)) as f32;
+            let h_uni = BlurUniforms {
+                texel_dir: [blur_radius_px / safe_w, 0.0],
+                _pad: [0.0, 0.0],
+            };
+            let v_uni = BlurUniforms {
+                texel_dir: [0.0, blur_radius_px / safe_h],
+                _pad: [0.0, 0.0],
+            };
+            self.queue
+                .write_buffer(&self.blur_h_uniform_buffer, 0, bytemuck::bytes_of(&h_uni));
+            self.queue
+                .write_buffer(&self.blur_v_uniform_buffer, 0, bytemuck::bytes_of(&v_uni));
+        }
+
         let [cr, cg, cb, ca] = frame.default_bg_rgba;
         let clear_color = wgpu::Color {
             r: f64::from(cr),
@@ -838,7 +1198,7 @@ impl WgpuRenderer {
                 label: Some("slimvim-render-encoder"),
             });
 
-        {
+        if frame.layers.is_empty() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("slimvim-main-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -856,48 +1216,324 @@ impl WgpuRenderer {
                 multiview_mask: None,
             });
 
-            if let Some((sx, sy, sw, sh)) = compute_scissor_rect(frame, width, height) {
+            if let Some((sx, sy, sw, sh)) = compute_rect_scissor(&frame.clip_rect, width, height) {
                 pass.set_scissor_rect(sx, sy, sw, sh);
+                self.draw_ranges(
+                    &mut pass,
+                    &self.uniform_bind_group,
+                    0..bg_count,
+                    0..glyph_count,
+                    0..prim_count,
+                    0..overlay_count,
+                    bg_bytes,
+                    glyph_bytes,
+                    prim_bytes,
+                    overlay_bytes,
+                );
+            }
+            drop(pass);
+            self.queue.submit(Some(encoder.finish()));
+            return;
+        }
 
-                if bg_count > 0 && bg_bytes > 0 {
-                    pass.set_pipeline(&self.quad_pipeline);
-                    pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                    pass.set_vertex_buffer(0, self.unit_quad_vbo.slice(..));
-                    pass.set_vertex_buffer(1, self.bg_vbo.buffer.slice(..bg_bytes));
-                    pass.draw(0..4, 0..bg_count);
+        let targets_opt = if use_blur {
+            self.blur_targets.as_ref()
+        } else {
+            None
+        };
+        let scene_target_view = targets_opt.map_or(view, |t| &t.scene_view);
+
+        let mut next_load = wgpu::LoadOp::Clear(clear_color);
+        let mut cursor = 0usize;
+        let total_layers = frame.layers.len();
+
+        while cursor < total_layers {
+            if let Some(layer) = frame.layers.get(cursor)
+                && layer.kind == LayerKind::Overlay
+                && layer.has_blend
+                && let Some(targets) = targets_opt
+            {
+                if matches!(next_load, wgpu::LoadOp::Clear(_)) {
+                    let _empty_clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("slimvim-clear-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: scene_target_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: next_load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    next_load = wgpu::LoadOp::Load;
                 }
+                self.encode_blur_passes(&mut encoder, targets, &layer.clip_rect, width, height);
+            }
 
-                if glyph_count > 0
-                    && glyph_bytes > 0
-                    && let Some(atlas_bg) = &self.atlas_bind_group
-                {
-                    pass.set_pipeline(&self.glyph_pipeline);
-                    pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                    pass.set_bind_group(1, atlas_bg, &[]);
-                    pass.set_vertex_buffer(0, self.unit_quad_vbo.slice(..));
-                    pass.set_vertex_buffer(1, self.glyph_vbo.buffer.slice(..glyph_bytes));
-                    pass.draw(0..4, 0..glyph_count);
+            let mut seg_end = cursor + 1;
+            if targets_opt.is_some() {
+                while let Some(next_layer) = frame.layers.get(seg_end) {
+                    if next_layer.kind == LayerKind::Overlay && next_layer.has_blend {
+                        break;
+                    }
+                    seg_end += 1;
                 }
+            } else {
+                seg_end = total_layers;
+            }
 
-                if prim_count > 0 && prim_bytes > 0 {
-                    pass.set_pipeline(&self.primitive_pipeline);
-                    pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                    pass.set_vertex_buffer(0, self.unit_quad_vbo.slice(..));
-                    pass.set_vertex_buffer(1, self.primitive_vbo.buffer.slice(..prim_bytes));
-                    pass.draw(0..4, 0..prim_count);
-                }
+            {
+                let load = next_load;
+                next_load = wgpu::LoadOp::Load;
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("slimvim-layer-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: scene_target_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
 
-                if overlay_count > 0 && overlay_bytes > 0 {
-                    pass.set_pipeline(&self.quad_pipeline);
-                    pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                    pass.set_vertex_buffer(0, self.unit_quad_vbo.slice(..));
-                    pass.set_vertex_buffer(1, self.overlay_vbo.buffer.slice(..overlay_bytes));
-                    pass.draw(0..4, 0..overlay_count);
+                for idx in cursor..seg_end {
+                    let Some(layer) = frame.layers.get(idx) else {
+                        continue;
+                    };
+                    let is_float = layer.kind == LayerKind::Overlay && layer.has_blend;
+                    if is_float {
+                        if let Some(&(sh_start, sh_count)) = layer_shadows.get(idx)
+                            && sh_count > 0
+                            && shadow_bytes > 0
+                        {
+                            pass.set_scissor_rect(0, 0, width.max(1), height.max(1));
+                            pass.set_pipeline(&self.quad_pipeline);
+                            pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                            pass.set_vertex_buffer(0, self.unit_quad_vbo.slice(..));
+                            pass.set_vertex_buffer(1, self.shadow_vbo.buffer.slice(..shadow_bytes));
+                            pass.draw(0..4, sh_start..sh_start.saturating_add(sh_count));
+                        }
+
+                        if let Some((sx, sy, sw, sh)) =
+                            compute_rect_scissor(&layer.clip_rect, width, height)
+                        {
+                            if let Some(targets) = targets_opt {
+                                pass.set_scissor_rect(sx, sy, sw, sh);
+                                pass.set_pipeline(&self.blit_pipeline);
+                                pass.set_bind_group(0, &targets.blur_out_bind_group, &[]);
+                                pass.set_vertex_buffer(0, self.unit_quad_vbo.slice(..));
+                                pass.draw(0..4, 0..1);
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+
+                    if let Some((sx, sy, sw, sh)) =
+                        compute_rect_scissor(&layer.clip_rect, width, height)
+                    {
+                        pass.set_scissor_rect(sx, sy, sw, sh);
+                        let bg_uni = if is_float {
+                            &self.float_uniform_bind_group
+                        } else {
+                            &self.uniform_bind_group
+                        };
+                        self.draw_ranges(
+                            &mut pass,
+                            bg_uni,
+                            (layer.bg.start as u32)
+                                ..(layer.bg.start.saturating_add(layer.bg.count) as u32),
+                            (layer.glyph.start as u32)
+                                ..(layer.glyph.start.saturating_add(layer.glyph.count) as u32),
+                            (layer.primitive.start as u32)
+                                ..(layer.primitive.start.saturating_add(layer.primitive.count)
+                                    as u32),
+                            (layer.overlay.start as u32)
+                                ..(layer.overlay.start.saturating_add(layer.overlay.count) as u32),
+                            bg_bytes,
+                            glyph_bytes,
+                            prim_bytes,
+                            overlay_bytes,
+                        );
+                    }
                 }
             }
+
+            cursor = seg_end;
+        }
+
+        if let Some(targets) = targets_opt {
+            let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("slimvim-final-blit-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            blit_pass.set_scissor_rect(0, 0, width.max(1), height.max(1));
+            blit_pass.set_pipeline(&self.blit_pipeline);
+            blit_pass.set_bind_group(0, &targets.scene_bind_group, &[]);
+            blit_pass.set_vertex_buffer(0, self.unit_quad_vbo.slice(..));
+            blit_pass.draw(0..4, 0..1);
         }
 
         self.queue.submit(Some(encoder.finish()));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ranges<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        bg_uniform_bg: &'a wgpu::BindGroup,
+        bg_range: std::ops::Range<u32>,
+        glyph_range: std::ops::Range<u32>,
+        prim_range: std::ops::Range<u32>,
+        overlay_range: std::ops::Range<u32>,
+        bg_bytes: u64,
+        glyph_bytes: u64,
+        prim_bytes: u64,
+        overlay_bytes: u64,
+    ) {
+        if !bg_range.is_empty() && bg_bytes > 0 {
+            pass.set_pipeline(&self.quad_pipeline);
+            pass.set_bind_group(0, bg_uniform_bg, &[]);
+            pass.set_vertex_buffer(0, self.unit_quad_vbo.slice(..));
+            pass.set_vertex_buffer(1, self.bg_vbo.buffer.slice(..bg_bytes));
+            pass.draw(0..4, bg_range);
+        }
+
+        if !glyph_range.is_empty()
+            && glyph_bytes > 0
+            && let Some(atlas_bg) = &self.atlas_bind_group
+        {
+            pass.set_pipeline(&self.glyph_pipeline);
+            pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+            pass.set_bind_group(1, atlas_bg, &[]);
+            pass.set_vertex_buffer(0, self.unit_quad_vbo.slice(..));
+            pass.set_vertex_buffer(1, self.glyph_vbo.buffer.slice(..glyph_bytes));
+            pass.draw(0..4, glyph_range);
+        }
+
+        if !prim_range.is_empty() && prim_bytes > 0 {
+            pass.set_pipeline(&self.primitive_pipeline);
+            pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.unit_quad_vbo.slice(..));
+            pass.set_vertex_buffer(1, self.primitive_vbo.buffer.slice(..prim_bytes));
+            pass.draw(0..4, prim_range);
+        }
+
+        if !overlay_range.is_empty() && overlay_bytes > 0 {
+            pass.set_pipeline(&self.quad_pipeline);
+            pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.unit_quad_vbo.slice(..));
+            pass.set_vertex_buffer(1, self.overlay_vbo.buffer.slice(..overlay_bytes));
+            pass.draw(0..4, overlay_range);
+        }
+    }
+
+    fn encode_blur_passes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &BlurTargets,
+        clip: &RenderClipRect,
+        full_w: u32,
+        full_h: u32,
+    ) {
+        let blur_radius_px = 1.5_f32;
+        let pad_vert_full = (blur_radius_px * 3.5).ceil() + 10.0;
+        let pad_out_full = 4.0_f32;
+
+        // Horizontal pass: scene_view -> blur_temp_view
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("slimvim-blur-h-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.blur_temp_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if let Some((sx, sy, sw, sh)) = compute_blur_scissor_rect(
+                clip,
+                full_w,
+                full_h,
+                targets.blur_width,
+                targets.blur_height,
+                pad_out_full,
+                pad_vert_full,
+            ) {
+                pass.set_scissor_rect(sx, sy, sw, sh);
+                pass.set_pipeline(&self.blur_pipeline);
+                pass.set_bind_group(0, &self.blur_h_bind_group, &[]);
+                pass.set_bind_group(1, &targets.scene_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.unit_quad_vbo.slice(..));
+                pass.draw(0..4, 0..1);
+            }
+        }
+
+        // Vertical pass: blur_temp_view -> blur_out_view
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("slimvim-blur-v-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.blur_out_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if let Some((sx, sy, sw, sh)) = compute_blur_scissor_rect(
+                clip,
+                full_w,
+                full_h,
+                targets.blur_width,
+                targets.blur_height,
+                pad_out_full,
+                pad_out_full,
+            ) {
+                pass.set_scissor_rect(sx, sy, sw, sh);
+                pass.set_pipeline(&self.blur_pipeline);
+                pass.set_bind_group(0, &self.blur_v_bind_group, &[]);
+                pass.set_bind_group(1, &targets.blur_temp_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.unit_quad_vbo.slice(..));
+                pass.draw(0..4, 0..1);
+            }
+        }
     }
 }
 
@@ -939,23 +1575,71 @@ fn select_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::Textur
     formats.first().copied()
 }
 
-fn compute_scissor_rect(frame: &RenderFrame, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
-    let sx = frame.clip_rect.x.max(0.0).floor() as u32;
-    let sy = frame.clip_rect.y.max(0.0).floor() as u32;
-    let ex = (frame.clip_rect.x + frame.clip_rect.w)
-        .max(0.0)
-        .ceil()
-        .min(width as f32) as u32;
-    let ey = (frame.clip_rect.y + frame.clip_rect.h)
-        .max(0.0)
-        .ceil()
-        .min(height as f32) as u32;
+fn append_elevation_shadow_quads(out: &mut Vec<f32>, rect: &RenderClipRect) {
+    let steps = [
+        (-8.0_f32, -3.0_f32, 16.0_f32, 18.0_f32, 0.12_f32),
+        (-4.0_f32, -1.0_f32, 8.0_f32, 10.0_f32, 0.18_f32),
+        (-1.0_f32, 1.0_f32, 2.0_f32, 4.0_f32, 0.24_f32),
+    ];
+    for (dx, dy, dw, dh, alpha) in steps {
+        let w = (rect.w + dw).max(0.0);
+        let h = (rect.h + dh).max(0.0);
+        if w > 0.0 && h > 0.0 {
+            out.extend_from_slice(&[rect.x + dx, rect.y + dy, w, h, 0.0, 0.0, 0.0, alpha]);
+        }
+    }
+}
+
+fn compute_rect_scissor(
+    rect: &RenderClipRect,
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let sx = rect.x.max(0.0).floor() as u32;
+    let sy = rect.y.max(0.0).floor() as u32;
+    let ex = (rect.x + rect.w).max(0.0).ceil().min(width as f32) as u32;
+    let ey = (rect.y + rect.h).max(0.0).ceil().min(height as f32) as u32;
     let sw = ex.saturating_sub(sx);
     let sh = ey.saturating_sub(sy);
     if sw == 0 || sh == 0 || sx >= width || sy >= height {
         None
     } else {
         Some((sx, sy, sw, sh))
+    }
+}
+
+fn compute_blur_scissor_rect(
+    rect: &RenderClipRect,
+    full_w: u32,
+    full_h: u32,
+    blur_w: u32,
+    blur_h: u32,
+    pad_x_full: f32,
+    pad_y_full: f32,
+) -> Option<(u32, u32, u32, u32)> {
+    if blur_w == 0 || blur_h == 0 || full_w == 0 || full_h == 0 {
+        return None;
+    }
+    let scale_x = blur_w as f32 / full_w as f32;
+    let scale_y = blur_h as f32 / full_h as f32;
+    let x0 = (((rect.x - pad_x_full) * scale_x).floor() - 1.0)
+        .max(0.0)
+        .min(blur_w as f32) as u32;
+    let x1 = (((rect.x + rect.w + pad_x_full) * scale_x).ceil() + 1.0)
+        .max(0.0)
+        .min(blur_w as f32) as u32;
+    let y0 = (((rect.y - pad_y_full) * scale_y).floor() - 1.0)
+        .max(0.0)
+        .min(blur_h as f32) as u32;
+    let y1 = (((rect.y + rect.h + pad_y_full) * scale_y).ceil() + 1.0)
+        .max(0.0)
+        .min(blur_h as f32) as u32;
+    let sw = x1.saturating_sub(x0);
+    let sh = y1.saturating_sub(y0);
+    if sw == 0 || sh == 0 {
+        None
+    } else {
+        Some((x0, y0, sw, sh))
     }
 }
 
@@ -1029,6 +1713,60 @@ fn create_instanced_pipeline(
             entry_point: Some("fs_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(alpha_blend_target(format))],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_fullscreen_pipeline(
+    device: &wgpu::Device,
+    prefix: &str,
+    wgsl: &str,
+    bind_group_layouts: &[Option<&wgpu::BindGroupLayout>],
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let shader_label = format!("{prefix}-shader");
+    let layout_label = format!("{prefix}-layout");
+    let pipeline_label = format!("{prefix}-pipeline");
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(&shader_label),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(&layout_label),
+        bind_group_layouts,
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(&pipeline_label),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[unit_quad_vertex_layout()],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleStrip,
