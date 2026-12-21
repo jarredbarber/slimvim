@@ -1,0 +1,34 @@
+[package]
+name = "slimvim-macos"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "slimvim"
+path = "src/main.rs"
+
+[dependencies]
+arboard = { version = "3.7", default-features = false }
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+pollster = "1.0"
+slimvim-config = { path = "../slimvim-config" }
+slimvim-core = { path = "../slimvim-core" }
+slimvim-plugins = { path = "../slimvim-plugins" }
+slimvim-protocol = { path = "../slimvim-protocol" }
+slimvim-render = { path = "../slimvim-render" }
+slimvim-system = { path = "../slimvim-system" }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = { version = "29", default-features = false, features = ["std", "metal", "vulkan", "gles", "wgsl"] }
+winit = "0.30"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
