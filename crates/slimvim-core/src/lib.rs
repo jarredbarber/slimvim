@@ -27,7 +27,7 @@ pub use intent::{
     ByteRange, DeleteDirection, EditIntent, KeyChord, KeyCode, KeyModifiers, TextIntent,
 };
 pub use syntax::SyntaxEngine;
-pub use transaction::{Transaction, TransactionBuilder, TransactionReceipt, ViewportUpdate};
+pub use transaction::{Transaction, TransactionBuilder, TransactionReceipt};
 pub use undo::{UndoStep, UndoTree};
 pub use utf16::{
     clamp_byte_to_char_boundary, line_col_utf16_to_utf8_byte, str_utf8_to_utf16,

@@ -89,6 +89,12 @@ pub enum CoreError {
         expected: BufferId,
         actual: BufferId,
     },
+    #[error("view {view_id:?} belongs to buffer {view_buffer:?}, expected {target_buffer:?}")]
+    ViewBufferMismatch {
+        view_id: ViewId,
+        view_buffer: BufferId,
+        target_buffer: BufferId,
+    },
     #[error(transparent)]
     StaleRevision(#[from] StaleRevisionError),
     #[error("cannot close the last remaining view")]

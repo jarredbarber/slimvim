@@ -279,8 +279,6 @@ impl Buffer {
                     tx.origin.clone(),
                     sorted_changes,
                     inverse_changes,
-                    delta.clone(),
-                    to_rev,
                     selections_before,
                     tx.selection_update.clone(),
                 );
@@ -405,7 +403,7 @@ impl Buffer {
             let end_char = self.rope.byte_to_char(change.old_end_byte);
             let old_text = self.rope.slice(start_char..end_char).to_string();
 
-            let new_start = apply_isize(change.start_byte, shift);
+            let new_start = crate::delta::apply_signed_shift(change.start_byte, shift);
             let new_end = new_start.saturating_add(change.inserted_text.len());
             inverse.push(TextChange {
                 start_byte: new_start,
@@ -489,12 +487,4 @@ fn is_char_boundary(rope: &Rope, byte_offset: usize) -> bool {
 fn byte_to_point(rope: &Rope, byte_offset: usize) -> Point {
     let (row, col) = utf8_byte_to_line_col_utf8(rope, byte_offset);
     Point::new(row, col)
-}
-
-fn apply_isize(value: usize, delta: isize) -> usize {
-    if delta >= 0 {
-        value.saturating_add(delta as usize)
-    } else {
-        value.saturating_sub(delta.unsigned_abs())
-    }
 }

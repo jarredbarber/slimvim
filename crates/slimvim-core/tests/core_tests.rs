@@ -18,10 +18,11 @@ fn transaction_updates_rope_revision_dirty_and_anchored_decorations() {
     assert_eq!(buf.revision(), BufferRevision(0));
     assert!(!buf.is_dirty());
 
-    let dec_id = DecorationId(1);
+    let dec_expand_id = DecorationId(1);
+    let dec_shift_id = DecorationId(2);
     let tx_add = Transaction::builder(BufferId(1))
         .add_decoration(Decoration {
-            id: dec_id,
+            id: dec_expand_id,
             namespace: "lsp".to_owned(),
             kind: DecorationKind::Diagnostic,
             start_byte: 6,
@@ -31,6 +32,17 @@ fn transaction_updates_rope_revision_dirty_and_anchored_decorations() {
             label: Some("word".to_owned()),
             style_token: Some("diag.warn".to_owned()),
         })
+        .add_decoration(Decoration {
+            id: dec_shift_id,
+            namespace: "lsp".to_owned(),
+            kind: DecorationKind::Bookmark,
+            start_byte: 6,
+            end_byte: 11,
+            start_bias: MappingBias::Right,
+            end_bias: MappingBias::Right,
+            label: None,
+            style_token: None,
+        })
         .record_undo(false)
         .build();
     let r1 = buf
@@ -39,7 +51,7 @@ fn transaction_updates_rope_revision_dirty_and_anchored_decorations() {
     assert_eq!(r1.to_rev, BufferRevision(1));
     assert!(!buf.is_dirty());
 
-    // Insert "rust " at byte 6 ("hello " -> "hello rust world")
+    // Insert "rust " at byte 6 ("hello world" -> "hello rust world")
     let tx_edit = Transaction::builder(BufferId(1))
         .origin(EditOrigin::User)
         .replace(6, 6, "rust ")
@@ -51,16 +63,19 @@ fn transaction_updates_rope_revision_dirty_and_anchored_decorations() {
     assert!(buf.is_dirty());
     assert_eq!(buf.text(), "hello rust world");
 
-    let dec = buf
+    let dec_expand = buf
         .decorations()
         .iter()
-        .find(|d| d.id == dec_id)
-        .unwrap_or_else(|| panic!("decoration preserved"));
-    // "world" shifted by +5 bytes -> [11..16]; left bias on start means 6 stayed 6 or shifted?
-    // Wait: insertion at 6 with start_bias=Left and end_bias=Right would expand [6..11] -> [6..16],
-    // OR if start_bias=Right it shifts to [11..16]. Let's test both biases explicitly!
-    assert_eq!(dec.start_byte, 6);
-    assert_eq!(dec.end_byte, 16);
+        .find(|d| d.id == dec_expand_id)
+        .unwrap_or_else(|| panic!("expanding decoration preserved"));
+    assert_eq!((dec_expand.start_byte, dec_expand.end_byte), (6, 16));
+
+    let dec_shift = buf
+        .decorations()
+        .iter()
+        .find(|d| d.id == dec_shift_id)
+        .unwrap_or_else(|| panic!("right-biased decoration preserved"));
+    assert_eq!((dec_shift.start_byte, dec_shift.end_byte), (11, 16));
 
     // Clear namespace via transaction
     let tx_clear = Transaction::builder(BufferId(1))
@@ -418,6 +433,91 @@ fn multicursor_atomic_transaction_and_undo_redo_with_workspace_views() {
         ws.view(view_id).map(|v| v.selections().primary().head),
         Some(5)
     );
+}
+
+#[test]
+fn workspace_apply_transaction_rejects_missing_or_mismatched_target_view_atomically() {
+    let mut ws = Workspace::new();
+    let uri1 = Uri::mem("one").unwrap_or_else(|e| panic!("uri1: {e}"));
+    let uri2 = Uri::mem("two").unwrap_or_else(|e| panic!("uri2: {e}"));
+    let (buf1, view1) = ws
+        .open_buffer(uri1, "alpha", None, None)
+        .unwrap_or_else(|e| panic!("open1: {e}"));
+    let (buf2, _) = ws
+        .open_buffer(uri2, "beta", None, None)
+        .unwrap_or_else(|e| panic!("open2: {e}"));
+    let view2 = ws
+        .split_view(view1, SplitDirection::Horizontal, Some(buf2))
+        .unwrap_or_else(|e| panic!("split2: {e}"));
+
+    let rev_before = ws.buffer(buf1).map(Buffer::revision);
+
+    // Non-existent target_view must fail without modifying buf1 or its undo tree
+    let bad_missing = Transaction::builder(buf1)
+        .target_view(slimvim_core::ViewId(999))
+        .replace(0, 0, "NOPE_")
+        .build();
+    assert!(matches!(
+        ws.apply_transaction(bad_missing),
+        Err(slimvim_core::CoreError::ViewNotFound(slimvim_core::ViewId(999)))
+    ));
+    assert_eq!(ws.buffer(buf1).map(Buffer::text).as_deref(), Some("alpha"));
+    assert_eq!(ws.buffer(buf1).map(Buffer::revision), rev_before);
+    assert!(!ws.buffer(buf1).is_some_and(|b| b.undo_tree().can_undo()));
+
+    // Mismatched target_view (view2 belongs to buf2, not buf1) must fail atomically
+    let bad_mismatch = Transaction::builder(buf1)
+        .target_view(view2)
+        .replace(0, 0, "NOPE_")
+        .build();
+    assert!(matches!(
+        ws.apply_transaction(bad_mismatch),
+        Err(slimvim_core::CoreError::ViewBufferMismatch { .. })
+    ));
+    assert_eq!(ws.buffer(buf1).map(Buffer::text).as_deref(), Some("alpha"));
+    assert_eq!(ws.buffer(buf1).map(Buffer::revision), rev_before);
+    assert!(!ws.buffer(buf1).is_some_and(|b| b.undo_tree().can_undo()));
+}
+
+#[test]
+fn edit_delta_maps_adjacent_spans_correctly_with_left_and_right_bias() {
+    use slimvim_core::EditDelta;
+
+    // Adjacent replacement [0..3] -> "XX" (len 2) followed by pure insertion [3..3] -> "YY" (len 2)
+    let delta = EditDelta::from_sorted_changes(
+        BufferRevision(0),
+        BufferRevision(1),
+        &[
+            TextChange::new(0, 3, "XX"),
+            TextChange::new(3, 3, "YY"),
+        ],
+    );
+    assert_eq!(delta.map_byte(3, MappingBias::Left), 2);
+    assert_eq!(delta.map_byte(3, MappingBias::Right), 4);
+
+    // Adjacent pure insertions at byte 3: "AA" then "BB"
+    let adj_inserts = EditDelta::from_sorted_changes(
+        BufferRevision(1),
+        BufferRevision(2),
+        &[
+            TextChange::new(3, 3, "AA"),
+            TextChange::new(3, 3, "BB"),
+        ],
+    );
+    assert_eq!(adj_inserts.map_byte(3, MappingBias::Left), 3);
+    assert_eq!(adj_inserts.map_byte(3, MappingBias::Right), 7);
+
+    // Adjacent replacement [0..3] -> "XX" followed by replacement [3..5] -> "ZZZ"
+    let adj_replacements = EditDelta::from_sorted_changes(
+        BufferRevision(2),
+        BufferRevision(3),
+        &[
+            TextChange::new(0, 3, "XX"),
+            TextChange::new(3, 5, "ZZZ"),
+        ],
+    );
+    assert_eq!(adj_replacements.map_byte(3, MappingBias::Left), 2);
+    assert_eq!(adj_replacements.map_byte(3, MappingBias::Right), 5);
 }
 
 #[test]

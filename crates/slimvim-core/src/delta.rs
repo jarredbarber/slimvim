@@ -77,28 +77,27 @@ impl EditDelta {
         let mut shift: isize = 0;
         for span in &self.spans {
             if byte_offset < span.old_start_byte {
-                return apply_shift(byte_offset, shift);
+                return apply_signed_shift(byte_offset, shift);
             }
-            if byte_offset < span.old_end_byte
-                || (byte_offset == span.old_start_byte && span.old_start_byte == span.old_end_byte)
-            {
-                let base = apply_shift(span.old_start_byte, shift);
+            if span.old_start_byte == span.old_end_byte {
+                if byte_offset == span.old_start_byte && bias == MappingBias::Left {
+                    return apply_signed_shift(span.old_start_byte, shift);
+                }
+                shift = shift.saturating_add(span.new_len_bytes as isize);
+                continue;
+            }
+            if byte_offset < span.old_end_byte {
+                let base = apply_signed_shift(span.old_start_byte, shift);
                 return match bias {
                     MappingBias::Left => base,
                     MappingBias::Right => base.saturating_add(span.new_len_bytes),
                 };
             }
-            if byte_offset == span.old_end_byte {
-                // Exactly at the end of a non-empty replacement:
-                // Left keeps it before any right-shifted remainder, Right places after replacement.
-                let base = apply_shift(span.old_start_byte, shift);
-                return base.saturating_add(span.new_len_bytes);
-            }
             let old_len = span.old_end_byte.saturating_sub(span.old_start_byte) as isize;
             let new_len = span.new_len_bytes as isize;
             shift = shift.saturating_add(new_len.saturating_sub(old_len));
         }
-        apply_shift(byte_offset, shift)
+        apply_signed_shift(byte_offset, shift)
     }
 
     /// Map a pre-edit byte range `[start_byte, end_byte]` forward across this delta.
@@ -116,7 +115,7 @@ impl EditDelta {
     }
 }
 
-fn apply_shift(offset: usize, shift: isize) -> usize {
+pub(crate) fn apply_signed_shift(offset: usize, shift: isize) -> usize {
     if shift >= 0 {
         offset.saturating_add(shift as usize)
     } else {

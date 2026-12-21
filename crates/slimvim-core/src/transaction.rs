@@ -6,12 +6,6 @@ use serde::{Deserialize, Serialize};
 use slimvim_protocol::BaseRevision;
 use slimvim_syntax::ParseReport;
 
-/// Optional view scroll/dimension update bundled into a `Transaction`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ViewportUpdate {
-    pub viewport: Viewport,
-}
-
 /// Atomic mutation payload applied to a `Buffer` and optionally a target `ViewState`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transaction {

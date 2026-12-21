@@ -310,10 +310,22 @@ impl Workspace {
         &mut self,
         tx: Transaction,
     ) -> Result<TransactionReceipt, CoreError> {
-        let selections_before = tx
-            .target_view
-            .and_then(|vid| self.views.get(&vid))
-            .map(|v| v.selections().clone());
+        let selections_before = if let Some(target_view_id) = tx.target_view {
+            let view = self
+                .views
+                .get(&target_view_id)
+                .ok_or(CoreError::ViewNotFound(target_view_id))?;
+            if view.buffer_id != tx.target_buffer {
+                return Err(CoreError::ViewBufferMismatch {
+                    view_id: target_view_id,
+                    view_buffer: view.buffer_id,
+                    target_buffer: tx.target_buffer,
+                });
+            }
+            Some(view.selections().clone())
+        } else {
+            None
+        };
 
         let buf = self
             .buffers
@@ -322,11 +334,9 @@ impl Workspace {
 
         let receipt = buf.apply_transaction_with_selections(&tx, selections_before)?;
 
-        if let Some(target_view_id) = tx.target_view {
-            let view = self
-                .views
-                .get_mut(&target_view_id)
-                .ok_or(CoreError::ViewNotFound(target_view_id))?;
+        if let Some(target_view_id) = tx.target_view
+            && let Some(view) = self.views.get_mut(&target_view_id)
+        {
             if let Some(sel) = &tx.selection_update {
                 view.set_selections(sel.clone(), buf);
             } else if receipt.text_changed {

@@ -1,4 +1,4 @@
-use crate::{BufferRevision, EditDelta, EditOrigin, SelectionSet, TextChange};
+use crate::{EditOrigin, SelectionSet, TextChange};
 
 /// Applied undo/redo step returned by `UndoTree` to `Buffer`.
 #[derive(Debug, Clone)]
@@ -18,8 +18,6 @@ struct UndoNode {
     inverse_changes: Vec<TextChange>,
     selections_before: Option<SelectionSet>,
     selections_after: Option<SelectionSet>,
-    _forward_delta: EditDelta,
-    _created_rev: BufferRevision,
 }
 
 /// Client-attributed branching undo/redo tree.
@@ -48,8 +46,6 @@ impl UndoTree {
             inverse_changes: Vec::new(),
             selections_before: None,
             selections_after: None,
-            _forward_delta: EditDelta::empty(BufferRevision(0), BufferRevision(0)),
-            _created_rev: BufferRevision(0),
         };
         Self {
             nodes: vec![root],
@@ -86,14 +82,11 @@ impl UndoTree {
         self.nodes.len()
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
         origin: EditOrigin,
         forward_changes: Vec<TextChange>,
         inverse_changes: Vec<TextChange>,
-        forward_delta: EditDelta,
-        created_rev: BufferRevision,
         selections_before: Option<SelectionSet>,
         selections_after: Option<SelectionSet>,
     ) -> usize {
@@ -108,8 +101,6 @@ impl UndoTree {
             inverse_changes,
             selections_before,
             selections_after,
-            _forward_delta: forward_delta,
-            _created_rev: created_rev,
         });
         if let Some(parent) = self.nodes.get_mut(parent_id) {
             parent.children.push(new_id);
