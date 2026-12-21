@@ -287,3 +287,89 @@ test('PWA manifest and icons load with HTTP 200, valid slimvim metadata, and #16
     await daemon.stop();
   }
 });
+
+test('read-only tab disables mutating conflict modal and external-banner buttons until Take Over', async ({
+  context,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'baseline\n' });
+  const tab1 = await context.newPage();
+  const tab2 = await context.newPage();
+  const err1 = attachErrorCollectors(tab1);
+  const err2 = attachErrorCollectors(tab2);
+
+  try {
+    const url = `${daemon.url}/?file=${encodeURIComponent(daemon.targetFile)}&session=e2e-ro-conflict`;
+    await tab1.goto(url);
+    await tab1.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.startsWith('file://'));
+    });
+
+    // Tab 1 makes an unsaved edit and flushes to WAL
+    await tab1.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await tab1.keyboard.press('A');
+    await tab1.keyboard.type(' local', { delay: 5 });
+    await tab1.keyboard.press('Escape');
+    await tab1.waitForFunction(() => window.__slimvim?.activeText().includes('local'));
+    await tab1.evaluate(() => window.__slimvim!.flushWal());
+
+    // Tab 2 opens same session -> starts read-only with dirty WAL buffer
+    await tab2.goto(url);
+    await tab2.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.isWatching() && s.isDirty());
+    });
+    expect(await tab2.evaluate(() => window.__slimvim!.isReadOnly())).toBe(true);
+
+    // Give watcher a moment, then mutate disk externally -> external banner opens on Tab 2
+    await tab2.waitForTimeout(150);
+    fs.writeFileSync(daemon.targetFile, 'disk-changed\n', 'utf8');
+    await expect(tab2.locator('#external-banner')).toBeVisible({ timeout: 8000 });
+
+    // Read-only Tab 2 disables mutating external-banner buttons while leaving Diff/Dismiss enabled
+    await expect(tab2.locator('#external-adopt-btn')).toBeDisabled();
+    await expect(tab2.locator('#external-keep-btn')).toBeDisabled();
+    await expect(tab2.locator('#external-diff-btn')).toBeEnabled();
+    await expect(tab2.locator('#external-dismiss-btn')).toBeEnabled();
+
+    // Clicking Diff opens modal with mutating actions disabled
+    await tab2.locator('#external-diff-btn').click();
+    const modal = tab2.locator('#conflict-modal');
+    await expect(modal).toBeVisible();
+    await expect(modal.locator('[data-conflict-action="keep-local"]')).toBeDisabled();
+    await expect(modal.locator('[data-conflict-action="adopt-remote"]')).toBeDisabled();
+    await expect(modal.locator('[data-conflict-action="save-as"]')).toBeDisabled();
+    await expect(modal.locator('[data-conflict-action="diff"]')).toBeEnabled();
+    await expect(modal.locator('[data-conflict-action="dismiss"]')).toBeEnabled();
+
+    // Dismiss modal and take over lock -> mutating buttons become enabled and Adopt Remote works
+    await modal.locator('[data-conflict-action="dismiss"]').click();
+    await expect(modal).toBeHidden();
+    await tab2.locator('#takeover-btn').click();
+    await tab2.waitForFunction(() => window.__slimvim?.isReadOnly() === false);
+
+    await expect(tab2.locator('#external-adopt-btn')).toBeEnabled();
+    await expect(tab2.locator('#external-keep-btn')).toBeEnabled();
+
+    await tab2.locator('#external-diff-btn').click();
+    await expect(modal).toBeVisible();
+    await expect(modal.locator('[data-conflict-action="keep-local"]')).toBeEnabled();
+    await expect(modal.locator('[data-conflict-action="adopt-remote"]')).toBeEnabled();
+    await expect(modal.locator('[data-conflict-action="save-as"]')).toBeEnabled();
+
+    await modal.locator('[data-conflict-action="adopt-remote"]').click();
+    await expect(modal).toBeHidden();
+    await tab2.waitForFunction(
+      () => window.__slimvim?.activeText() === 'disk-changed\n' && window.__slimvim?.isDirty() === false,
+    );
+
+    expect(err1.consoleErrors).toEqual([]);
+    expect(err1.pageErrors).toEqual([]);
+    expect(err2.consoleErrors).toEqual([]);
+    expect(err2.pageErrors).toEqual([]);
+  } finally {
+    await tab2.close();
+    await tab1.close();
+    await daemon.stop();
+  }
+});

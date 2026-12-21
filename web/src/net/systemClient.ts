@@ -232,31 +232,6 @@ export class SystemClient {
     throw new Error(`Unexpected response kind for read: ${resp.kind}`);
   }
 
-  async writeCas(
-    uri: string,
-    expectedBase: BaseRevision | null,
-    content: string,
-  ): Promise<
-    | { ok: true; result: WriteCasOkResult }
-    | { ok: false; conflict: ConflictInfo }
-  > {
-    const resp = await this.request('write_cas', {
-      uri,
-      expected_base: expectedBase,
-      content,
-    });
-    if (resp.kind === 'write_cas_ok') {
-      return { ok: true, result: resp.result };
-    }
-    if (resp.kind === 'write_cas_conflict') {
-      return { ok: false, conflict: resp.result };
-    }
-    if (resp.kind === 'error') {
-      throw new Error(`${resp.result.code}: ${resp.result.message}`);
-    }
-    throw new Error(`Unexpected response kind for write_cas: ${resp.kind}`);
-  }
-
   async list(uri: string, recursive = false): Promise<ListResult> {
     const resp = await this.request('list', { uri, recursive });
     if (resp.kind === 'list') {

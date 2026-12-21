@@ -172,9 +172,13 @@ impl EditorEngine {
         &self.host
     }
 
-    #[must_use]
-    pub const fn host_mut(&mut self) -> &mut HostBootstrap {
-        &mut self.host
+    pub fn register_plugin(
+        &mut self,
+        plugin: Box<dyn slimvim_plugins::Plugin>,
+    ) -> Result<(), EngineError> {
+        let now_ms = self.next_clock_ms();
+        self.host.register_plugin(plugin, now_ms)?;
+        Ok(())
     }
 
     pub fn set_syntax_step_limit(&mut self, limit: Option<usize>) {
@@ -230,11 +234,14 @@ impl EditorEngine {
         language_id: Option<&str>,
     ) -> Result<(), EngineError> {
         let uri = Uri::parse(uri_str)?;
+        let inferred = language_id
+            .filter(|s| !s.is_empty())
+            .or_else(|| slimvim_plugins::infer_language_id(uri.path()));
         #[cfg(feature = "syntax")]
-        let lang = language_id;
+        let lang = inferred;
         #[cfg(not(feature = "syntax"))]
         let lang = {
-            let _ = language_id;
+            let _ = inferred;
             None
         };
         let now_ms = self.next_clock_ms();
@@ -262,12 +269,22 @@ impl EditorEngine {
         language_id: Option<&str>,
     ) -> Result<(), EngineError> {
         let uri = Uri::parse(uri_str)?;
+        let inferred = language_id
+            .filter(|s| !s.is_empty())
+            .or_else(|| slimvim_plugins::infer_language_id(uri.path()));
+        #[cfg(feature = "syntax")]
+        let lang = inferred;
+        #[cfg(not(feature = "syntax"))]
+        let lang = {
+            let _ = inferred;
+            None
+        };
         self.host.replace_or_open_buffer(
             uri.clone(),
             text,
             base_revision,
             BufferRevision(0),
-            language_id,
+            lang,
             0,
         )?;
         let _ = self.host.dispatch_command(
@@ -410,9 +427,8 @@ impl EditorEngine {
         for d in decos {
             builder = builder.add_decoration(d);
         }
-        self.host
-            .workspace_mut()
-            .apply_transaction(builder.build())?;
+        let now_ms = self.next_clock_ms();
+        self.host.apply_transaction(builder.build(), now_ms)?;
         self.rebuild_frame();
         Ok(())
     }
@@ -521,9 +537,6 @@ impl EditorEngine {
         now_ms: f64,
     ) -> Result<bool, EngineError> {
         let ts = clamp_now_ms(now_ms);
-        if self.read_only && is_command_mutating(name) {
-            return Ok(false);
-        }
         self.dispatch_command_internal(name, args, ts, false)
     }
 
@@ -534,6 +547,9 @@ impl EditorEngine {
         ts: u64,
         track_conflict_snapshot: bool,
     ) -> Result<bool, EngineError> {
+        if self.read_only && is_command_mutating(name) {
+            return Ok(false);
+        }
         let pre_states = self.capture_pre_wal_states();
         let prev_uri = self.active_uri();
         let prev_snapshot = track_conflict_snapshot.then(|| self.conflict.snapshot());
@@ -1066,7 +1082,8 @@ impl EditorEngine {
             .record_undo(false)
             .set_selections(SelectionSet::single(sel))
             .build();
-        if self.host.workspace_mut().apply_transaction(tx).is_err() {
+        let now_ms = self.next_clock_ms();
+        if self.host.apply_transaction(tx, now_ms).is_err() {
             return false;
         }
         self.rebuild_frame();
@@ -1106,7 +1123,8 @@ impl EditorEngine {
             .record_undo(false)
             .set_selections(SelectionSet::single(sel))
             .build();
-        if self.host.workspace_mut().apply_transaction(tx).is_err() {
+        let now_ms = self.next_clock_ms();
+        if self.host.apply_transaction(tx, now_ms).is_err() {
             return false;
         }
         self.rebuild_frame();
@@ -1127,7 +1145,7 @@ impl EditorEngine {
         delta_rows: i32,
         delta_cols: i32,
     ) -> bool {
-        if delta_rows == 0 && delta_cols == 0 {
+        if self.host.active_overlay().is_some() || (delta_rows == 0 && delta_cols == 0) {
             return false;
         }
         let target_view_id = self
@@ -1189,11 +1207,6 @@ impl EditorEngine {
             }),
             clamp_now_ms(now_ms),
         )
-    }
-
-    pub fn toggle_soft_wrap(&mut self) -> Result<bool, EngineError> {
-        let now_ms = self.next_clock_ms();
-        self.dispatch_command("vim.toggle_wrap", &[], now_ms as f64)
     }
 
     pub fn rebuild_frame(&mut self) {
@@ -1273,11 +1286,6 @@ impl EditorEngine {
     #[must_use]
     pub fn active_overlay(&self) -> Option<&OverlaySpec> {
         self.host.active_overlay()
-    }
-
-    #[must_use]
-    pub fn overlay_json(&self) -> Option<String> {
-        self.active_overlay_json().ok().flatten()
     }
 
     #[must_use]
@@ -1747,7 +1755,19 @@ fn apply_signed_delta(base: usize, delta: i32) -> usize {
 fn is_command_mutating(name: &str) -> bool {
     matches!(
         name,
-        "vim.write" | "w" | "vim.write_quit" | "wq" | "vim.undo" | "vim.redo"
+        "vim.write"
+            | "w"
+            | "vim.write_quit"
+            | "wq"
+            | "vim.undo"
+            | "vim.redo"
+            | "conflict.keep_local"
+            | "conflict.adopt_remote"
+            | "conflict.save_as"
+            | "clipboard.cut"
+            | "clipboard.paste"
+            | "lsp.completion_accept"
+            | "lsp.confirm"
     )
 }
 

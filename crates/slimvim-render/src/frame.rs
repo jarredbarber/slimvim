@@ -403,17 +403,7 @@ impl RenderFrame {
 
         for _attempt in 0..3 {
             let start_gen = atlas.generation;
-            self.bg_instances.clear();
-            self.glyph_instances.clear();
-            self.primitive_instances.clear();
-            self.overlay_instances.clear();
-            self.layers.clear();
-            self.row_texts.clear();
-            self.pane_geometries.clear();
-            self.status_line_text.clear();
-            self.cursor_visual_row = None;
-            self.cursor_visual_col = None;
-            self.gutter_cols = 0;
+            self.clear_frame_buffers();
 
             if self.rebuild_pass(
                 workspace,
@@ -429,6 +419,21 @@ impl RenderFrame {
                 return;
             }
         }
+        self.clear_frame_buffers();
+    }
+
+    fn clear_frame_buffers(&mut self) {
+        self.bg_instances.clear();
+        self.glyph_instances.clear();
+        self.primitive_instances.clear();
+        self.overlay_instances.clear();
+        self.layers.clear();
+        self.row_texts.clear();
+        self.pane_geometries.clear();
+        self.status_line_text.clear();
+        self.cursor_visual_row = None;
+        self.cursor_visual_col = None;
+        self.gutter_cols = 0;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1933,6 +1938,21 @@ fn build_row_text_cells(
         }
     }
 
+    for &(target_vrow, target_byte, is_primary) in cursor_targets {
+        if target_vrow == vrow.visual_row && target_byte == line_end {
+            let vis_idx = logical_col.saturating_sub(scroll_col);
+            if logical_col >= scroll_col && vis_idx < text_cols {
+                let c_col = gutter_cols.saturating_add(vis_idx);
+                if !out_cursors.iter().any(|&(col, prim)| col == c_col && prim == is_primary) {
+                    out_cursors.push((c_col, is_primary));
+                }
+                if is_primary && primary_cursor_col.is_none() {
+                    primary_cursor_col = Some(c_col);
+                }
+            }
+        }
+    }
+
     if vrow.is_folded_summary && vrow.folded_line_count > 0 {
         let fold_badge = format!(" … [{} folded]", vrow.folded_line_count);
         for ch in fold_badge.chars() {
@@ -1954,21 +1974,6 @@ fn build_row_text_cells(
                 });
             }
             logical_col = logical_col.saturating_add(1);
-        }
-    }
-
-    for &(target_vrow, target_byte, is_primary) in cursor_targets {
-        if target_vrow == vrow.visual_row && target_byte == line_end {
-            let vis_idx = logical_col.saturating_sub(scroll_col);
-            if logical_col >= scroll_col && vis_idx < text_cols {
-                let c_col = gutter_cols.saturating_add(vis_idx);
-                if !out_cursors.iter().any(|&(col, prim)| col == c_col && prim == is_primary) {
-                    out_cursors.push((c_col, is_primary));
-                }
-                if is_primary && primary_cursor_col.is_none() {
-                    primary_cursor_col = Some(c_col);
-                }
-            }
         }
     }
 

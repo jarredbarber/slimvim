@@ -150,45 +150,6 @@ function toFileUri(pathOrUri: string): string {
   return `file://${normalized}`;
 }
 
-export function inferLanguageId(uri: string): string | null {
-  const slashIdx = uri.lastIndexOf('/');
-  const fileName = slashIdx >= 0 ? uri.slice(slashIdx + 1) : uri;
-  const dotIdx = fileName.lastIndexOf('.');
-  if (dotIdx <= 0 || dotIdx === fileName.length - 1) {
-    return null;
-  }
-  const ext = fileName.slice(dotIdx + 1).toLowerCase();
-  switch (ext) {
-    case 'rs':
-      return 'rust';
-    case 'ts':
-      return 'typescript';
-    case 'tsx':
-      return 'tsx';
-    case 'js':
-    case 'jsx':
-    case 'mjs':
-    case 'cjs':
-      return 'javascript';
-    case 'py':
-      return 'python';
-    case 'lua':
-      return 'lua';
-    case 'json':
-      return 'json';
-    case 'toml':
-      return 'toml';
-    case 'sh':
-    case 'bash':
-      return 'bash';
-    case 'md':
-    case 'markdown':
-      return 'markdown';
-    default:
-      return null;
-  }
-}
-
 function parseBackendPreference(raw: string | null): WalBackendPreference {
   if (raw === 'opfs' || raw === 'indexeddb') {
     return raw;
@@ -307,6 +268,7 @@ async function bootstrap(): Promise<void> {
       const canSave = !readOnly && uri.startsWith('file://') && client.isConnected() && dirty;
       saveBtn.disabled = !canSave;
     }
+    conflictModal.setReadOnly(readOnly);
   };
 
   const renderOverlay = (): void => {
@@ -445,7 +407,7 @@ async function bootstrap(): Promise<void> {
     JSON.parse(editor.conflict_snapshot_json()) as ConflictSnapshot;
 
   const syncConflictUi = (): void => {
-    conflictModal.render(getConflictSnapshot(), editor.active_uri() ?? null);
+    conflictModal.render(getConflictSnapshot(), editor.active_uri() ?? null, editor.is_read_only());
     updateToolbar();
   };
 
@@ -644,7 +606,7 @@ async function bootstrap(): Promise<void> {
   const sessionLock = new SessionLockManager(sessionId, {
     onOwnershipChange: (isOwner) => {
       editor.set_read_only(!isOwner);
-      updateToolbar();
+      syncConflictUi();
       scheduleRender();
     },
     onBeforeRelease: async () => {
@@ -660,22 +622,16 @@ async function bootstrap(): Promise<void> {
     },
   });
 
-  const resolveDefaultTargetUri = async (): Promise<string | null> => {
-    if (!client.isConnected()) return resolvedTargetUri;
-    const healthResp = await fetch('/health');
-    if (healthResp.ok) {
-      const health = (await healthResp.json()) as HealthPayload;
-      const rootUri = toFileUri(health.workspace_root);
-      editor.set_workspace_root(rootUri);
-      if (resolvedTargetUri) return resolvedTargetUri;
-      const listed = await client.list(rootUri, false);
-      const firstFile = listed.entries.find((e) => !e.is_dir);
-      if (firstFile) {
-        resolvedTargetUri = firstFile.uri;
-        return resolvedTargetUri;
-      }
+  const resolveDefaultTargetUri = async (rootUri: string | null): Promise<string | null> => {
+    if (resolvedTargetUri) return resolvedTargetUri;
+    if (!client.isConnected() || !rootUri) return null;
+    const listed = await client.list(rootUri, false);
+    const firstFile = listed.entries.find((e) => !e.is_dir);
+    if (firstFile) {
+      resolvedTargetUri = firstFile.uri;
+      return resolvedTargetUri;
     }
-    return resolvedTargetUri;
+    return null;
   };
 
   const performTakeOver = async (): Promise<boolean> => {
@@ -704,12 +660,11 @@ async function bootstrap(): Promise<void> {
           const uri = editor.active_uri() ?? resolvedTargetUri;
           if (uri && uri.startsWith('file://') && client.isConnected()) {
             const doc = await client.read(uri);
-            const lang = inferLanguageId(doc.uri) ?? undefined;
             editor.reload_document(
               doc.uri,
               doc.content,
               JSON.stringify(doc.base_revision),
-              lang,
+              undefined,
             );
             await drainWalOps(true);
           }
@@ -719,6 +674,7 @@ async function bootstrap(): Promise<void> {
       } finally {
         editor.set_read_only(!sessionLock.isOwner());
         syncLayout();
+        syncConflictUi();
       }
       canvas.hidden = activeViewKind === 'dom-touch';
       if (activeViewKind === 'dom-touch') {
@@ -747,13 +703,12 @@ async function bootstrap(): Promise<void> {
       if (uri.startsWith('file://') && client.isConnected()) {
         try {
           const doc = await client.read(uri);
-          const lang = inferLanguageId(doc.uri) ?? undefined;
-          editor.reload_document(doc.uri, doc.content, JSON.stringify(doc.base_revision), lang);
+          editor.reload_document(doc.uri, doc.content, JSON.stringify(doc.base_revision), undefined);
         } catch {
-          editor.reload_document(uri, '', undefined, inferLanguageId(uri) ?? undefined);
+          editor.reload_document(uri, '', undefined, undefined);
         }
       } else {
-        editor.reload_document(uri, '', undefined, inferLanguageId(uri) ?? undefined);
+        editor.reload_document(uri, '', undefined, undefined);
       }
     }
     await walClient.flush();
@@ -797,8 +752,7 @@ async function bootstrap(): Promise<void> {
       return false;
     }
     const uri = toFileUri(pathOrUri);
-    const lang = inferLanguageId(uri);
-    const args = lang ? [uri, lang] : [uri];
+    const args = [uri];
     const beforeNoticeCount = getConflictSnapshot().notices.length;
     const beforeLastId = getConflictSnapshot().notices.at(-1)?.id ?? 0;
     await runConflictCommand('conflict.open_file', args);
@@ -1060,16 +1014,17 @@ async function bootstrap(): Promise<void> {
         await handleIncomingEnvelope({ ...cfgResp, id: null });
         domTouchView.applyThemeVars(editor);
       }
+      let rootUri: string | null = null;
       const healthResp = await fetch('/health');
       if (healthResp.ok) {
         const health = (await healthResp.json()) as HealthPayload;
-        const rootUri = toFileUri(health.workspace_root);
+        rootUri = toFileUri(health.workspace_root);
         editor.set_workspace_root(rootUri);
         await client.watch(rootUri, true);
         watchingActive = true;
       }
       if (!recoveryActive) {
-        const targetUri = await resolveDefaultTargetUri();
+        const targetUri = await resolveDefaultTargetUri(rootUri);
         if (targetUri) {
           const alreadyRestoredDirty =
             editor.has_open_buffer(targetUri) && editor.is_buffer_dirty(targetUri);

@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import { test, expect } from '@playwright/test';
 import { crc32Ieee, createWalBackend, OpfsSyncWalBackend } from '../src/wal/storageBackend';
 import { SessionLockManager } from '../src/wal/sessionLock';
-import { inferLanguageId } from '../src/main';
 import { startDaemon } from './helpers';
 
 function makeTestFrame(record: unknown): Uint8Array {
@@ -20,20 +19,6 @@ function makeTestFrame(record: unknown): Uint8Array {
   out.set(payload, 14);
   return out;
 }
-
-test('inferLanguageId aligns with Rust extension table and only inspects final path segment', () => {
-  expect(inferLanguageId('file:///app/Component.tsx')).toBe('tsx');
-  expect(inferLanguageId('file:///app/Component.jsx')).toBe('javascript');
-  expect(inferLanguageId('file:///app/index.js')).toBe('javascript');
-  expect(inferLanguageId('file:///app/mod.mjs')).toBe('javascript');
-  expect(inferLanguageId('file:///app/mod.cjs')).toBe('javascript');
-  expect(inferLanguageId('file:///app/README.markdown')).toBe('markdown');
-  expect(inferLanguageId('file:///app/README.md')).toBe('markdown');
-  expect(inferLanguageId('rs')).toBeNull();
-  expect(inferLanguageId('/dir.rs/Makefile')).toBeNull();
-  expect(inferLanguageId('file:///dir.rs/Makefile')).toBeNull();
-  expect(inferLanguageId('mem://scratch')).toBeNull();
-});
 
 test('OpfsSyncWalBackend appends, compacts on clearBuffer, and releases/reacquires SyncAccessHandle', async () => {
   let backingBytes = new Uint8Array(0);
