@@ -4,7 +4,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use slimvim_core::{DeleteDirection, EditIntent, KeyChord, KeyCode, KeyModifiers, TextIntent};
-use slimvim_protocol::BaseRevision;
+use slimvim_protocol::{
+    BaseRevision, ConflictInfo, ErrorCode, FileMetadata, ProtocolError, SystemRequestEnvelope,
+    SystemResponse, SystemResponseEnvelope, Uri, WatchEvent,
+};
 use slimvim_wasm::engine::EditorEngine;
 
 fn load_primary_font() -> Vec<u8> {
@@ -470,4 +473,137 @@ fn editor_engine_dom_touch_snapshot_pins_selection_rows_and_reconciles_utf16_and
         css_vars.get("--slimvim-cursor").map(String::as_str),
         Some("#f6c177")
     );
+}
+
+#[test]
+fn editor_engine_conflict_watch_notices_and_wal_clear_flow() {
+    let font = load_primary_font();
+    let mut engine = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(800, 600);
+
+    let uri_str = "file:///tmp/conflict_e2e.txt";
+    let uri = Uri::parse(uri_str).unwrap();
+    let rev0 = BaseRevision::new(5, "sha0");
+    let rev1 = BaseRevision::new(6, "sha1");
+    engine
+        .open_document(uri_str, "hello", Some(rev0.clone()), None)
+        .unwrap();
+
+    // Clean WatchEvent::Modified -> queues Read request -> reloads text and base_revision
+    let watch_env = SystemResponseEnvelope::new(
+        None,
+        SystemResponse::WatchEvent(WatchEvent::Modified {
+            uri: uri.clone(),
+            metadata: Some(FileMetadata {
+                uri: uri.clone(),
+                byte_len: 6,
+                modified_unix_ms: None,
+                base_revision: Some(rev1.clone()),
+                is_dir: false,
+                readonly: false,
+            }),
+        }),
+    );
+    let _ = engine
+        .handle_system_response_json(&serde_json::to_string(&watch_env).unwrap())
+        .unwrap();
+    let out_reqs: Vec<SystemRequestEnvelope> =
+        serde_json::from_str(&engine.take_outbound_requests_json().unwrap()).unwrap();
+    assert_eq!(out_reqs.len(), 1);
+    let read_env = SystemResponseEnvelope::new(
+        Some(out_reqs[0].id.clone()),
+        SystemResponse::Read {
+            uri: uri.clone(),
+            content: "remote".to_owned(),
+            base_revision: rev1.clone(),
+            metadata: FileMetadata {
+                uri: uri.clone(),
+                byte_len: 6,
+                modified_unix_ms: None,
+                base_revision: Some(rev1.clone()),
+                is_dir: false,
+                readonly: false,
+            },
+        },
+    );
+    engine
+        .handle_system_response_json(&serde_json::to_string(&read_env).unwrap())
+        .unwrap();
+    assert_eq!(engine.active_text(), "remote");
+    assert!(!engine.is_dirty());
+    assert_eq!(engine.base_revision(), Some(rev1.clone()));
+
+    // Edit locally -> buffer is dirty and WAL has snapshot + tx
+    let insert_intent = serde_json::to_string(&EditIntent::Text(TextIntent::Insert {
+        text: "!".to_owned(),
+    }))
+    .unwrap();
+    engine.apply_edit_intent_json(&insert_intent).unwrap();
+    assert!(engine.is_dirty());
+    while engine.pop_wal_op().is_some() {}
+
+    // WriteCasConflict triggers Read -> diff -> Adopt Remote clears WAL
+    let rev2 = BaseRevision::new(7, "sha2");
+    let conflict_env = SystemResponseEnvelope::new(
+        None,
+        SystemResponse::WriteCasConflict(ConflictInfo {
+            uri: uri.clone(),
+            expected_base: Some(rev1),
+            current_base: Some(rev2.clone()),
+            exists: true,
+            message: "mismatch".to_owned(),
+        }),
+    );
+    engine
+        .handle_system_response_json(&serde_json::to_string(&conflict_env).unwrap())
+        .unwrap();
+    let reqs2: Vec<SystemRequestEnvelope> =
+        serde_json::from_str(&engine.take_outbound_requests_json().unwrap()).unwrap();
+    assert_eq!(reqs2.len(), 1);
+    let read_env2 = SystemResponseEnvelope::new(
+        Some(reqs2[0].id.clone()),
+        SystemResponse::Read {
+            uri: uri.clone(),
+            content: "remote2".to_owned(),
+            base_revision: rev2.clone(),
+            metadata: FileMetadata {
+                uri,
+                byte_len: 7,
+                modified_unix_ms: None,
+                base_revision: Some(rev2.clone()),
+                is_dir: false,
+                readonly: false,
+            },
+        },
+    );
+    engine
+        .handle_system_response_json(&serde_json::to_string(&read_env2).unwrap())
+        .unwrap();
+
+    let snap_json = engine.conflict_snapshot_json().unwrap();
+    assert!(snap_json.contains("remote2"));
+
+    engine
+        .dispatch_conflict_command("conflict.adopt_remote", &[])
+        .unwrap();
+    assert_eq!(engine.active_text(), "remote2");
+    assert!(!engine.is_dirty());
+    assert_eq!(engine.base_revision(), Some(rev2));
+    let wal_clear = engine.pop_wal_op().expect("expected WAL clear op");
+    assert_eq!(wal_clear.kind, "clear");
+
+    // BinaryFile error records notice without altering active buffer
+    let err_env = SystemResponseEnvelope::new(
+        None,
+        SystemResponse::Error(ProtocolError {
+            code: ErrorCode::BinaryFile,
+            message: "file is not valid UTF-8".to_owned(),
+            retryable: false,
+        }),
+    );
+    engine
+        .handle_system_response_json(&serde_json::to_string(&err_env).unwrap())
+        .unwrap();
+    assert_eq!(engine.active_text(), "remote2");
+    assert!(engine.conflict_snapshot_json().unwrap().contains("binary_file"));
 }

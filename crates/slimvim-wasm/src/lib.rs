@@ -123,6 +123,39 @@ impl SlimVimEditor {
             .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
+    pub fn handle_system_response_json(&mut self, envelope_json: &str) -> Result<bool, JsValue> {
+        self.inner
+            .handle_system_response_json(envelope_json)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn take_outbound_requests_json(&mut self) -> Result<String, JsValue> {
+        self.inner
+            .take_outbound_requests_json()
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn dispatch_conflict_command(
+        &mut self,
+        command: &str,
+        args_json: Option<String>,
+    ) -> Result<bool, JsValue> {
+        let args: Vec<String> = match args_json {
+            Some(raw) if !raw.is_empty() => serde_json::from_str(&raw)
+                .map_err(|err| JsValue::from_str(&format!("invalid conflict command args: {err}")))?,
+            _ => Vec::new(),
+        };
+        self.inner
+            .dispatch_conflict_command(command, &args)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn conflict_snapshot_json(&self) -> Result<String, JsValue> {
+        self.inner
+            .conflict_snapshot_json()
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
     pub fn apply_edit_intent(&mut self, intent_json: &str) -> Result<bool, JsValue> {
         self.inner
             .apply_edit_intent_json(intent_json)

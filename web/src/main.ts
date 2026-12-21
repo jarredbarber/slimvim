@@ -1,12 +1,18 @@
 import initWasm, { SlimVimEditor } from './wasm-pkg/slimvim_wasm';
 import { encodeKeyboardEventToIntent } from './input/keyEncode';
-import { SystemClient, type BaseRevision } from './net/systemClient';
+import {
+  SystemClient,
+  type BaseRevision,
+  type SystemRequestEnvelope,
+  type SystemResponseEnvelope,
+} from './net/systemClient';
 import { normalizeDpr, WebGL2View } from './renderer/webgl2';
 import {
   DomTouchView,
   shouldPreferDomTouchView,
   type DomTouchSnapshot,
 } from './views/domTouchView';
+import { ConflictModalController, type ConflictSnapshot } from './ui/conflictModal';
 import { SessionLockManager } from './wal/sessionLock';
 import { WalClient } from './wal/walClient';
 import type {
@@ -29,12 +35,15 @@ interface HealthPayload {
 export interface SlimVimDebugHandle {
   isReady: () => boolean;
   isConnected: () => boolean;
+  isWatching: () => boolean;
   activeUri: () => string | null;
   isDirty: () => boolean;
   isReadOnly: () => boolean;
   walBackend: () => WalBackendKind;
   baseRevisionJson: () => string | null;
   activeText: () => string;
+  conflictSnapshot: () => ConflictSnapshot;
+  openFile: (pathOrUri: string) => Promise<boolean>;
   cols: () => number;
   rows: () => number;
   cellWidth: () => number;
@@ -133,6 +142,7 @@ function parseBackendPreference(raw: string | null): WalBackendPreference {
 }
 
 async function bootstrap(): Promise<void> {
+  const appRoot = document.getElementById('app');
   const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
   const domTouchRoot = document.getElementById('dom-touch-root');
   const viewToggleBtn = document.getElementById('view-toggle-btn') as HTMLButtonElement | null;
@@ -148,8 +158,8 @@ async function bootstrap(): Promise<void> {
   const discardWalBtn = document.getElementById('discard-wal-btn') as HTMLButtonElement | null;
   const dismissRecoveryBtn = document.getElementById('dismiss-recovery-btn') as HTMLButtonElement | null;
 
-  if (!canvas) {
-    throw new Error('Missing #editor-canvas');
+  if (!appRoot || !canvas) {
+    throw new Error('Missing #app or #editor-canvas');
   }
 
   const params = new URLSearchParams(window.location.search);
@@ -217,7 +227,9 @@ async function bootstrap(): Promise<void> {
   let rafScheduled = false;
   let recoveryActive = false;
   let recoveredUris: string[] = [];
+  let watchingActive = false;
   let resolvedTargetUri: string | null = requestedFile ? toFileUri(requestedFile) : null;
+  let pumpPromise: Promise<void> | null = null;
 
   const updateToolbar = (): void => {
     const uri = editor.active_uri() ?? 'mem://scratch';
@@ -277,6 +289,69 @@ async function bootstrap(): Promise<void> {
     updateToolbar();
   };
 
+  const getConflictSnapshot = (): ConflictSnapshot =>
+    JSON.parse(editor.conflict_snapshot_json()) as ConflictSnapshot;
+
+  const syncConflictUi = (): void => {
+    conflictModal.render(getConflictSnapshot(), editor.active_uri() ?? null);
+    updateToolbar();
+  };
+
+  const runConflictCommand = async (command: string, args: string[] = []): Promise<void> => {
+    conflictModal.setBusy(true);
+    try {
+      const changed = editor.dispatch_conflict_command(
+        command,
+        args.length > 0 ? JSON.stringify(args) : undefined,
+      );
+      if (changed) {
+        await drainWalOps(true);
+        syncLayout();
+      }
+      syncConflictUi();
+      await pumpOutboundRequests();
+    } finally {
+      conflictModal.setBusy(false);
+      syncConflictUi();
+    }
+  };
+
+  const conflictModal = new ConflictModalController({
+    appRoot,
+    returnFocusEl: canvas,
+    callbacks: {
+      onDiff: (uri) => {
+        void runConflictCommand('conflict.diff', [uri]);
+      },
+      onKeepLocal: (uri) => {
+        if (editor.is_read_only()) return;
+        void runConflictCommand('conflict.keep_local', [uri]);
+      },
+      onAdoptRemote: (uri) => {
+        if (editor.is_read_only()) return;
+        void runConflictCommand('conflict.adopt_remote', [uri]);
+      },
+      onSaveAs: (sourceUri, destination) => {
+        if (editor.is_read_only()) return;
+        void runConflictCommand('conflict.save_as', [sourceUri, destination]);
+      },
+      onDismissConflict: () => {
+        void runConflictCommand('conflict.dismiss');
+      },
+      onDismissExternal: (uri) => {
+        void runConflictCommand('conflict.dismiss_external', [uri]);
+      },
+      onDismissNotice: (id) => {
+        void runConflictCommand('conflict.dismiss_notice', [String(id)]);
+      },
+      onOpenSaveAsForExternal: (uri) => {
+        void runConflictCommand('conflict.diff', [uri]).then(() => {
+          conflictModal.focusSaveAs();
+        });
+      },
+    },
+  });
+
   const drainWalOps = (awaitWrites: boolean, allowWhenReadOnly = false): Promise<void> => {
     if (editor.is_read_only() && !allowWhenReadOnly) {
       while (editor.pop_wal_op_json()) {
@@ -329,17 +404,59 @@ async function bootstrap(): Promise<void> {
     }
   };
 
+  const pumpOutboundRequests = (): Promise<void> => {
+    if (pumpPromise) {
+      return pumpPromise;
+    }
+    const run = async (): Promise<void> => {
+      while (client.isConnected()) {
+        const reqs = JSON.parse(editor.take_outbound_requests_json()) as SystemRequestEnvelope[];
+        if (reqs.length === 0) break;
+        for (const req of reqs) {
+          if (!client.isConnected()) break;
+          const resp = await client.sendEnvelope(req);
+          const changed = editor.handle_system_response_json(JSON.stringify(resp));
+          await drainWalOps(true);
+          if (changed) {
+            syncLayout();
+          }
+          syncConflictUi();
+        }
+      }
+    };
+    pumpPromise = run().finally(() => {
+      pumpPromise = null;
+    });
+    return pumpPromise;
+  };
+
+  const handleIncomingEnvelope = async (envelope: SystemResponseEnvelope): Promise<void> => {
+    const changed = editor.handle_system_response_json(JSON.stringify(envelope));
+    await drainWalOps(true);
+    if (changed) {
+      syncLayout();
+    }
+    syncConflictUi();
+    await pumpOutboundRequests();
+  };
+
   const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = `${wsProto}//${window.location.host}/ws`;
   const client = new SystemClient({
     url: wsUrl,
     onStatusChange: (connected, err) => {
+      if (!connected) {
+        watchingActive = false;
+      }
       if (wsStatusEl) {
         wsStatusEl.textContent = connected ? 'connected' : err ? 'error' : 'disconnected';
         wsStatusEl.classList.toggle('is-connected', connected);
         wsStatusEl.classList.toggle('is-error', Boolean(err));
       }
       updateToolbar();
+    },
+    onWatchEvent: (envelope) => {
+      void handleIncomingEnvelope(envelope);
     },
   });
 
@@ -473,20 +590,40 @@ async function bootstrap(): Promise<void> {
     }
     const baseRevRaw = editor.base_revision_json();
     const expectedBase = baseRevRaw ? (JSON.parse(baseRevRaw) as BaseRevision) : null;
-    const outcome = await client.writeCas(uri, expectedBase, editor.active_text());
-    if (outcome.ok) {
-      editor.mark_saved(JSON.stringify(outcome.result.base_revision));
-      await drainWalOps(true);
+    const resp = await client.request('write_cas', {
+      uri,
+      expected_base: expectedBase,
+      content: editor.active_text(),
+    });
+    await handleIncomingEnvelope(resp);
+    if (resp.kind === 'write_cas_ok') {
       recoveredUris = recoveredUris.filter((u) => u !== uri);
       recoveryActive = recoveredUris.length > 0;
-      scheduleRender();
+      syncConflictUi();
       return true;
     }
-    if (wsStatusEl) {
-      wsStatusEl.textContent = `conflict: ${outcome.conflict.message}`;
+    if (resp.kind === 'write_cas_conflict' && wsStatusEl) {
+      wsStatusEl.textContent = `conflict: ${resp.result.message}`;
       wsStatusEl.classList.add('is-error');
     }
     return false;
+  };
+
+  const openFile = async (pathOrUri: string): Promise<boolean> => {
+    if (!client.isConnected()) {
+      return false;
+    }
+    const uri = toFileUri(pathOrUri);
+    const lang = inferLanguageId(uri);
+    const args = lang ? [uri, lang] : [uri];
+    const beforeNoticeCount = getConflictSnapshot().notices.length;
+    const beforeLastId = getConflictSnapshot().notices.at(-1)?.id ?? 0;
+    await runConflictCommand('conflict.open_file', args);
+    const afterNotices = getConflictSnapshot().notices;
+    const addedError =
+      afterNotices.length > beforeNoticeCount ||
+      (afterNotices.at(-1)?.id ?? 0) > beforeLastId;
+    return !addedError;
   };
 
   // Acquire navigator.locks single-owner lock before touching WAL
@@ -516,12 +653,15 @@ async function bootstrap(): Promise<void> {
   window.__slimvim = {
     isReady: () => true,
     isConnected: () => client.isConnected(),
+    isWatching: () => watchingActive,
     activeUri: () => editor.active_uri() ?? null,
     isDirty: () => editor.is_dirty(),
     isReadOnly: () => editor.is_read_only(),
     walBackend: () => walClient.getBackendKind(),
     baseRevisionJson: () => editor.base_revision_json() ?? null,
     activeText: () => editor.active_text(),
+    conflictSnapshot: getConflictSnapshot,
+    openFile,
     cols: () => editor.cols(),
     rows: () => editor.rows(),
     cellWidth: () => editor.cell_width(),
@@ -618,21 +758,20 @@ async function bootstrap(): Promise<void> {
   if (!offline) {
     try {
       await client.connect();
+      const healthResp = await fetch('/health');
+      if (healthResp.ok) {
+        const health = (await healthResp.json()) as HealthPayload;
+        const rootUri = toFileUri(health.workspace_root);
+        await client.watch(rootUri, true);
+        watchingActive = true;
+      }
       if (!recoveryActive) {
         const targetUri = await resolveDefaultTargetUri();
         if (targetUri) {
           const alreadyRestoredDirty =
             editor.has_open_buffer(targetUri) && editor.is_buffer_dirty(targetUri);
           if (!alreadyRestoredDirty) {
-            const doc = await client.read(targetUri);
-            const lang = inferLanguageId(doc.uri) ?? undefined;
-            editor.open_document(
-              doc.uri,
-              doc.content,
-              JSON.stringify(doc.base_revision),
-              lang,
-            );
-            syncLayout();
+            await openFile(targetUri);
           }
         }
       }
