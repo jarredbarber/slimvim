@@ -1,0 +1,8 @@
+target/
+web/node_modules/
+web/dist/
+web/src/wasm-pkg/
+playwright-report/
+test-results/
+.DS_Store
+.agents/skills/deploy-*/
