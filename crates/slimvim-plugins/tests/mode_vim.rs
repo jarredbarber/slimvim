@@ -8,7 +8,7 @@ use slimvim_core::{
 };
 use slimvim_plugins::mode_vim::motion::line_bounds;
 use slimvim_plugins::mode_vim::regex::{Regex, RegexError, expand_replacement};
-use slimvim_plugins::mode_vim::search::find_next_match;
+use slimvim_plugins::mode_vim::search::{find_next_match, find_next_regex_match};
 use slimvim_plugins::mode_vim::{
     ExCommand, ModeVimPlugin, Motion, Operator, RegisterKind, RegisterStore, SearchDirection,
     TextObject, VimMode,
@@ -1033,6 +1033,27 @@ fn search_chunks_cross_boundary_multibyte_wrap_and_edge_cases() {
     assert_eq!(active_sel(&host).head, pos2);
     type_str(&mut host, &format!("?{needle}\n"), 60);
     assert_eq!(active_sel(&host).head, pos1);
+
+    // `find_next_regex_match` routes case-sensitive literals (and `\C` overrides) through `find_next_match`
+    let lit_re = Regex::compile(needle, false).unwrap_or_else(|e| panic!("lit regex: {e}"));
+    assert_eq!(lit_re.as_case_sensitive_literal(), Some(needle));
+    assert_eq!(
+        find_next_regex_match(&rope, &lit_re, pos0, SearchDirection::Forward, 1).map(|m| (m.start, m.end)),
+        Some((pos1, pos1 + needle.len()))
+    );
+    let forced_cs_re = Regex::compile(&format!("{needle}\\C"), true).unwrap_or_else(|e| panic!("cs regex: {e}"));
+    assert_eq!(forced_cs_re.as_case_sensitive_literal(), Some(needle));
+    assert_eq!(
+        find_next_regex_match(&rope, &forced_cs_re, pos1, SearchDirection::Backward, 1).map(|m| m.start),
+        Some(pos0)
+    );
+    let ic_re = Regex::compile("\\calpha", false).unwrap_or_else(|e| panic!("ic regex: {e}"));
+    assert_eq!(ic_re.as_case_sensitive_literal(), None);
+    let ic_rope = Rope::from_str("Alpha");
+    assert_eq!(
+        find_next_regex_match(&ic_rope, &ic_re, 0, SearchDirection::Forward, 1).map(|m| (m.start, m.end)),
+        Some((0, 5))
+    );
 }
 
 #[test]
@@ -3201,13 +3222,19 @@ fn ex_ranges_substitute_global_normal_delete_yank_and_goto() {
     );
     type_str(&mut host, "u", 195);
 
-    // `:.,$norm A;` and `:%norm A;` append `;` across range
+    // `:.,$norm A;` and `:%norm A;` and `:%norm! A;` append `;` across range
     type_str(&mut host, ":%norm A;\n", 200);
     assert_eq!(
         active_text(&host),
         "one foo;\ntwo bar;\nthree foo;\nfour baz;\nfive foo;"
     );
     type_str(&mut host, "u", 210);
+    type_str(&mut host, ":%norm! A!\n", 215);
+    assert_eq!(
+        active_text(&host),
+        "one foo!\ntwo bar!\nthree foo!\nfour baz!\nfive foo!"
+    );
+    type_str(&mut host, "u", 218);
 
     // `:2,3d` and `:1,2y` and `:{line}` jump and `:?pat?` backward address
     type_str(&mut host, ":1,2y a\n", 220);

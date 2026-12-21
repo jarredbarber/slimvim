@@ -1,8 +1,6 @@
 use crate::context::{PluginContext, ViewAction};
-use crate::plugin::{Plugin, PluginDispatch};
-use slimvim_core::{
-    EditOrigin, Selection, SelectionSet, TextChange, Transaction, apply_signed_shift,
-};
+use crate::plugin::{Plugin, PluginDispatch, build_selection_replacement_tx};
+use slimvim_core::EditOrigin;
 use slimvim_protocol::KeymapBinding;
 
 /// Toggleable clipboard plugin supporting copy/cut/paste across single and multi-cursor selections.
@@ -56,33 +54,18 @@ impl ClipboardPlugin {
             return;
         };
 
-        let sels = view.selections();
-        let mut changes = Vec::new();
-        let mut next_sels = Vec::with_capacity(sels.selections().len());
-        let mut shift: isize = 0;
-
-        for sel in sels.selections() {
-            let start = buf.clamp_byte_to_char_boundary(sel.start());
-            let end = buf.clamp_byte_to_char_boundary(sel.end()).max(start);
-            let new_cursor = apply_signed_shift(start, shift);
-            next_sels.push(Selection::cursor(new_cursor));
-            if start < end {
-                changes.push(TextChange::new(start, end, ""));
-                let removed = isize::try_from(end.saturating_sub(start)).unwrap_or(isize::MAX);
-                shift = shift.saturating_sub(removed);
-            }
-        }
-
-        if changes.is_empty() {
+        let Some(tx) = build_selection_replacement_tx(
+            buf.id(),
+            view.id,
+            buf.rope(),
+            view.selections(),
+            EditOrigin::Plugin(self.id().to_owned()),
+            true,
+            |_| "",
+        ) else {
             return;
-        }
+        };
 
-        let tx = Transaction::builder(buf.id())
-            .target_view(view.id)
-            .origin(EditOrigin::Plugin(self.id().to_owned()))
-            .changes(changes)
-            .set_selections(SelectionSet::from_vec(next_sels, sels.primary_index()))
-            .build();
         ctx.queue_transaction(tx);
         ctx.queue_view_action(ViewAction::SetClipboard(self.text.clone()));
     }
@@ -104,41 +87,28 @@ impl ClipboardPlugin {
         };
 
         let sels = view.selections();
-        let sel_slice = sels.selections();
-        let distribute = self.segments.len() == sel_slice.len() && self.segments.len() > 1;
+        let distribute =
+            self.segments.len() == sels.selections().len() && self.segments.len() > 1;
+        let text = &self.text;
+        let segments = &self.segments;
 
-        let mut changes = Vec::with_capacity(sel_slice.len());
-        let mut next_sels = Vec::with_capacity(sel_slice.len());
-        let mut shift: isize = 0;
-
-        for (idx, sel) in sel_slice.iter().enumerate() {
-            let inserted = if distribute {
-                self.segments
-                    .get(idx)
-                    .map_or(self.text.as_str(), String::as_str)
-            } else {
-                self.text.as_str()
-            };
-            let start = buf.clamp_byte_to_char_boundary(sel.start());
-            let end = buf.clamp_byte_to_char_boundary(sel.end()).max(start);
-            changes.push(TextChange::new(start, end, inserted));
-
-            let new_start = apply_signed_shift(start, shift);
-            let new_cursor = new_start.saturating_add(inserted.len());
-            next_sels.push(Selection::cursor(new_cursor));
-
-            let old_len = isize::try_from(end.saturating_sub(start)).unwrap_or(isize::MAX);
-            let new_len = isize::try_from(inserted.len()).unwrap_or(isize::MAX);
-            shift = shift.saturating_add(new_len.saturating_sub(old_len));
+        if let Some(tx) = build_selection_replacement_tx(
+            buf.id(),
+            view.id,
+            buf.rope(),
+            sels,
+            EditOrigin::Plugin(self.id().to_owned()),
+            false,
+            |idx| {
+                if distribute {
+                    segments.get(idx).map_or(text.as_str(), String::as_str)
+                } else {
+                    text.as_str()
+                }
+            },
+        ) {
+            ctx.queue_transaction(tx);
         }
-
-        let tx = Transaction::builder(buf.id())
-            .target_view(view.id)
-            .origin(EditOrigin::Plugin(self.id().to_owned()))
-            .changes(changes)
-            .set_selections(SelectionSet::from_vec(next_sels, sels.primary_index()))
-            .build();
-        ctx.queue_transaction(tx);
     }
 }
 

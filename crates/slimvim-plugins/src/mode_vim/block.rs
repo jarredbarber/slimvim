@@ -3,6 +3,7 @@ use slimvim_core::{
     Selection, SelectionSet, TextChange, clamp_byte_to_char_boundary, prev_char_byte,
 };
 
+use super::edit::{CaseTransform, transform_case};
 use super::motion::{
     byte_at_line_char_col, char_col_on_line, clamp_insert_cursor, clamp_normal_cursor,
     first_non_blank_byte, line_bounds,
@@ -108,14 +109,6 @@ pub(crate) struct BlockInsertSession {
     pub insert_start_byte: usize,
     pub top_line_pad: usize,
     pub pad_short_lines: bool,
-}
-
-/// Case transformation applied to a Visual Block selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BlockCaseOp {
-    Toggle,
-    Lower,
-    Upper,
 }
 
 fn line_char_len(rope: &Rope, line_idx: usize) -> usize {
@@ -307,45 +300,22 @@ pub(crate) fn compute_block_replace(
 pub(crate) fn compute_block_case(
     rope: &Rope,
     rect: BlockRect,
-    op: BlockCaseOp,
+    op: CaseTransform,
 ) -> (Vec<TextChange>, usize) {
     let mut changes = Vec::new();
     for line in rect.top_line..=rect.bottom_line {
         if let Some((s, e)) = block_line_span(rope, line, rect)
             && let Some(slice) = rope.get_byte_slice(s..e)
         {
-            let mut out = String::with_capacity(e.saturating_sub(s));
-            let mut changed = false;
-            for ch in slice.chars() {
-                let transformed = transform_char_case(ch, op);
-                if transformed.len() != ch.len_utf8() || !transformed.starts_with(ch) {
-                    changed = true;
-                }
-                out.push_str(&transformed);
-            }
-            if changed {
+            let text = slice.to_string();
+            let out = transform_case(&text, op);
+            if out != text {
                 changes.push(TextChange::new(s, e, out));
             }
         }
     }
     let cursor_after = top_left_cursor(rope, rect);
     (changes, cursor_after)
-}
-
-fn transform_char_case(ch: char, op: BlockCaseOp) -> String {
-    match op {
-        BlockCaseOp::Toggle => {
-            if ch.is_lowercase() {
-                ch.to_uppercase().collect()
-            } else if ch.is_uppercase() {
-                ch.to_lowercase().collect()
-            } else {
-                ch.to_string()
-            }
-        }
-        BlockCaseOp::Lower => ch.to_lowercase().collect(),
-        BlockCaseOp::Upper => ch.to_uppercase().collect(),
-    }
 }
 
 /// Compute `(changes, cursor_after)` for block `>` / `<`.
@@ -359,10 +329,8 @@ pub(crate) fn compute_block_indent(
     let mut changes = Vec::new();
 
     for line in rect.top_line..=rect.bottom_line {
-        let (line_start, content_end, _) = line_bounds(rope, line);
-        let line_chars = rope
-            .byte_to_char(content_end)
-            .saturating_sub(rope.byte_to_char(line_start));
+        let (_, content_end, _) = line_bounds(rope, line);
+        let line_chars = line_char_len(rope, line);
 
         if shift_right {
             let eligible = if rect.left_col == 0 {

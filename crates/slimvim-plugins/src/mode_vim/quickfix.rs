@@ -1,8 +1,11 @@
 use crate::context::{OverlayItem, OverlayKind, OverlaySpec, PluginContext, ViewAction};
 use crate::mode_vim::ex::resolve_path_to_uri;
-use crate::plugin::{PluginDispatch, infer_language_id};
+use crate::plugin::{
+    PickerNavAction, PluginDispatch, clamp_index_delta, classify_picker_overlay_intent,
+    infer_language_id, wrap_index_delta,
+};
 use slimvim_core::{
-    Buffer, DecorationKind, EditIntent, KeyCode, TextIntent, ViewId, clamp_byte_to_char_boundary,
+    Buffer, DecorationKind, EditIntent, ViewId, clamp_byte_to_char_boundary,
     rope_line_content_byte_len,
 };
 use slimvim_protocol::{RequestId, SystemRequest, SystemResponse, Uri};
@@ -307,48 +310,25 @@ impl QuickfixState {
         let Some(open) = self.open_overlay.clone() else {
             return PluginDispatch::Pass;
         };
-        match intent {
-            EditIntent::KeyChord(chord) => {
-                if chord.modifiers.alt || chord.modifiers.meta {
-                    return PluginDispatch::Handled;
-                }
-                match chord.key {
-                    KeyCode::Escape => {
-                        self.open_overlay = None;
-                        ctx.clear_overlay();
-                    }
-                    KeyCode::Char('q') if !chord.modifiers.ctrl => {
-                        self.open_overlay = None;
-                        ctx.clear_overlay();
-                    }
-                    KeyCode::Down => self.move_overlay_selection(1, ctx),
-                    KeyCode::Up => self.move_overlay_selection(-1, ctx),
-                    KeyCode::Char('j') if !chord.modifiers.ctrl => {
-                        self.move_overlay_selection(1, ctx);
-                    }
-                    KeyCode::Char('k') if !chord.modifiers.ctrl => {
-                        self.move_overlay_selection(-1, ctx);
-                    }
-                    KeyCode::Char('n') if chord.modifiers.ctrl => {
-                        self.move_overlay_selection(1, ctx);
-                    }
-                    KeyCode::Char('p') if chord.modifiers.ctrl => {
-                        self.move_overlay_selection(-1, ctx);
-                    }
-                    KeyCode::Enter => {
-                        let idx = open.selected_index;
-                        let target = open.target;
-                        self.open_overlay = None;
-                        ctx.clear_overlay();
-                        self.jump_to_index(target, idx, ctx);
-                    }
-                    _ => {}
-                }
-                PluginDispatch::Handled
+        let Some(action) = classify_picker_overlay_intent(intent) else {
+            return PluginDispatch::Pass;
+        };
+        match action {
+            PickerNavAction::Close => {
+                self.open_overlay = None;
+                ctx.clear_overlay();
             }
-            EditIntent::Text(TextIntent::Insert { .. }) => PluginDispatch::Handled,
-            _ => PluginDispatch::Pass,
+            PickerNavAction::Move(delta) => self.move_overlay_selection(delta, ctx),
+            PickerNavAction::Confirm => {
+                let idx = open.selected_index;
+                let target = open.target;
+                self.open_overlay = None;
+                ctx.clear_overlay();
+                self.jump_to_index(target, idx, ctx);
+            }
+            PickerNavAction::Digit(_) | PickerNavAction::Ignore => {}
         }
+        PluginDispatch::Handled
     }
 
     pub fn on_system_response(
@@ -499,15 +479,7 @@ impl QuickfixState {
         };
         let len = self.list(target).map_or(0, |l| l.entries.len());
         if let Some(open) = &mut self.open_overlay {
-            open.selected_index = if len == 0 {
-                0
-            } else if delta >= 0 {
-                open.selected_index
-                    .saturating_add(delta.unsigned_abs())
-                    .min(len.saturating_sub(1))
-            } else {
-                open.selected_index.saturating_sub(delta.unsigned_abs())
-            };
+            open.selected_index = clamp_index_delta(open.selected_index, len, delta);
         }
         self.refresh_overlay(ctx);
     }
@@ -528,14 +500,7 @@ impl QuickfixState {
         let Some(open) = &mut self.open_overlay else {
             return;
         };
-        if len == 0 {
-            open.selected_index = 0;
-        } else if delta >= 0 {
-            open.selected_index = open.selected_index.saturating_add(delta.unsigned_abs()) % len;
-        } else {
-            let back = delta.unsigned_abs() % len;
-            open.selected_index = (open.selected_index + len - back) % len;
-        }
+        open.selected_index = wrap_index_delta(open.selected_index, len, delta);
         self.refresh_overlay(ctx);
     }
 

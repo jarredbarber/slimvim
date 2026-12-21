@@ -362,7 +362,6 @@ pub enum ExCommand {
     },
     Normal {
         range: Option<ExRange>,
-        bang: bool,
         keys: String,
     },
     Exec {
@@ -574,7 +573,6 @@ impl ExCommand {
                 } else {
                     Self::Normal {
                         range,
-                        bang: has_bang,
                         keys: keys.to_owned(),
                     }
                 }

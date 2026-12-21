@@ -46,6 +46,26 @@ pub struct RegexMatch {
 
 impl RegexMatch {
     #[must_use]
+    pub const fn from_span(start: usize, end: usize) -> Self {
+        Self {
+            start,
+            end,
+            captures: [
+                Some((start, end)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+        }
+    }
+
+    #[must_use]
     pub fn group(&self, idx: usize) -> Option<(usize, usize)> {
         self.captures.get(idx).copied().flatten()
     }
@@ -135,6 +155,7 @@ enum Inst {
 pub struct Regex {
     prog: Vec<Inst>,
     may_match_nl: bool,
+    literal: Option<String>,
 }
 
 impl Regex {
@@ -159,13 +180,23 @@ impl Regex {
             None => ignore_case && !(smartcase && parser.has_upper_literal),
         };
         let may_match_nl = ast_may_match_newline(&ast);
+        let literal = literal_from_ast(&ast, effective_ic);
         let prog = Compiler::compile(&ast, effective_ic)?;
-        Ok(Self { prog, may_match_nl })
+        Ok(Self {
+            prog,
+            may_match_nl,
+            literal,
+        })
     }
 
     #[must_use]
     pub const fn may_match_newline(&self) -> bool {
         self.may_match_nl
+    }
+
+    #[must_use]
+    pub fn as_case_sensitive_literal(&self) -> Option<&str> {
+        self.literal.as_deref()
     }
 
     #[must_use]
@@ -1081,5 +1112,26 @@ impl Compiler {
                 Ok(())
             }
         }
+    }
+}
+
+fn literal_from_ast(ast: &Ast, ignore_case: bool) -> Option<String> {
+    if ignore_case {
+        return None;
+    }
+    let mut out = String::new();
+    collect_literal_ast(ast, &mut out)
+        .then_some(out)
+        .filter(|s| !s.is_empty() && !s.contains('\n'))
+}
+
+fn collect_literal_ast(ast: &Ast, out: &mut String) -> bool {
+    match ast {
+        Ast::Char(ch) => {
+            out.push(*ch);
+            true
+        }
+        Ast::Concat(parts) => parts.iter().all(|p| collect_literal_ast(p, out)),
+        _ => false,
     }
 }

@@ -404,6 +404,11 @@ pub fn find_next_regex_match(
     }
     let clamped_from = clamp_byte_to_char_boundary(rope, from_byte);
 
+    if let Some(literal) = regex.as_case_sensitive_literal() {
+        let start = find_next_match(rope, literal, clamped_from, direction, count)?;
+        return Some(RegexMatch::from_span(start, start.saturating_add(literal.len())));
+    }
+
     if regex.may_match_newline() {
         let full = rope.to_string();
         return find_regex_in_str(&full, regex, clamped_from, direction, count);

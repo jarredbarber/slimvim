@@ -1,9 +1,12 @@
 use crate::context::{OverlayItem, OverlayKind, OverlaySpec, PluginContext};
 use crate::mode_vim::motion::ensure_cursor_visible;
-use crate::plugin::PluginDispatch;
+use crate::plugin::{
+    PickerNavAction, PluginDispatch, clamp_index_delta, classify_picker_overlay_intent,
+    wrap_index_delta,
+};
 use slimvim_core::{
     BufferId, BufferRevision, Decoration, DecorationId, DecorationKind, DecorationOp, EditIntent,
-    EditOrigin, KeyCode, MappingBias, Selection, SelectionSet, TextIntent, Transaction, ViewId,
+    EditOrigin, MappingBias, Selection, SelectionSet, Transaction, ViewId,
 };
 use std::collections::HashSet;
 
@@ -344,51 +347,27 @@ impl SpellState {
             ctx.set_status_message(Some(msg.to_owned()));
             return PluginDispatch::Handled;
         }
-        match intent {
-            EditIntent::KeyChord(chord) => {
-                if chord.modifiers.alt || chord.modifiers.meta {
-                    return PluginDispatch::Handled;
-                }
-                match chord.key {
-                    KeyCode::Escape => {
-                        self.pending_suggestion = None;
-                        ctx.clear_overlay();
-                    }
-                    KeyCode::Char('q') if !chord.modifiers.ctrl => {
-                        self.pending_suggestion = None;
-                        ctx.clear_overlay();
-                    }
-                    KeyCode::Down => self.move_suggestion_selection(1, ctx),
-                    KeyCode::Up => self.move_suggestion_selection(-1, ctx),
-                    KeyCode::Char('j') if !chord.modifiers.ctrl => {
-                        self.move_suggestion_selection(1, ctx);
-                    }
-                    KeyCode::Char('k') if !chord.modifiers.ctrl => {
-                        self.move_suggestion_selection(-1, ctx);
-                    }
-                    KeyCode::Char('n') if chord.modifiers.ctrl => {
-                        self.move_suggestion_selection(1, ctx);
-                    }
-                    KeyCode::Char('p') if chord.modifiers.ctrl => {
-                        self.move_suggestion_selection(-1, ctx);
-                    }
-                    KeyCode::Char(c @ '1'..='9') if !chord.modifiers.ctrl => {
-                        let idx = (c as usize).saturating_sub('1' as usize);
-                        if idx < pending.suggestions.len() {
-                            self.apply_suggestion(idx, origin, ctx);
-                        }
-                    }
-                    KeyCode::Enter => {
-                        let idx = pending.selected_index;
-                        self.apply_suggestion(idx, origin, ctx);
-                    }
-                    _ => {}
-                }
-                PluginDispatch::Handled
+        let Some(action) = classify_picker_overlay_intent(intent) else {
+            return PluginDispatch::Pass;
+        };
+        match action {
+            PickerNavAction::Close => {
+                self.pending_suggestion = None;
+                ctx.clear_overlay();
             }
-            EditIntent::Text(TextIntent::Insert { .. }) => PluginDispatch::Handled,
-            _ => PluginDispatch::Pass,
+            PickerNavAction::Move(delta) => self.move_suggestion_selection(delta, ctx),
+            PickerNavAction::Digit(idx) => {
+                if idx < pending.suggestions.len() {
+                    self.apply_suggestion(idx, origin, ctx);
+                }
+            }
+            PickerNavAction::Confirm => {
+                let idx = pending.selected_index;
+                self.apply_suggestion(idx, origin, ctx);
+            }
+            PickerNavAction::Ignore => {}
         }
+        PluginDispatch::Handled
     }
 
     pub fn select_index(&mut self, index: usize, ctx: &mut PluginContext<'_>) {
@@ -409,18 +388,7 @@ impl SpellState {
             return;
         };
         let len = pending.suggestions.len();
-        pending.selected_index = if len == 0 {
-            0
-        } else if delta >= 0 {
-            pending
-                .selected_index
-                .saturating_add(delta.unsigned_abs())
-                .min(len.saturating_sub(1))
-        } else {
-            pending
-                .selected_index
-                .saturating_sub(delta.unsigned_abs())
-        };
+        pending.selected_index = clamp_index_delta(pending.selected_index, len, delta);
         self.refresh_suggestion_overlay(ctx);
     }
 
@@ -436,15 +404,7 @@ impl SpellState {
             return;
         };
         let len = pending.suggestions.len();
-        if len == 0 {
-            pending.selected_index = 0;
-        } else if delta >= 0 {
-            pending.selected_index =
-                pending.selected_index.saturating_add(delta.unsigned_abs()) % len;
-        } else {
-            let back = delta.unsigned_abs() % len;
-            pending.selected_index = (pending.selected_index + len - back) % len;
-        }
+        pending.selected_index = wrap_index_delta(pending.selected_index, len, delta);
         self.refresh_suggestion_overlay(ctx);
     }
 
