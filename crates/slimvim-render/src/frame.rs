@@ -95,6 +95,49 @@ pub struct RenderFrame {
 }
 
 impl RenderFrame {
+    /// Compute total grid `(cols, rows)` for pixel dimensions and glyph cell metrics.
+    #[must_use]
+    pub fn grid_dimensions(
+        width_px: u32,
+        height_px: u32,
+        cell_width: f32,
+        cell_height: f32,
+    ) -> (usize, usize) {
+        let cw = cell_width.max(1.0);
+        let ch = cell_height.max(1.0);
+        let total_cols = ((width_px as f32) / cw).floor().max(1.0) as usize;
+        let total_rows = ((height_px as f32) / ch).floor().max(1.0) as usize;
+        (total_cols, total_rows)
+    }
+
+    /// Number of visible text rows after reserving one status bar row when `total_rows >= 2`.
+    #[must_use]
+    pub const fn text_rows_for_total_rows(total_rows: usize) -> usize {
+        if total_rows >= 2 {
+            total_rows.saturating_sub(1)
+        } else {
+            total_rows
+        }
+    }
+
+    /// Number of line-number gutter columns reserved for `line_count` lines in `total_cols` columns.
+    #[must_use]
+    pub fn gutter_cols_for_line_count(total_cols: usize, line_count: usize) -> usize {
+        let line_digits = digits_count(line_count.max(1));
+        if total_cols > line_digits.saturating_add(6) {
+            line_digits.saturating_add(2)
+        } else {
+            0
+        }
+    }
+
+    /// Number of visible text columns after subtracting the line-number gutter.
+    #[must_use]
+    pub fn text_cols_for_line_count(total_cols: usize, line_count: usize) -> usize {
+        let gutter_cols = Self::gutter_cols_for_line_count(total_cols, line_count);
+        total_cols.saturating_sub(gutter_cols).max(1)
+    }
+
     /// Rebuild flat GPU instance buffers for the active `Workspace` view using
     /// `ThemeTokens` and `GlyphAtlas`. Retries up to 3 times if rasterization grows the atlas.
     pub fn rebuild(
@@ -109,10 +152,8 @@ impl RenderFrame {
         self.default_bg_rgba = rgb_to_rgba_f32(resolved.bg);
         self.default_fg_rgba = rgb_to_rgba_f32(resolved.fg);
 
-        let cw = atlas.cell_width.max(1.0);
-        let ch = atlas.cell_height.max(1.0);
-        let total_cols = ((width_px as f32) / cw).floor().max(1.0) as usize;
-        let total_rows = ((height_px as f32) / ch).floor().max(1.0) as usize;
+        let (total_cols, total_rows) =
+            Self::grid_dimensions(width_px, height_px, atlas.cell_width, atlas.cell_height);
         self.cols = total_cols;
         self.rows = total_rows;
         self.clip_rect = RenderClipRect {
@@ -162,11 +203,7 @@ impl RenderFrame {
         let mut placements: Vec<ShapedPlacement> = Vec::new();
         let mut row_cells: Vec<RenderCell> = Vec::with_capacity(total_cols);
 
-        let text_rows = if total_rows >= 2 {
-            total_rows.saturating_sub(1)
-        } else {
-            total_rows
-        };
+        let text_rows = Self::text_rows_for_total_rows(total_rows);
 
         let Some(active_view) = workspace.active_view() else {
             return true;
@@ -175,12 +212,9 @@ impl RenderFrame {
             return true;
         };
 
-        let line_digits = digits_count(buffer.len_lines().max(1));
-        let gutter_cols = if total_cols > line_digits.saturating_add(6) {
-            line_digits.saturating_add(2)
-        } else {
-            0
-        };
+        let line_count = buffer.len_lines().max(1);
+        let line_digits = digits_count(line_count);
+        let gutter_cols = Self::gutter_cols_for_line_count(total_cols, line_count);
         self.gutter_cols = gutter_cols;
         let text_cols = total_cols.saturating_sub(gutter_cols).max(1);
 
@@ -657,6 +691,35 @@ fn byte_in_selections(byte_offset: usize, selections: &[Selection]) -> bool {
     selections
         .iter()
         .any(|sel| !sel.is_collapsed() && byte_offset >= sel.start() && byte_offset < sel.end())
+}
+
+#[inline]
+fn advance_display_col(logical_col: usize, ch: char) -> usize {
+    if ch == '\t' {
+        logical_col.saturating_add(TAB_WIDTH - (logical_col % TAB_WIDTH))
+    } else {
+        logical_col.saturating_add(1)
+    }
+}
+
+/// Compute `(logical_line, display_col)` for `byte_offset` using the same
+/// tab-expansion (`TAB_WIDTH`) and char-column rules as `RenderFrame::rebuild`.
+#[must_use]
+pub fn cursor_line_and_display_col(buffer: &Buffer, byte_offset: usize) -> (usize, usize) {
+    let rope = buffer.rope();
+    let clamped = buffer.clamp_byte_to_char_boundary(byte_offset);
+    let line_idx = rope.byte_to_line(clamped);
+    let line_start = rope.line_to_byte(line_idx);
+    let content_bytes = buffer.line_content_byte_len(line_idx).unwrap_or(0);
+    let target_byte = clamped.min(line_start.saturating_add(content_bytes));
+
+    let mut display_col = 0usize;
+    if let Some(slice) = rope.get_byte_slice(line_start..target_byte) {
+        for ch in slice.chars() {
+            display_col = advance_display_col(display_col, ch);
+        }
+    }
+    (line_idx, display_col)
 }
 
 fn digits_count(n: usize) -> usize {

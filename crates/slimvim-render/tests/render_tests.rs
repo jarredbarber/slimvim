@@ -3,13 +3,14 @@
 use std::fs;
 use std::path::PathBuf;
 
-use slimvim_core::{Selection, SelectionSet, Transaction, Workspace};
+use slimvim_core::{Buffer, BufferId, Selection, SelectionSet, Transaction, Workspace};
 use slimvim_protocol::{ThemeTokens, Uri};
 use slimvim_render::atlas::{
     FONT_NERD_SYMBOLS, FONT_PRIMARY, GlyphAtlas, GlyphKey, MIN_DPR, clamp_dpr,
 };
 use slimvim_render::frame::{
-    GLYPH_STRIDE_FLOATS, QUAD_STRIDE_FLOATS, RenderFrame, parse_hex_rgb, rgb_to_rgba_f32,
+    GLYPH_STRIDE_FLOATS, QUAD_STRIDE_FLOATS, RenderFrame, cursor_line_and_display_col,
+    parse_hex_rgb, rgb_to_rgba_f32,
 };
 use slimvim_render::primitives::{
     PRIMITIVE_STRIDE_FLOATS, PrimitiveMetrics, UnderlineStyle, emit_box_or_block,
@@ -431,4 +432,32 @@ fn render_frame_emits_single_gutter_bg_quad_without_per_cell_overdraw() {
         bg_quads, 0,
         "expected zero redundant gutter quads matching canvas bg on cursor line, got {bg_quads}"
     );
+}
+
+#[test]
+fn gutter_text_cols_and_display_col_handle_tabs_utf8_and_crlf() {
+    assert_eq!(RenderFrame::gutter_cols_for_line_count(20, 9), 3);
+    assert_eq!(RenderFrame::text_cols_for_line_count(20, 9), 17);
+    assert_eq!(RenderFrame::gutter_cols_for_line_count(20, 10), 4);
+    assert_eq!(RenderFrame::text_cols_for_line_count(20, 10), 16);
+    assert_eq!(RenderFrame::gutter_cols_for_line_count(7, 1), 0);
+    assert_eq!(RenderFrame::text_cols_for_line_count(7, 1), 7);
+
+    let buf = Buffer::new(
+        BufferId(1),
+        Uri::parse("file:///tmp/cols.txt").unwrap(),
+        "a\tb\r\né🦀x",
+    );
+    assert_eq!(cursor_line_and_display_col(&buf, 0), (0, 0));
+    assert_eq!(cursor_line_and_display_col(&buf, 1), (0, 1));
+    assert_eq!(cursor_line_and_display_col(&buf, 2), (0, 4));
+    assert_eq!(cursor_line_and_display_col(&buf, 3), (0, 5));
+    // Clamps to line content end (excluding \r\n)
+    assert_eq!(cursor_line_and_display_col(&buf, 4), (0, 5));
+    // Line 1: 'é' (2B), '🦀' (4B), 'x' (1B)
+    let line1_start = 5;
+    assert_eq!(cursor_line_and_display_col(&buf, line1_start), (1, 0));
+    assert_eq!(cursor_line_and_display_col(&buf, line1_start + 2), (1, 1));
+    assert_eq!(cursor_line_and_display_col(&buf, line1_start + 6), (1, 2));
+    assert_eq!(cursor_line_and_display_col(&buf, line1_start + 7), (1, 3));
 }
