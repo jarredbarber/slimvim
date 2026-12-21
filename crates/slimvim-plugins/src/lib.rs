@@ -29,7 +29,10 @@ pub use conflict::{
 pub use context::{
     OverlayItem, OverlayKind, OverlaySpec, PluginContext, ViewAction,
 };
-pub use fuzzy::{FuzzyScratch, PreparedQuery, fuzzy_match_path, fuzzy_match_prepared};
+pub use fuzzy::{
+    FuzzyScratch, PreparedCandidate, PreparedQuery, fuzzy_match_path, fuzzy_match_prepared,
+    prepare_path_chars,
+};
 pub use host::{DispatchReport, FocusRouter, FocusTarget, HostBootstrap, HostError};
 pub use keymap::{
     ChordOutcome, KeymapEntry, KeymapError, KeymapResolver, KeymapSource, PendingOperator,
@@ -41,5 +44,7 @@ pub use mode_vim::{
     SearchDirection, TextObject, VimMode,
 };
 pub use picker::{DEFAULT_MAX_SEARCH_RESULTS, PICKER_OVERLAY_ID, PickerMode, PickerPlugin};
-pub use plugin::{Plugin, PluginDescriptor, PluginDispatch, PluginState, TimeoutEvent};
+pub use plugin::{
+    Plugin, PluginDescriptor, PluginDispatch, PluginState, TimeoutEvent, infer_language_id,
+};
 pub use theme::{ResolvedTheme, RgbaColor, ThemeError};

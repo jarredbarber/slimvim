@@ -35,6 +35,60 @@ fn char_score(
     score
 }
 
+fn lowercase_chars(chars: &[char]) -> Vec<char> {
+    chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect()
+}
+
+/// Pre-split candidate path buffers for repeated fuzzy matching.
+#[derive(Debug, Clone)]
+pub struct PreparedCandidate {
+    pub path_chars: Vec<char>,
+    pub path_lower: Vec<char>,
+    pub filename_start: usize,
+}
+
+impl PreparedCandidate {
+    #[must_use]
+    pub fn new(path: &str) -> Self {
+        let (path_chars, path_lower, filename_start) = prepare_path_chars(path);
+        Self {
+            path_chars,
+            path_lower,
+            filename_start,
+        }
+    }
+
+    #[must_use]
+    pub fn match_query(
+        &self,
+        query: &PreparedQuery,
+        scratch: &mut FuzzyScratch,
+    ) -> Option<(i64, Vec<usize>)> {
+        fuzzy_match_prepared(
+            query,
+            &self.path_chars,
+            &self.path_lower,
+            self.filename_start,
+            scratch,
+        )
+    }
+}
+
+/// Split `path` into `(path_chars, path_lower, filename_start)` for fuzzy matching.
+#[must_use]
+pub fn prepare_path_chars(path: &str) -> (Vec<char>, Vec<char>, usize) {
+    let path_chars: Vec<char> = path.chars().collect();
+    let path_lower = lowercase_chars(&path_chars);
+    let filename_start = path_chars
+        .iter()
+        .rposition(|&c| c == '/' || c == '\\')
+        .map_or(0, |idx| idx.saturating_add(1));
+    (path_chars, path_lower, filename_start)
+}
+
 #[derive(Debug, Clone)]
 struct PreparedTerm {
     q_chars: Vec<char>,
@@ -55,10 +109,7 @@ impl PreparedQuery {
             .filter(|t| !t.is_empty())
             .map(|term| {
                 let q_chars: Vec<char> = term.chars().collect();
-                let q_lower: Vec<char> = q_chars
-                    .iter()
-                    .map(|c| c.to_lowercase().next().unwrap_or(*c))
-                    .collect();
+                let q_lower = lowercase_chars(&q_chars);
                 PreparedTerm { q_chars, q_lower }
             })
             .collect();
@@ -295,22 +346,7 @@ pub fn fuzzy_match_path(query: &str, rel_path: &str) -> Option<(i64, Vec<usize>)
         return Some((0, Vec::new()));
     }
 
-    let path_chars: Vec<char> = rel_path.chars().collect();
-    let path_lower: Vec<char> = path_chars
-        .iter()
-        .map(|c| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
-    let filename_start = path_chars
-        .iter()
-        .rposition(|&c| c == '/' || c == '\\')
-        .map_or(0, |idx| idx.saturating_add(1));
-
+    let candidate = PreparedCandidate::new(rel_path);
     let mut scratch = FuzzyScratch::default();
-    fuzzy_match_prepared(
-        &prepared,
-        &path_chars,
-        &path_lower,
-        filename_start,
-        &mut scratch,
-    )
+    candidate.match_query(&prepared, &mut scratch)
 }

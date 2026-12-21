@@ -732,3 +732,187 @@ fn picker_default_uses_default_max_search_results_not_zero() {
         None => panic!("expected Search request"),
     }
 }
+
+#[test]
+fn picker_ignores_unmatched_and_canceled_list_responses() {
+    let ws = test_workspace("fn main() {}\n");
+    let mut host = HostBootstrap::new(ws);
+    let picker = PickerPlugin::new().with_root_uri(file_uri("/workspace"));
+    host.register_plugin(Box::new(picker), 1)
+        .unwrap_or_else(|e| panic!("register picker: {e}"));
+
+    // 1. Open file picker -> captures list_id_1 and populates cached_files with valid.rs
+    host.dispatch_command("picker.files", &[], 2)
+        .unwrap_or_else(|e| panic!("picker.files: {e}"));
+    let list_id_1 = host
+        .drain_system_requests()
+        .into_iter()
+        .find_map(|env| matches!(env.request, SystemRequest::List { .. }).then_some(env.id))
+        .unwrap_or_else(|| panic!("expected first List request"));
+
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(list_id_1),
+            SystemResponse::List {
+                uri: file_uri("/workspace"),
+                entries: vec![FileMetadata {
+                    uri: file_uri("/workspace/valid.rs"),
+                    byte_len: 12,
+                    modified_unix_ms: None,
+                    base_revision: None,
+                    is_dir: false,
+                    readonly: false,
+                }],
+            },
+        ),
+        3,
+    )
+    .unwrap_or_else(|e| panic!("handle valid List: {e}"));
+
+    // Close overlay (no active_list_request now)
+    host.dispatch_intent(EditIntent::KeyChord(chord(KeyCode::Escape)), 4)
+        .unwrap_or_else(|e| panic!("close picker: {e}"));
+    let _ = host.drain_system_requests();
+
+    // Unmatched List response (id: None and id: Some(unknown)) while idle must be ignored.
+    for stale_id in [None, Some(slimvim_protocol::RequestId::Number(999_999))] {
+        host.handle_system_response(
+            SystemResponseEnvelope::new(
+                stale_id,
+                SystemResponse::List {
+                    uri: file_uri("/workspace"),
+                    entries: vec![FileMetadata {
+                        uri: file_uri("/workspace/stale_idle.rs"),
+                        byte_len: 99,
+                        modified_unix_ms: None,
+                        base_revision: None,
+                        is_dir: false,
+                        readonly: false,
+                    }],
+                },
+            ),
+            5,
+        )
+        .unwrap_or_else(|e| panic!("handle idle List: {e}"));
+    }
+
+    // Reopen file picker and immediately cancel the new List via Escape -> late response must be ignored.
+    host.dispatch_command("picker.files", &[], 6)
+        .unwrap_or_else(|e| panic!("reopen picker.files: {e}"));
+    let list_id_2 = host
+        .drain_system_requests()
+        .into_iter()
+        .find_map(|env| matches!(env.request, SystemRequest::List { .. }).then_some(env.id))
+        .unwrap_or_else(|| panic!("expected second List request"));
+    host.dispatch_intent(EditIntent::KeyChord(chord(KeyCode::Escape)), 7)
+        .unwrap_or_else(|e| panic!("cancel second List: {e}"));
+    let _ = host.drain_system_requests();
+
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(list_id_2),
+            SystemResponse::List {
+                uri: file_uri("/workspace"),
+                entries: vec![FileMetadata {
+                    uri: file_uri("/workspace/canceled.rs"),
+                    byte_len: 50,
+                    modified_unix_ms: None,
+                    base_revision: None,
+                    is_dir: false,
+                    readonly: false,
+                }],
+            },
+        ),
+        8,
+    )
+    .unwrap_or_else(|e| panic!("handle canceled List: {e}"));
+
+    // Switch to files mode without issuing a new List (or check cached_files via set_mode from buffers -> files? No, open_with_mode(Files) issues list_id_3, and before list_id_3 responds, cached_files is shown!)
+    host.dispatch_command("picker.files", &[], 9)
+        .unwrap_or_else(|e| panic!("open files again: {e}"));
+    let _ = host.drain_system_requests();
+    let overlay = host.active_overlay().unwrap_or_else(|| panic!("overlay"));
+    let labels: Vec<&str> = overlay.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, vec!["valid.rs"]);
+}
+
+#[test]
+fn mode_vim_and_picker_infer_tsx_and_jsx_language_ids() {
+    let ws = test_workspace("fn main() {}\n");
+    let mut host = HostBootstrap::new(ws);
+    host.register_plugin(Box::new(slimvim_plugins::ModeVimPlugin::new()), 1)
+        .unwrap_or_else(|e| panic!("register mode_vim: {e}"));
+
+    // Open a .tsx file via :e App.tsx -> language_id must be "tsx" (not "typescript")
+    host.dispatch_command("vim.edit", &["App.tsx".to_owned()], 2)
+        .unwrap_or_else(|e| panic!("vim.edit App.tsx: {e}"));
+    let reqs = host.drain_system_requests();
+    let (read_id, tsx_uri) = match reqs.first() {
+        Some(env) => match &env.request {
+            SystemRequest::Read { uri } => (env.id.clone(), uri.clone()),
+            other => panic!("expected Read, got {other:?}"),
+        },
+        None => panic!("expected Read request"),
+    };
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(read_id),
+            SystemResponse::Read {
+                uri: tsx_uri.clone(),
+                content: "export const App = () => <div />;\n".to_owned(),
+                base_revision: BaseRevision::new(34, "tsx1"),
+                metadata: FileMetadata {
+                    uri: tsx_uri.clone(),
+                    byte_len: 34,
+                    modified_unix_ms: None,
+                    base_revision: None,
+                    is_dir: false,
+                    readonly: false,
+                },
+            },
+        ),
+        3,
+    )
+    .unwrap_or_else(|e| panic!("handle Read tsx: {e}"));
+
+    let buf_id = host
+        .workspace()
+        .buffer_id_for_uri(&tsx_uri)
+        .unwrap_or_else(|| panic!("tsx buffer opened"));
+    let buf = host
+        .workspace()
+        .buffer(buf_id)
+        .unwrap_or_else(|| panic!("tsx buffer"));
+    assert_eq!(
+        buf.syntax().map(|s| s.language().id()),
+        Some("tsx"),
+        "expected .tsx to infer language_id 'tsx'"
+    );
+
+    // Direct unit checks on canonical infer_language_id edge cases
+    use slimvim_plugins::infer_language_id;
+    assert_eq!(infer_language_id("src/App.tsx"), Some("tsx"));
+    assert_eq!(infer_language_id("src/App.TSX"), Some("tsx"));
+    assert_eq!(infer_language_id("src/App.jsx"), Some("javascript"));
+    assert_eq!(infer_language_id("src/mod.js"), Some("javascript"));
+    assert_eq!(infer_language_id("src/mod.mjs"), Some("javascript"));
+    assert_eq!(infer_language_id("src/mod.cjs"), Some("javascript"));
+    assert_eq!(infer_language_id("docs/README.markdown"), Some("markdown"));
+    assert_eq!(infer_language_id("docs/README.md"), Some("markdown"));
+    assert_eq!(infer_language_id("rs"), None);
+    assert_eq!(infer_language_id("/dir.rs/Makefile"), None);
+    assert_eq!(infer_language_id("/dir.rs/.rs"), None);
+    assert_eq!(infer_language_id("foo."), None);
+
+    // PreparedCandidate / prepare_path_chars parity check
+    use slimvim_plugins::{FuzzyScratch, PreparedCandidate, prepare_path_chars};
+    let (chars, lower, fname_start) = prepare_path_chars("src/ui/App.tsx");
+    assert_eq!(fname_start, 7);
+    assert_eq!(lower.get(7..10), Some(['a', 'p', 'p'].as_slice()));
+    let cand = PreparedCandidate::new("src/ui/App.tsx");
+    assert_eq!(cand.path_chars, chars);
+    assert_eq!(cand.path_lower, lower);
+    assert_eq!(cand.filename_start, fname_start);
+    let mut scratch = FuzzyScratch::default();
+    assert!(cand.match_query(&PreparedQuery::new("app"), &mut scratch).is_some());
+}

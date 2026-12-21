@@ -1,5 +1,8 @@
 use ropey::Rope;
-use slimvim_core::{Viewport, clamp_byte_to_char_boundary, rope_line_content_byte_len};
+use slimvim_core::{
+    Viewport, clamp_byte_to_char_boundary, next_char_byte, prev_char_byte,
+    rope_line_content_byte_len,
+};
 
 /// Character class for Vim `w`, `b`, `e`, `iw`, `aw` boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,27 +72,6 @@ pub fn char_len_at_byte(rope: &Rope, byte_offset: usize) -> usize {
     let clamped = clamp_byte_to_char_boundary(rope, byte_offset);
     let char_idx = rope.byte_to_char(clamped);
     rope.get_char(char_idx).map_or(0, char::len_utf8)
-}
-
-#[must_use]
-pub fn prev_char_byte(rope: &Rope, byte_offset: usize) -> usize {
-    let clamped = clamp_byte_to_char_boundary(rope, byte_offset);
-    if clamped == 0 {
-        return 0;
-    }
-    let char_idx = rope.byte_to_char(clamped);
-    rope.char_to_byte(char_idx.saturating_sub(1))
-}
-
-#[must_use]
-pub fn next_char_byte(rope: &Rope, byte_offset: usize) -> usize {
-    let clamped = clamp_byte_to_char_boundary(rope, byte_offset);
-    let char_idx = rope.byte_to_char(clamped);
-    if char_idx < rope.len_chars() {
-        rope.char_to_byte(char_idx.saturating_add(1))
-    } else {
-        clamped
-    }
 }
 
 #[must_use]

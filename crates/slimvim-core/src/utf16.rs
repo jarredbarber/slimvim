@@ -9,6 +9,31 @@ pub fn clamp_byte_to_char_boundary(rope: &Rope, byte_offset: usize) -> usize {
     rope.char_to_byte(char_idx)
 }
 
+/// Return the UTF-8 byte offset of the character immediately before `byte_offset`,
+/// or `0` if `byte_offset` is at the start of `rope`.
+#[must_use]
+pub fn prev_char_byte(rope: &Rope, byte_offset: usize) -> usize {
+    let clamped = clamp_byte_to_char_boundary(rope, byte_offset);
+    if clamped == 0 {
+        return 0;
+    }
+    let char_idx = rope.byte_to_char(clamped);
+    rope.char_to_byte(char_idx.saturating_sub(1))
+}
+
+/// Return the UTF-8 byte offset of the character immediately after `byte_offset`,
+/// or `rope.len_bytes()` if `byte_offset` is at the end of `rope`.
+#[must_use]
+pub fn next_char_byte(rope: &Rope, byte_offset: usize) -> usize {
+    let clamped = clamp_byte_to_char_boundary(rope, byte_offset);
+    let char_idx = rope.byte_to_char(clamped);
+    if char_idx < rope.len_chars() {
+        rope.char_to_byte(char_idx.saturating_add(1))
+    } else {
+        clamped
+    }
+}
+
 /// Convert a UTF-8 byte offset in `rope` to a UTF-16 code unit offset.
 /// Out-of-bounds or mid-character byte offsets clamp safely to the floored character.
 #[must_use]

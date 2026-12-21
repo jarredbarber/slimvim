@@ -1,3 +1,4 @@
+use crate::plugin::parent_dir_uri;
 use slimvim_core::SplitDirection;
 use slimvim_protocol::Uri;
 
@@ -82,10 +83,10 @@ pub fn resolve_path_to_uri(
         return Uri::file(&normalized).map_err(|e| e.to_string());
     }
 
-    let base_dir = if let Some(buf_uri) = active_buffer_uri
-        && buf_uri.is_file()
-    {
-        parent_dir(buf_uri.path())
+    let parent_uri;
+    let base_dir = if let Some(parent) = active_buffer_uri.and_then(parent_dir_uri) {
+        parent_uri = parent;
+        parent_uri.path()
     } else if let Some(root_uri) = workspace_root
         && root_uri.is_file()
     {
@@ -101,13 +102,6 @@ pub fn resolve_path_to_uri(
     };
     let normalized = normalize_posix_path(&joined);
     Uri::file(&normalized).map_err(|e| e.to_string())
-}
-
-fn parent_dir(path: &str) -> &str {
-    match path.rfind('/') {
-        Some(0) | None => "/",
-        Some(idx) => path.get(..idx).unwrap_or("/"),
-    }
 }
 
 fn normalize_posix_path(path: &str) -> String {
@@ -126,23 +120,4 @@ fn normalize_posix_path(path: &str) -> String {
     } else {
         format!("/{}", stack.join("/"))
     }
-}
-
-/// Infer a Tree-sitter `language_id` from a file path extension.
-#[must_use]
-pub fn infer_language_id(path: &str) -> Option<String> {
-    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
-    let lang = match ext.as_str() {
-        "rs" => "rust",
-        "ts" | "tsx" => "typescript",
-        "js" | "jsx" | "mjs" | "cjs" => "javascript",
-        "py" => "python",
-        "lua" => "lua",
-        "json" => "json",
-        "toml" => "toml",
-        "md" | "markdown" => "markdown",
-        "sh" | "bash" => "bash",
-        _ => return None,
-    };
-    Some(lang.to_owned())
 }
