@@ -9,6 +9,10 @@ pub struct BufferId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ViewId(pub u64);
 
+/// Unique identifier for a `TabPage` inside a `Workspace`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TabId(pub u64);
+
 /// Unique identifier for an anchored `Decoration` inside a `Buffer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DecorationId(pub u64);
@@ -99,4 +103,10 @@ pub enum CoreError {
     StaleRevision(#[from] StaleRevisionError),
     #[error("cannot close the last remaining view")]
     CannotCloseLastView,
+    #[error("tab {0:?} not found")]
+    TabNotFound(TabId),
+    #[error("tab index {index} out of bounds for {len} tabs")]
+    TabIndexOutOfBounds { index: usize, len: usize },
+    #[error("cannot close the last remaining tab")]
+    CannotCloseLastTab,
 }

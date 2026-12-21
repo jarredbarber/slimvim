@@ -1036,3 +1036,42 @@ fn rebuild_with_context_clears_frame_when_all_retries_exhausted() {
     assert!(frame.overlay_instances.is_empty());
     assert!(frame.row_texts.is_empty());
 }
+
+#[test]
+fn status_line_shows_tab_indicator_only_when_multiple_tabs_exist() {
+    let primary = load_primary_font();
+    let mut atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let theme = ResolvedTheme::default();
+
+    let mut ws = Workspace::new();
+    let uri1 = Uri::parse("file:///tmp/tab1.rs").unwrap();
+    ws.open_buffer(uri1, "fn one() {}", None, None).unwrap();
+
+    let mut frame = RenderFrame::default();
+    let ctx = FrameContext {
+        active_mode: "normal",
+        ..FrameContext::default()
+    };
+
+    // Single tab: no [Tab N/M] indicator
+    frame.rebuild_with_context(&ws, &theme, &ctx, &mut atlas, 800, 600);
+    assert!(!frame.status_text().contains("[Tab "));
+
+    // Multiple tabs: displays [Tab N/M] for active tab
+    ws.tab_new(None).unwrap();
+    ws.tab_new(None).unwrap();
+    frame.rebuild_with_context(&ws, &theme, &ctx, &mut atlas, 800, 600);
+    assert!(
+        frame.status_text().contains("[Tab 3/3]"),
+        "expected [Tab 3/3] in status: {}",
+        frame.status_text()
+    );
+
+    ws.tab_focus(1).unwrap();
+    frame.rebuild_with_context(&ws, &theme, &ctx, &mut atlas, 800, 600);
+    assert!(
+        frame.status_text().contains("[Tab 2/3]"),
+        "expected [Tab 2/3] in status: {}",
+        frame.status_text()
+    );
+}

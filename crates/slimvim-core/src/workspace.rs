@@ -1,6 +1,6 @@
 use crate::{
-    Buffer, BufferId, BufferRevision, CoreError, FoldRange, MappingBias, SelectionSet, Transaction,
-    TransactionReceipt, ViewId, ViewState, Viewport,
+    Buffer, BufferId, BufferRevision, CoreError, FoldRange, MappingBias, SelectionSet, TabId,
+    Transaction, TransactionReceipt, ViewId, ViewState, Viewport,
 };
 use serde::{Deserialize, Serialize};
 use slimvim_protocol::{BaseRevision, Uri};
@@ -35,6 +35,15 @@ impl SplitNode {
             Self::Split { first, second, .. } => {
                 first.collect_leaves(out);
                 second.collect_leaves(out);
+            }
+        }
+    }
+
+    fn contains_leaf(&self, target: ViewId) -> bool {
+        match self {
+            Self::Leaf { view_id } => *view_id == target,
+            Self::Split { first, second, .. } => {
+                first.contains_leaf(target) || second.contains_leaf(target)
             }
         }
     }
@@ -122,6 +131,14 @@ pub struct ViewSessionState {
     pub folds: Vec<FoldRange>,
 }
 
+/// One tab page owning an independent split tree and active view focus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabPage {
+    pub id: TabId,
+    pub root_split: Option<SplitNode>,
+    pub active_view: Option<ViewId>,
+}
+
 /// Complete serializable workspace layout and session restore metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSession {
@@ -129,17 +146,22 @@ pub struct WorkspaceSession {
     pub views: Vec<ViewSessionState>,
     pub root_split: Option<SplitNode>,
     pub active_view: Option<ViewId>,
+    #[serde(default)]
+    pub tabs: Vec<TabPage>,
+    #[serde(default)]
+    pub active_tab: usize,
 }
 
-/// Owns all open `Buffer`s, `ViewState` splits, active focus, and URI registry.
+/// Owns all open `Buffer`s, `ViewState` splits, tab pages, active focus, and URI registry.
 pub struct Workspace {
     buffers: BTreeMap<BufferId, Buffer>,
     uri_index: HashMap<Uri, BufferId>,
     views: BTreeMap<ViewId, ViewState>,
-    root_split: Option<SplitNode>,
-    active_view: Option<ViewId>,
+    tabs: Vec<TabPage>,
+    active_tab: usize,
     next_buffer_id: u64,
     next_view_id: u64,
+    next_tab_id: u64,
 }
 
 impl Default for Workspace {
@@ -155,21 +177,47 @@ impl Workspace {
             buffers: BTreeMap::new(),
             uri_index: HashMap::new(),
             views: BTreeMap::new(),
-            root_split: None,
-            active_view: None,
+            tabs: Vec::new(),
+            active_tab: 0,
             next_buffer_id: 1,
             next_view_id: 1,
+            next_tab_id: 1,
         }
     }
 
     #[must_use]
-    pub const fn active_view_id(&self) -> Option<ViewId> {
-        self.active_view
+    pub fn tabs(&self) -> &[TabPage] {
+        &self.tabs
     }
 
     #[must_use]
-    pub const fn root_split(&self) -> Option<&SplitNode> {
-        self.root_split.as_ref()
+    pub const fn active_tab_index(&self) -> usize {
+        self.active_tab
+    }
+
+    #[must_use]
+    pub fn active_tab(&self) -> Option<&TabPage> {
+        self.tabs.get(self.active_tab)
+    }
+
+    #[must_use]
+    pub fn active_tab_id(&self) -> Option<TabId> {
+        self.active_tab().map(|tab| tab.id)
+    }
+
+    #[must_use]
+    pub fn view_count(&self) -> usize {
+        self.views.len()
+    }
+
+    #[must_use]
+    pub fn active_view_id(&self) -> Option<ViewId> {
+        self.active_tab().and_then(|tab| tab.active_view)
+    }
+
+    #[must_use]
+    pub fn root_split(&self) -> Option<&SplitNode> {
+        self.active_tab().and_then(|tab| tab.root_split.as_ref())
     }
 
     #[must_use]
@@ -204,7 +252,7 @@ impl Workspace {
 
     #[must_use]
     pub fn active_view(&self) -> Option<&ViewState> {
-        self.active_view.and_then(|id| self.views.get(&id))
+        self.active_view_id().and_then(|id| self.views.get(&id))
     }
 
     /// Replace an existing buffer's contents and revision in place (or open it if absent)
@@ -237,7 +285,7 @@ impl Workspace {
             id
         };
 
-        if let Some(active_id) = self.active_view
+        if let Some(active_id) = self.active_view_id()
             && let Some(active) = self.views.get_mut(&active_id)
             && let Some(buf) = self.buffers.get(&buffer_id)
         {
@@ -249,8 +297,7 @@ impl Workspace {
         }
 
         let view_id = self.alloc_view(buffer_id);
-        self.root_split = Some(SplitNode::Leaf { view_id });
-        self.active_view = Some(view_id);
+        self.set_current_tab_single_view(view_id);
         Ok((buffer_id, view_id))
     }
 
@@ -308,7 +355,7 @@ impl Workspace {
             id
         };
 
-        if let Some(active_id) = self.active_view
+        if let Some(active_id) = self.active_view_id()
             && let Some(active) = self.views.get_mut(&active_id)
         {
             if active.buffer_id == buffer_id {
@@ -321,8 +368,7 @@ impl Workspace {
         }
 
         let view_id = self.alloc_view(buffer_id);
-        self.root_split = Some(SplitNode::Leaf { view_id });
-        self.active_view = Some(view_id);
+        self.set_current_tab_single_view(view_id);
         Ok((buffer_id, view_id))
     }
 
@@ -345,14 +391,22 @@ impl Workspace {
         }
 
         let new_view_id = self.alloc_view(resolved_buffer);
-        if let Some(root) = self.root_split.as_mut() {
-            root.split_leaf(target_view, new_view_id, direction);
+        let tab_idx = self.tab_index_for_view(target_view);
+        if let Some(idx) = tab_idx
+            && let Some(tab) = self.tabs.get_mut(idx)
+        {
+            if let Some(root) = tab.root_split.as_mut() {
+                root.split_leaf(target_view, new_view_id, direction);
+            } else {
+                tab.root_split = Some(SplitNode::Leaf {
+                    view_id: new_view_id,
+                });
+            }
+            tab.active_view = Some(new_view_id);
+            self.active_tab = idx;
         } else {
-            self.root_split = Some(SplitNode::Leaf {
-                view_id: new_view_id,
-            });
+            self.set_current_tab_single_view(new_view_id);
         }
-        self.active_view = Some(new_view_id);
         Ok(new_view_id)
     }
 
@@ -360,7 +414,14 @@ impl Workspace {
         if !self.views.contains_key(&view_id) {
             return Err(CoreError::ViewNotFound(view_id));
         }
-        self.active_view = Some(view_id);
+        if let Some(idx) = self.tab_index_for_view(view_id) {
+            self.active_tab = idx;
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                tab.active_view = Some(view_id);
+            }
+        } else if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.active_view = Some(view_id);
+        }
         Ok(())
     }
 
@@ -413,17 +474,176 @@ impl Workspace {
         if self.views.len() <= 1 {
             return Err(CoreError::CannotCloseLastView);
         }
+        let tab_idx = self.tab_index_for_view(view_id);
         self.views.remove(&view_id);
-        if let Some(root) = self.root_split.as_mut() {
-            root.remove_leaf(view_id);
-        }
-        if self.active_view == Some(view_id) {
-            let mut leaves = Vec::new();
-            if let Some(root) = self.root_split.as_ref() {
-                root.collect_leaves(&mut leaves);
+
+        if let Some(idx) = tab_idx {
+            let mut remove_tab = false;
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                if let Some(root) = tab.root_split.as_mut() {
+                    if matches!(root.remove_leaf(view_id), RemoveLeafResult::RemovedThisLeaf) {
+                        tab.root_split = None;
+                        tab.active_view = None;
+                        remove_tab = true;
+                    } else if tab.active_view == Some(view_id) {
+                        let mut leaves = Vec::new();
+                        root.collect_leaves(&mut leaves);
+                        tab.active_view = leaves.first().copied();
+                        if tab.active_view.is_none() {
+                            remove_tab = true;
+                        }
+                    }
+                } else {
+                    remove_tab = true;
+                }
             }
-            self.active_view = leaves.first().copied().or_else(|| self.views.keys().next().copied());
+            if remove_tab {
+                self.tabs.remove(idx);
+                if idx < self.active_tab {
+                    self.active_tab = self.active_tab.saturating_sub(1);
+                } else if self.active_tab >= self.tabs.len() {
+                    self.active_tab = self.tabs.len().saturating_sub(1);
+                }
+            }
         }
+        Ok(())
+    }
+
+    /// Create a new tab page inserted after the active tab and focus it.
+    /// When `buffer_id` is `None`, opens the active buffer (or a new scratch buffer if empty).
+    pub fn tab_new(&mut self, buffer_id: Option<BufferId>) -> Result<(TabId, ViewId), CoreError> {
+        let resolved_buffer = match buffer_id {
+            Some(id) => {
+                if !self.buffers.contains_key(&id) {
+                    return Err(CoreError::BufferNotFound(id));
+                }
+                id
+            }
+            None => match self
+                .active_view()
+                .map(|v| v.buffer_id)
+                .or_else(|| self.buffers.keys().next().copied())
+            {
+                Some(id) => id,
+                None => {
+                    let id = BufferId(self.next_buffer_id);
+                    self.next_buffer_id = self.next_buffer_id.saturating_add(1);
+                    let uri = Uri::mem(&format!("untitled-{}", self.next_tab_id))
+                        .map_err(|_| CoreError::BufferNotFound(id))?;
+                    let buf = Buffer::new(id, uri.clone(), "");
+                    self.buffers.insert(id, buf);
+                    self.uri_index.insert(uri, id);
+                    id
+                }
+            },
+        };
+
+        let view_id = self.alloc_view(resolved_buffer);
+        let tab_id = self.alloc_tab_id();
+        let tab = TabPage {
+            id: tab_id,
+            root_split: Some(SplitNode::Leaf { view_id }),
+            active_view: Some(view_id),
+        };
+        let insert_idx = if self.tabs.is_empty() {
+            0
+        } else {
+            self.active_tab.saturating_add(1).min(self.tabs.len())
+        };
+        self.tabs.insert(insert_idx, tab);
+        self.active_tab = insert_idx;
+        Ok((tab_id, view_id))
+    }
+
+    /// Close `tab_id` (or the active tab when `None`), removing all of its views.
+    pub fn tab_close(&mut self, tab_id: Option<TabId>) -> Result<(), CoreError> {
+        if self.tabs.len() <= 1 {
+            return Err(CoreError::CannotCloseLastTab);
+        }
+        let idx = match tab_id {
+            Some(id) => self
+                .tabs
+                .iter()
+                .position(|t| t.id == id)
+                .ok_or(CoreError::TabNotFound(id))?,
+            None => {
+                if self.active_tab < self.tabs.len() {
+                    self.active_tab
+                } else {
+                    return Err(CoreError::CannotCloseLastTab);
+                }
+            }
+        };
+        let removed = self.tabs.remove(idx);
+        self.remove_tab_views(&removed);
+        if idx < self.active_tab {
+            self.active_tab = self.active_tab.saturating_sub(1);
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len().saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    /// Move to the next tab page `count` steps forward, wrapping around.
+    pub fn tab_next(&mut self, count: usize) -> Result<TabId, CoreError> {
+        let len = self.tabs.len();
+        if len == 0 {
+            return Err(CoreError::TabIndexOutOfBounds { index: 0, len: 0 });
+        }
+        self.active_tab = (self.active_tab + (count % len)) % len;
+        self.tabs
+            .get(self.active_tab)
+            .map(|t| t.id)
+            .ok_or(CoreError::TabIndexOutOfBounds {
+                index: self.active_tab,
+                len,
+            })
+    }
+
+    /// Move to the previous tab page `count` steps backward, wrapping around.
+    pub fn tab_prev(&mut self, count: usize) -> Result<TabId, CoreError> {
+        let len = self.tabs.len();
+        if len == 0 {
+            return Err(CoreError::TabIndexOutOfBounds { index: 0, len: 0 });
+        }
+        let step = count % len;
+        self.active_tab = (self.active_tab + len - step) % len;
+        self.tabs
+            .get(self.active_tab)
+            .map(|t| t.id)
+            .ok_or(CoreError::TabIndexOutOfBounds {
+                index: self.active_tab,
+                len,
+            })
+    }
+
+    /// Focus the tab at 0-based `index`.
+    pub fn tab_focus(&mut self, index: usize) -> Result<TabId, CoreError> {
+        let len = self.tabs.len();
+        let tab = self
+            .tabs
+            .get(index)
+            .ok_or(CoreError::TabIndexOutOfBounds { index, len })?;
+        let id = tab.id;
+        self.active_tab = index;
+        Ok(id)
+    }
+
+    /// Close every tab except the currently active tab.
+    pub fn tab_only(&mut self) -> Result<(), CoreError> {
+        if self.tabs.len() <= 1 {
+            return Ok(());
+        }
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = 0;
+        }
+        let kept = self.tabs.remove(self.active_tab);
+        let removed_tabs = std::mem::take(&mut self.tabs);
+        for tab in &removed_tabs {
+            self.remove_tab_views(tab);
+        }
+        self.tabs.push(kept);
+        self.active_tab = 0;
         Ok(())
     }
 
@@ -573,8 +793,10 @@ impl Workspace {
         WorkspaceSession {
             buffers,
             views,
-            root_split: self.root_split.clone(),
-            active_view: self.active_view,
+            root_split: self.root_split().cloned(),
+            active_view: self.active_view_id(),
+            tabs: self.tabs.clone(),
+            active_tab: self.active_tab,
         }
     }
 
@@ -625,11 +847,44 @@ impl Workspace {
             }
         }
         ws.next_view_id = max_view_id.saturating_add(1);
-        ws.root_split = session.root_split.clone();
-        ws.active_view = session
-            .active_view
-            .filter(|id| ws.views.contains_key(id))
-            .or_else(|| ws.views.keys().next().copied());
+
+        if session.tabs.is_empty() {
+            let legacy_active = session
+                .active_view
+                .filter(|id| ws.views.contains_key(id))
+                .or_else(|| ws.views.keys().next().copied());
+            if session.root_split.is_some() || legacy_active.is_some() {
+                let id = ws.alloc_tab_id();
+                ws.tabs.push(TabPage {
+                    id,
+                    root_split: session.root_split.clone(),
+                    active_view: legacy_active,
+                });
+                ws.active_tab = 0;
+            }
+        } else {
+            let mut max_tab_id = 0u64;
+            for tab in &session.tabs {
+                max_tab_id = max_tab_id.max(tab.id.0);
+                let active_view = tab
+                    .active_view
+                    .filter(|id| ws.views.contains_key(id))
+                    .or_else(|| {
+                        let mut leaves = Vec::new();
+                        if let Some(root) = &tab.root_split {
+                            root.collect_leaves(&mut leaves);
+                        }
+                        leaves.into_iter().find(|id| ws.views.contains_key(id))
+                    });
+                ws.tabs.push(TabPage {
+                    id: tab.id,
+                    root_split: tab.root_split.clone(),
+                    active_view,
+                });
+            }
+            ws.next_tab_id = max_tab_id.saturating_add(1);
+            ws.active_tab = session.active_tab.min(ws.tabs.len().saturating_sub(1));
+        }
         Ok(ws)
     }
 
@@ -638,6 +893,50 @@ impl Workspace {
         self.next_view_id = self.next_view_id.saturating_add(1);
         self.views.insert(id, ViewState::new(id, buffer_id));
         id
+    }
+
+    fn alloc_tab_id(&mut self) -> TabId {
+        let id = TabId(self.next_tab_id);
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        id
+    }
+
+    fn set_current_tab_single_view(&mut self, view_id: ViewId) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.root_split = Some(SplitNode::Leaf { view_id });
+            tab.active_view = Some(view_id);
+        } else {
+            let id = self.alloc_tab_id();
+            self.tabs.push(TabPage {
+                id,
+                root_split: Some(SplitNode::Leaf { view_id }),
+                active_view: Some(view_id),
+            });
+            self.active_tab = self.tabs.len().saturating_sub(1);
+        }
+    }
+
+    fn tab_index_for_view(&self, view_id: ViewId) -> Option<usize> {
+        self.tabs.iter().position(|tab| {
+            tab.active_view == Some(view_id)
+                || tab
+                    .root_split
+                    .as_ref()
+                    .is_some_and(|root| root.contains_leaf(view_id))
+        })
+    }
+
+    fn remove_tab_views(&mut self, tab: &TabPage) {
+        if let Some(root) = &tab.root_split {
+            let mut leaves = Vec::new();
+            root.collect_leaves(&mut leaves);
+            for vid in leaves {
+                self.views.remove(&vid);
+            }
+        }
+        if let Some(vid) = tab.active_view {
+            self.views.remove(&vid);
+        }
     }
 
     /// Extract non-empty selected text from the active view's buffer, joined by `"\n"`.

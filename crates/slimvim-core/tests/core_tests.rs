@@ -1,12 +1,12 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use slimvim_core::{
-    Buffer, BufferId, BufferRevision, Decoration, DecorationId, DecorationKind, DecorationOp,
-    DeleteDirection, EditIntent, EditOrigin, FoldRange, KeyChord, KeyCode, KeyModifiers,
-    MappingBias, Selection, SelectionSet, SplitDirection, StaleRevisionError, SyntaxEngine,
-    TextChange, TextIntent, Transaction, Viewport, VirtualLine, Workspace, diff_utf8_strings,
-    line_content_col_utf16_to_utf8_byte, line_content_utf16_len, str_utf8_to_utf16,
-    str_utf16_to_utf8,
+    Buffer, BufferId, BufferRevision, CoreError, Decoration, DecorationId, DecorationKind,
+    DecorationOp, DeleteDirection, EditIntent, EditOrigin, FoldRange, KeyChord, KeyCode,
+    KeyModifiers, MappingBias, Selection, SelectionSet, SplitDirection, StaleRevisionError,
+    SyntaxEngine, TabId, TextChange, TextIntent, Transaction, Viewport, VirtualLine, Workspace,
+    WorkspaceSession, diff_utf8_strings, line_content_col_utf16_to_utf8_byte,
+    line_content_utf16_len, str_utf8_to_utf16, str_utf16_to_utf8,
 };
 use slimvim_protocol::{BaseRevision, Uri};
 use slimvim_syntax::{SyntaxLanguage, SyntaxSession};
@@ -1161,4 +1161,143 @@ fn apply_signed_shift_and_char_boundary_steps_are_safe_and_exact() {
     assert_eq!(next_char_byte(&rope, 7), 8);
     assert_eq!(next_char_byte(&rope, 8), 8);
     assert_eq!(next_char_byte(&rope, 999), 8);
+}
+
+#[test]
+fn workspace_tabs_creation_splits_closing_navigation_and_session_roundtrip() {
+    let mut ws = Workspace::new();
+    let uri1 = Uri::mem("tab1").unwrap_or_else(|e| panic!("uri1: {e}"));
+    let uri2 = Uri::mem("tab2").unwrap_or_else(|e| panic!("uri2: {e}"));
+
+    let (buf1, v1) = ws
+        .open_buffer(uri1, "alpha", None, None)
+        .unwrap_or_else(|e| panic!("open1: {e}"));
+    assert_eq!(ws.tabs().len(), 1);
+    assert_eq!(ws.active_tab_index(), 0);
+    assert_eq!(ws.active_view_id(), Some(v1));
+
+    // Closing the only tab is rejected
+    assert!(matches!(
+        ws.tab_close(None),
+        Err(CoreError::CannotCloseLastTab)
+    ));
+
+    // Create tab 2 with a split inside it; tab 1 stays untouched
+    let (tab2, v2) = ws
+        .tab_new(None)
+        .unwrap_or_else(|e| panic!("tab_new2: {e}"));
+    assert_eq!(ws.tabs().len(), 2);
+    assert_eq!(ws.active_tab_index(), 1);
+    assert_eq!(ws.active_view_id(), Some(v2));
+    let v2_split = ws
+        .split_view(v2, SplitDirection::Vertical, None)
+        .unwrap_or_else(|e| panic!("split v2: {e}"));
+    assert_eq!(ws.active_view_id(), Some(v2_split));
+
+    // Tab 1 still has only v1 as its split leaf
+    let mut tab1_leaves = Vec::new();
+    if let Some(root1) = ws.tabs().first().and_then(|t| t.root_split.as_ref()) {
+        root1.collect_leaves(&mut tab1_leaves);
+    }
+    assert_eq!(tab1_leaves, vec![v1]);
+
+    // Open a distinct buffer in tab 3 inserted after tab 2
+    let (tab3, v3) = ws
+        .tab_new(Some(buf1))
+        .unwrap_or_else(|e| panic!("tab_new3: {e}"));
+    let (buf2, v3_updated) = ws
+        .open_buffer(uri2, "beta", None, None)
+        .unwrap_or_else(|e| panic!("open2: {e}"));
+    assert_eq!(v3_updated, v3);
+    assert_ne!(buf2, buf1);
+    assert_eq!(ws.tabs().len(), 3);
+    assert_eq!(ws.active_tab_index(), 2);
+
+    // Navigation: tab_next wraps, tab_prev wraps, tab_focus selects 0-based tab
+    ws.tab_next(1).unwrap_or_else(|e| panic!("tab_next wrap: {e}"));
+    assert_eq!(ws.active_tab_index(), 0);
+    assert_eq!(ws.active_view_id(), Some(v1));
+
+    ws.tab_prev(1).unwrap_or_else(|e| panic!("tab_prev wrap: {e}"));
+    assert_eq!(ws.active_tab_index(), 2);
+    assert_eq!(ws.active_view_id(), Some(v3));
+
+    ws.tab_focus(1).unwrap_or_else(|e| panic!("tab_focus(1): {e}"));
+    assert_eq!(ws.active_tab_index(), 1);
+    assert_eq!(ws.active_view_id(), Some(v2_split));
+    assert!(ws.tab_focus(99).is_err());
+
+    // Closing v2_split leaves v2 active in tab 2; closing v2 closes tab 2 entirely
+    ws.close_view(v2_split)
+        .unwrap_or_else(|e| panic!("close v2_split: {e}"));
+    assert_eq!(ws.tabs().len(), 2 + 1);
+    assert_eq!(ws.active_view_id(), Some(v2));
+
+    // Session snapshot round-trips multi-tab layout and active tab
+    let session = ws.session_snapshot();
+    let json = serde_json::to_string(&session).unwrap_or_else(|e| panic!("ser: {e}"));
+    let decoded: WorkspaceSession =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("de: {e}"));
+    let restored = Workspace::restore_session(&decoded, |b| {
+        if b.id == buf1 {
+            "alpha".to_owned()
+        } else {
+            "beta".to_owned()
+        }
+    })
+    .unwrap_or_else(|e| panic!("restore: {e}"));
+    assert_eq!(restored.tabs().len(), 3);
+    assert_eq!(restored.active_tab_index(), 1);
+    assert_eq!(restored.active_view_id(), Some(v2));
+    assert_eq!(restored.tabs().get(1).map(|t| t.id), Some(tab2));
+    assert_eq!(restored.tabs().get(2).map(|t| t.id), Some(tab3));
+
+    // Closing last view in tab 2 removes tab 2 and focuses tab 3
+    ws.close_view(v2).unwrap_or_else(|e| panic!("close v2: {e}"));
+    assert_eq!(ws.tabs().len(), 2);
+    assert!(ws.view(v2).is_none());
+
+    // Add another tab then test tab_close(Some) and tab_only
+    let (tab4, v4) = ws.tab_new(None).unwrap_or_else(|e| panic!("tab4: {e}"));
+    assert_eq!(ws.tabs().len(), 3);
+    ws.tab_close(Some(tab4))
+        .unwrap_or_else(|e| panic!("tab_close(tab4): {e}"));
+    assert!(ws.view(v4).is_none());
+    assert_eq!(ws.tabs().len(), 2);
+
+    ws.tab_only().unwrap_or_else(|e| panic!("tab_only: {e}"));
+    assert_eq!(ws.tabs().len(), 1);
+    assert_eq!(ws.active_tab_index(), 0);
+}
+
+#[test]
+fn workspace_session_deserializes_legacy_single_tab_json_without_tabs_field() {
+    let mut ws = Workspace::new();
+    let uri = Uri::mem("legacy").unwrap_or_else(|e| panic!("uri: {e}"));
+    let (buf_id, v1) = ws
+        .open_buffer(uri, "legacy text", None, None)
+        .unwrap_or_else(|e| panic!("open: {e}"));
+    let v2 = ws
+        .split_view(v1, SplitDirection::Horizontal, None)
+        .unwrap_or_else(|e| panic!("split: {e}"));
+
+    let session = ws.session_snapshot();
+    let mut value = serde_json::to_value(&session).unwrap_or_else(|e| panic!("to_value: {e}"));
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("tabs");
+        obj.remove("active_tab");
+    }
+    let legacy_json = serde_json::to_string(&value).unwrap_or_else(|e| panic!("to_string: {e}"));
+    let decoded: WorkspaceSession =
+        serde_json::from_str(&legacy_json).unwrap_or_else(|e| panic!("from_str: {e}"));
+    assert!(decoded.tabs.is_empty());
+    assert_eq!(decoded.active_tab, 0);
+
+    let restored = Workspace::restore_session(&decoded, |_| "legacy text".to_owned())
+        .unwrap_or_else(|e| panic!("restore legacy: {e}"));
+    assert_eq!(restored.tabs().len(), 1);
+    assert_eq!(restored.active_tab_index(), 0);
+    assert_eq!(restored.active_view_id(), Some(v2));
+    assert_eq!(restored.tabs().first().map(|t| t.id), Some(TabId(1)));
+    assert_eq!(restored.buffer(buf_id).map(Buffer::text).as_deref(), Some("legacy text"));
 }
