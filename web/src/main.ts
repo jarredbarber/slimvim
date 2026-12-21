@@ -1,5 +1,6 @@
 import initWasm, { SlimVimEditor } from './wasm-pkg/slimvim_wasm';
-import { encodeKeyboardEventToIntent } from './input/keyEncode';
+import { KeyboardController } from './input/keyEncode';
+import { CanvasMetricsCache, MouseController } from './input/mouse';
 import {
   SystemClient,
   type BaseRevision,
@@ -26,6 +27,7 @@ const DEFAULT_FONT_SIZE_CSS = 14;
 const DEFAULT_LINE_HEIGHT = 1.25;
 const PRIMARY_FONT_URL = '/fonts/JetBrainsMono-Regular.ttf';
 const FALLBACK_FONT_URL = '/fonts/SymbolsNerdFontMono-Regular.ttf';
+const CHORD_TIMEOUT_MS = 500;
 
 interface HealthPayload {
   status: string;
@@ -64,6 +66,15 @@ export interface SlimVimDebugHandle {
   isConnected: () => boolean;
   isWatching: () => boolean;
   activeUri: () => string | null;
+  activeMode: () => string;
+  activeViewId: () => number | null;
+  viewCount: () => number;
+  viewScrollLine: (viewId: number) => number | null;
+  viewCursorByte: (viewId: number) => number | null;
+  layerCount: () => number;
+  statusLineText: () => string;
+  statusMessage: () => string | null;
+  overlayJson: () => string | null;
   isDirty: () => boolean;
   isReadOnly: () => boolean;
   walBackend: () => WalBackendKind;
@@ -74,6 +85,7 @@ export interface SlimVimDebugHandle {
   cursorByte: () => number | null;
   cols: () => number;
   rows: () => number;
+  gutterCols: () => number;
   cellWidth: () => number;
   cellHeight: () => number;
   bgCount: () => number;
@@ -91,8 +103,10 @@ export interface SlimVimDebugHandle {
   fontUrlsFetched: () => string[];
   decorations: () => DecorationDto[];
   activeOverlay: () => OverlaySpecDto | null;
-  statusMessage: () => string | null;
   dispatchCommand: (name: string, args?: string[]) => boolean;
+  setDecorationsJson: (uri: string, decorationsJson: string) => void;
+  hitTestJson: (xPx: number, yPx: number) => string | null;
+  sampleVisibleGlyphColors: () => string[];
   save: () => Promise<boolean>;
   flushWal: () => Promise<void>;
   takeOver: () => Promise<boolean>;
@@ -236,6 +250,7 @@ async function bootstrap(): Promise<void> {
   );
 
   const view = new WebGL2View(canvas, wasmOut.memory);
+  const metricsCache = new CanvasMetricsCache(canvas);
   const domTouchEl = domTouchRoot ?? document.createElement('div');
   if (!domTouchRoot && canvas.parentElement) {
     domTouchEl.id = 'dom-touch-root';
@@ -258,6 +273,8 @@ async function bootstrap(): Promise<void> {
   });
   const walClient = new WalClient();
   let rafScheduled = false;
+  let idleSyntaxScheduled = false;
+  let timeoutTimerId: number | null = null;
   let recoveryActive = false;
   let recoveredUris: string[] = [];
   let watchingActive = false;
@@ -355,6 +372,39 @@ async function bootstrap(): Promise<void> {
     requestAnimationFrame(renderNow);
   };
 
+  const scheduleIdleSyntax = (): void => {
+    if (idleSyntaxScheduled) return;
+    idleSyntaxScheduled = true;
+    const step = (): void => {
+      idleSyntaxScheduled = false;
+      const progressed = editor.tick_idle_syntax(64);
+      if (progressed) {
+        scheduleRender();
+        scheduleIdleSyntax();
+      }
+    };
+    const ric = (window as unknown as { requestIdleCallback?: (cb: () => void) => number })
+      .requestIdleCallback;
+    if (typeof ric === 'function') {
+      ric(step);
+    } else {
+      window.setTimeout(step, 16);
+    }
+  };
+
+  const scheduleTimeoutTick = (): void => {
+    if (timeoutTimerId !== null) {
+      window.clearTimeout(timeoutTimerId);
+    }
+    timeoutTimerId = window.setTimeout(() => {
+      timeoutTimerId = null;
+      if (editor.tick_timeouts(performance.now())) {
+        flushPostDispatch();
+        scheduleRender();
+      }
+    }, CHORD_TIMEOUT_MS + 16);
+  };
+
   const syncLayout = (): void => {
     if (activeViewKind === 'dom-touch') {
       domTouchView.syncLayout(editor, false);
@@ -362,6 +412,7 @@ async function bootstrap(): Promise<void> {
       return;
     }
     view.measureAndResizeCanvas(editor, DEFAULT_FONT_SIZE_CSS, DEFAULT_LINE_HEIGHT);
+    metricsCache.refresh();
     renderNow();
   };
 
@@ -374,6 +425,7 @@ async function bootstrap(): Promise<void> {
       domTouchView.detach();
       canvas.hidden = false;
       view.measureAndResizeCanvas(editor, DEFAULT_FONT_SIZE_CSS, DEFAULT_LINE_HEIGHT);
+      metricsCache.refresh();
       view.render(editor);
     }
     updateToolbar();
@@ -475,6 +527,16 @@ async function bootstrap(): Promise<void> {
     return batch;
   };
 
+  const flushPostDispatch = (): void => {
+    if (!editor.is_read_only()) {
+      void drainWalOps(false);
+    }
+    void pumpOutboundRequests();
+    renderOverlay();
+    scheduleIdleSyntax();
+    updateToolbar();
+  };
+
   const showRecoveryBanner = (report: WalReplayReport): void => {
     if (report.restored_uris.length === 0) {
       recoveryActive = false;
@@ -503,11 +565,26 @@ async function bootstrap(): Promise<void> {
             client.sendRawEnvelope(req);
             continue;
           }
-          const resp = await client.sendEnvelope(req);
+          let resp: SystemResponseEnvelope;
+          try {
+            resp = await client.sendEnvelope(req);
+          } catch (err) {
+            resp = {
+              jsonrpc: '2.0',
+              id: req.id,
+              kind: 'error',
+              result: {
+                code: 'io_error',
+                message: err instanceof Error ? err.message : 'request failed',
+                retryable: true,
+              },
+            };
+          }
           const changed = editor.handle_system_response_json(JSON.stringify(resp));
           await drainWalOps(true);
           if (changed) {
             syncLayout();
+            scheduleIdleSyntax();
           }
           renderOverlay();
           syncConflictUi();
@@ -574,19 +651,21 @@ async function bootstrap(): Promise<void> {
   });
 
   const resolveDefaultTargetUri = async (): Promise<string | null> => {
-    if (resolvedTargetUri) return resolvedTargetUri;
-    if (!client.isConnected()) return null;
+    if (!client.isConnected()) return resolvedTargetUri;
     const healthResp = await fetch('/health');
-    if (!healthResp.ok) return null;
-    const health = (await healthResp.json()) as HealthPayload;
-    const rootUri = toFileUri(health.workspace_root);
-    const listed = await client.list(rootUri, false);
-    const firstFile = listed.entries.find((e) => !e.is_dir);
-    if (firstFile) {
-      resolvedTargetUri = firstFile.uri;
-      return resolvedTargetUri;
+    if (healthResp.ok) {
+      const health = (await healthResp.json()) as HealthPayload;
+      const rootUri = toFileUri(health.workspace_root);
+      editor.set_workspace_root(rootUri);
+      if (resolvedTargetUri) return resolvedTargetUri;
+      const listed = await client.list(rootUri, false);
+      const firstFile = listed.entries.find((e) => !e.is_dir);
+      if (firstFile) {
+        resolvedTargetUri = firstFile.uri;
+        return resolvedTargetUri;
+      }
     }
-    return null;
+    return resolvedTargetUri;
   };
 
   const performTakeOver = async (): Promise<boolean> => {
@@ -749,6 +828,18 @@ async function bootstrap(): Promise<void> {
     isConnected: () => client.isConnected(),
     isWatching: () => watchingActive,
     activeUri: () => editor.active_uri() ?? null,
+    activeMode: () => editor.active_mode(),
+    activeViewId: () => {
+      const id = editor.active_view_id();
+      return id !== undefined ? Number(id) : null;
+    },
+    viewCount: () => editor.view_count(),
+    viewScrollLine: (viewId: number) => editor.view_scroll_line(BigInt(viewId)) ?? null,
+    viewCursorByte: (viewId: number) => editor.view_cursor_byte(BigInt(viewId)) ?? null,
+    layerCount: () => editor.layer_count(),
+    statusLineText: () => editor.status_line_text(),
+    statusMessage: () => editor.status_message() ?? null,
+    overlayJson: () => editor.active_overlay_json() ?? null,
     isDirty: () => editor.is_dirty(),
     isReadOnly: () => editor.is_read_only(),
     walBackend: () => walClient.getBackendKind(),
@@ -759,6 +850,7 @@ async function bootstrap(): Promise<void> {
     cursorByte: () => editor.cursor_byte() ?? null,
     cols: () => editor.cols(),
     rows: () => editor.rows(),
+    gutterCols: () => editor.gutter_cols(),
     cellWidth: () => editor.cell_width(),
     cellHeight: () => editor.cell_height(),
     bgCount: () => editor.bg_count(),
@@ -788,20 +880,33 @@ async function bootstrap(): Promise<void> {
       const raw = editor.active_overlay_json();
       return raw ? (JSON.parse(raw) as OverlaySpecDto) : null;
     },
-    statusMessage: () => editor.status_message() ?? null,
     dispatchCommand: (name: string, args: string[] = []) => {
       const changed = editor.apply_edit_intent(
         JSON.stringify({ Command: { name, args } }),
       );
-      void pumpOutboundRequests();
-      renderOverlay();
+      flushPostDispatch();
       if (changed) {
-        if (!editor.is_read_only()) {
-          void drainWalOps(false);
-        }
         scheduleRender();
       }
       return changed;
+    },
+    setDecorationsJson: (uri: string, decorationsJson: string) => {
+      editor.set_decorations_json(uri, decorationsJson);
+      renderNow();
+    },
+    hitTestJson: (xPx: number, yPx: number) => editor.hit_test_json(xPx, yPx) ?? null,
+    sampleVisibleGlyphColors: () => {
+      const len = editor.glyph_len();
+      if (len === 0) return [];
+      const data = new Float32Array(wasmOut.memory.buffer, editor.glyph_ptr(), len);
+      const colors = new Set<string>();
+      for (let i = 0; i < data.length; i += 12) {
+        const r = Math.round(data[i + 8] * 255);
+        const g = Math.round(data[i + 9] * 255);
+        const b = Math.round(data[i + 10] * 255);
+        colors.add(`#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`);
+      }
+      return Array.from(colors);
     },
     save: saveActiveDocument,
     flushWal: async () => {
@@ -840,24 +945,58 @@ async function bootstrap(): Promise<void> {
     updateToolbar();
   });
 
-  canvas.addEventListener('keydown', (ev) => {
-    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === 's') {
-      ev.preventDefault();
-      void saveActiveDocument();
-      return;
-    }
-    const intent = encodeKeyboardEventToIntent(ev);
-    if (!intent) return;
-    ev.preventDefault();
-    const changed = editor.apply_edit_intent(JSON.stringify(intent));
-    void pumpOutboundRequests();
-    renderOverlay();
-    if (changed) {
-      if (!editor.is_read_only()) {
-        void drainWalOps(false);
+  const keyboard = new KeyboardController({
+    target: canvas,
+    onKeyChord: (intent, nowMs) => {
+      if (editor.apply_key_chord(JSON.stringify(intent), nowMs)) {
+        flushPostDispatch();
+        scheduleTimeoutTick();
+        scheduleRender();
+      } else {
+        void pumpOutboundRequests();
       }
-      scheduleRender();
-    }
+    },
+    onTextCommit: (intent, nowMs) => {
+      if (editor.apply_text_intent(JSON.stringify(intent), nowMs)) {
+        flushPostDispatch();
+        scheduleRender();
+      }
+    },
+    onSave: () => {
+      void saveActiveDocument();
+    },
+    onCopy: () => editor.copy_selection_text() ?? null,
+    onPasteText: (text, nowMs) => {
+      if (editor.paste_clipboard_text(text, nowMs)) {
+        flushPostDispatch();
+        scheduleRender();
+      }
+    },
+  });
+
+  const mouse = new MouseController({
+    canvas,
+    metricsCache,
+    onPointerDown: (xPx, yPx, button, shift, ctrl, alt) => {
+      if (editor.pointer_down(xPx, yPx, button, shift, ctrl, alt)) {
+        scheduleRender();
+      }
+    },
+    onPointerMove: (xPx, yPx) => {
+      if (editor.pointer_move(xPx, yPx)) {
+        scheduleRender();
+      }
+    },
+    onPointerUp: (xPx, yPx) => {
+      if (editor.pointer_up(xPx, yPx)) {
+        scheduleRender();
+      }
+    },
+    onWheel: (xPx, yPx, deltaRows, deltaCols) => {
+      if (editor.wheel_scroll(xPx, yPx, deltaRows, deltaCols)) {
+        scheduleRender();
+      }
+    },
   });
 
   const resizeObserver = new ResizeObserver(() => {
@@ -868,6 +1007,8 @@ async function bootstrap(): Promise<void> {
   window.addEventListener('resize', syncLayout);
   window.addEventListener('pagehide', (ev) => {
     if (!ev.persisted) {
+      keyboard.dispose();
+      mouse.dispose();
       void sessionLock.dispose();
     }
   });
@@ -884,6 +1025,7 @@ async function bootstrap(): Promise<void> {
       if (healthResp.ok) {
         const health = (await healthResp.json()) as HealthPayload;
         const rootUri = toFileUri(health.workspace_root);
+        editor.set_workspace_root(rootUri);
         await client.watch(rootUri, true);
         watchingActive = true;
       }
@@ -894,6 +1036,7 @@ async function bootstrap(): Promise<void> {
             editor.has_open_buffer(targetUri) && editor.is_buffer_dirty(targetUri);
           if (!alreadyRestoredDirty) {
             await openFile(targetUri);
+            scheduleIdleSyntax();
           }
         }
       }

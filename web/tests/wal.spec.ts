@@ -292,10 +292,12 @@ test('OPFS WAL persists unsaved edits across reload and clears on write_cas save
     expect(initialBaseRev).toBeTruthy();
 
     // Make unsaved edits without saving, then undo/redo and verify pagehide + reload recovery without manual flushWal()
-    await page.locator('#editor-canvas').click();
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await page.keyboard.press('i');
     await page.keyboard.press('End');
     await page.keyboard.type(' unsaved_opfs', { delay: 5 });
     await page.keyboard.press('!');
+    await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__slimvim?.activeText().includes('unsaved_opfs!'));
 
     // Undo "!" (Ctrl+Z) -> should restore " unsaved_opfs" AND keep "!" redoable across reload
@@ -357,7 +359,9 @@ test('OPFS WAL persists unsaved edits across reload and clears on write_cas save
 
     // Verify Discard recovery clears WAL and restores disk contents
     await page.locator('#editor-canvas').click();
+    await page.keyboard.press('i');
     await page.keyboard.type('discard_me', { delay: 5 });
+    await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__slimvim?.activeText().includes('discard_me'));
     await page.evaluate(() => window.__slimvim!.flushWal());
     await page.reload();
@@ -398,9 +402,11 @@ test('IndexedDB WAL fallback persists edits across reload and clears on write_ca
     expect(await page.evaluate(() => window.__slimvim!.walBackend())).toBe('indexeddb');
     const initialBaseRev = await page.evaluate(() => window.__slimvim!.baseRevisionJson());
 
-    await page.locator('#editor-canvas').click();
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await page.keyboard.press('i');
     await page.keyboard.press('End');
     await page.keyboard.type(' + idb_edit', { delay: 5 });
+    await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__slimvim?.activeText().includes('idb_edit'));
     await page.evaluate(() => window.__slimvim!.flushWal());
 
@@ -478,9 +484,11 @@ test('two-tab navigator.locks opens Tab 2 read-only and Take Over transfers lock
     expect(await tab1.evaluate(() => window.__slimvim!.isReadOnly())).toBe(false);
 
     // Tab 1 makes an unsaved edit
-    await tab1.locator('#editor-canvas').click();
+    await tab1.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await tab1.keyboard.press('i');
     await tab1.keyboard.press('End');
     await tab1.keyboard.type(' tab1', { delay: 5 });
+    await tab1.keyboard.press('Escape');
     await tab1.waitForFunction(() => window.__slimvim?.activeText().includes('tab1'));
     await tab1.evaluate(() => window.__slimvim!.flushWal());
 
@@ -497,7 +505,7 @@ test('two-tab navigator.locks opens Tab 2 read-only and Take Over transfers lock
     expect(await tab2.evaluate(() => window.__slimvim!.activeText())).toContain('tab1');
 
     // Cursor navigation on dirty read-only Tab 2 must succeed without WAL errors or unhandled rejections
-    await tab2.locator('#editor-canvas').click();
+    await tab2.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
     await tab2.keyboard.press('Home');
     await tab2.waitForFunction(() => window.__slimvim?.cursorCol() !== null);
     const colAtHome = await tab2.evaluate(() => window.__slimvim!.cursorCol()!);
@@ -519,7 +527,8 @@ test('two-tab navigator.locks opens Tab 2 read-only and Take Over transfers lock
     await expect(tab1.locator('#readonly-banner')).toBeVisible();
 
     // Cursor navigation + edit attempt in demoted dirty Tab 1 must emit zero WAL errors
-    await tab1.locator('#editor-canvas').click();
+    await tab1.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await tab1.keyboard.press('End');
     const tab1ColBefore = await tab1.evaluate(() => window.__slimvim!.cursorCol()!);
     await tab1.keyboard.press('Home');
     await tab1.waitForFunction((c) => (window.__slimvim?.cursorCol() ?? c) < c, tab1ColBefore);
@@ -529,9 +538,11 @@ test('two-tab navigator.locks opens Tab 2 read-only and Take Over transfers lock
     // Tab 2 now owns WAL and can edit and save
     expect(await tab2.evaluate(() => window.__slimvim!.activeText())).toContain('tab1');
     expect(await tab2.evaluate(() => window.__slimvim!.isDirty())).toBe(true);
-    await tab2.locator('#editor-canvas').click();
+    await tab2.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await tab2.keyboard.press('i');
     await tab2.keyboard.press('End');
     await tab2.keyboard.type(' + tab2', { delay: 5 });
+    await tab2.keyboard.press('Escape');
     await tab2.waitForFunction(() => window.__slimvim?.activeText().includes('tab1 + tab2'));
 
     // Reverse Take Over: Tab 1 reclaims ownership and sees Tab 2's latest WAL edits, then saves
@@ -701,8 +712,10 @@ test('startup WAL recovery preserves focus on non-default buffer (mem://scratch)
     await page.waitForFunction(() => Boolean(window.__slimvim?.isReady()));
     expect(await page.evaluate(() => window.__slimvim!.activeUri())).toBe('mem://scratch');
 
-    await page.locator('#editor-canvas').click();
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await page.keyboard.press('i');
     await page.keyboard.type('unsaved scratch note', { delay: 5 });
+    await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__slimvim?.activeText().includes('unsaved scratch note'));
     await page.evaluate(() => window.__slimvim!.flushWal());
 
@@ -772,9 +785,10 @@ test('beforeunload / persisted pagehide keep editor writable and WAL consistent;
     await page.waitForTimeout(50);
 
     expect(await page.evaluate(() => window.__slimvim!.isReadOnly())).toBe(false);
-    await page.locator('#editor-canvas').click();
-    await page.keyboard.press('End');
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await page.keyboard.press('A');
     await page.keyboard.type(' + persisted_ok', { delay: 5 });
+    await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__slimvim?.activeText().includes('persisted_ok'));
     // Must flush to WAL without "WAL writer is read-only" error
     await page.evaluate(() => window.__slimvim!.flushWal());
@@ -833,9 +847,10 @@ test('concurrent takeOver() across two read-only tabs resolves cleanly without d
       return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.startsWith('file://'));
     });
 
-    await tab1.locator('#editor-canvas').click();
-    await tab1.keyboard.press('End');
+    await tab1.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await tab1.keyboard.press('A');
     await tab1.keyboard.type(' + edit1', { delay: 5 });
+    await tab1.keyboard.press('Escape');
     await tab1.waitForFunction(() => window.__slimvim?.activeText().includes('edit1'));
     await tab1.evaluate(() => window.__slimvim!.flushWal());
 

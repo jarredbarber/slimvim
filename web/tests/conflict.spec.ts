@@ -30,9 +30,10 @@ test('WriteCasConflict opens accessible modal with diff and resolves via Keep Lo
     });
 
     // 1. Edit locally first, then modify disk externally, then save -> WriteCasConflict opens modal
-    await page.locator('#editor-canvas').click();
-    await page.keyboard.press('End');
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await page.keyboard.press('A');
     await page.keyboard.type(' local-a', { delay: 5 });
+    await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__slimvim?.activeText().includes('alpha local-a'));
     await page.evaluate(() => window.__slimvim!.flushWal());
     fs.writeFileSync(daemon.targetFile, 'alpha\nremote line\n', 'utf8');
@@ -60,9 +61,11 @@ test('WriteCasConflict opens accessible modal with diff and resolves via Keep Lo
     expect(await page.evaluate(() => window.__slimvim!.activeText())).toBe('alpha local-a\nbeta\n');
 
     // 2. Second conflict -> Adopt Remote
-    await page.locator('#editor-canvas').click();
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
     await page.keyboard.press('Home');
+    await page.keyboard.press('i');
     await page.keyboard.type('edit2-', { delay: 5 });
+    await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__slimvim?.activeText().startsWith('edit2-'));
     await page.evaluate(() => window.__slimvim!.flushWal());
     fs.writeFileSync(daemon.targetFile, 'disk-v2\nbeta\n', 'utf8');
@@ -82,9 +85,11 @@ test('WriteCasConflict opens accessible modal with diff and resolves via Keep Lo
     expect(await page.evaluate(() => window.__slimvim!.activeText())).toBe('disk-v2\nbeta\n');
 
     // 3. Third conflict -> Save As (outside-root rejection, then valid destination)
-    await page.locator('#editor-canvas').click();
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
     await page.keyboard.press('Home');
+    await page.keyboard.press('i');
     await page.keyboard.type('saveas-', { delay: 5 });
+    await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__slimvim?.activeText().startsWith('saveas-'));
     await page.evaluate(() => window.__slimvim!.flushWal());
     fs.writeFileSync(daemon.targetFile, 'disk-v3\nbeta\n', 'utf8');
@@ -143,9 +148,11 @@ test('WatchEvent auto-reloads clean buffer, flags dirty buffer without overwrite
     await expect(page.locator('#external-banner')).toBeHidden();
 
     // 2. Dirty buffer preserves local edits and displays external-modification banner
-    await page.locator('#editor-canvas').click();
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
     await page.keyboard.press('Home');
+    await page.keyboard.press('i');
     await page.keyboard.type('unsaved-', { delay: 5 });
+    await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__slimvim?.isDirty() === true);
 
     fs.writeFileSync(daemon.targetFile, 'disk-v3-while-dirty\n', 'utf8');

@@ -1,23 +1,30 @@
+use ropey::Rope;
 use serde::Serialize;
 use slimvim_core::wal::{
     WalError, WalRecord, WalReplayReport, WalSnapshot, WalTxEntry, WalTxKind, encode_wal_frame,
     replay_wal_bytes as core_replay_wal_bytes,
 };
 use slimvim_core::{
-    Buffer, BufferId, BufferRevision, CoreError, DeleteDirection, EditIntent, EditOrigin, KeyCode,
-    Selection, SelectionSet, TextIntent, Transaction, TransactionReceipt, ViewId, Workspace,
-    clamp_byte_to_char_boundary, diff_utf8_strings, line_content_col_utf16_to_utf8_byte,
-    next_char_byte, prev_char_byte, rope_line_content_byte_len,
+    Buffer, BufferId, BufferRevision, CoreError, Decoration, DeleteDirection, EditIntent,
+    EditOrigin, KeyChord, KeyCode, Selection, SelectionSet, TextIntent, Transaction, ViewId,
+    Workspace, clamp_byte_to_char_boundary, diff_utf8_strings,
+    line_content_col_utf16_to_utf8_byte, next_char_byte, prev_char_byte,
+    rope_line_content_byte_len,
 };
 use slimvim_plugins::{
-    ConflictHandle, ConflictPlugin, FocusTarget, HostBootstrap, HostError, LspClientPlugin,
-    PluginDispatch, ResolvedTheme,
+    ClipboardPlugin, CommittedWalTx, ConflictHandle, ConflictPlugin, DispatchReport, FocusTarget,
+    HostBootstrap, HostError, LspClientPlugin, ModeTouchPlugin, ModeVimPlugin, OverlaySpec,
+    PickerPlugin, PluginDispatch, ResolvedTheme,
 };
-use slimvim_protocol::{BaseRevision, SystemResponse, SystemResponseEnvelope, ThemeTokens, Uri, UriError};
+use slimvim_protocol::{
+    BaseRevision, ConfigFile, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope,
+    ThemeTokens, Uri, UriError,
+};
 use slimvim_render::RenderError;
 use slimvim_render::atlas::GlyphAtlas;
 use slimvim_render::frame::{
-    GLYPH_STRIDE_FLOATS, QUAD_STRIDE_FLOATS, RenderFrame, cursor_line_and_display_col,
+    FrameContext, GLYPH_STRIDE_FLOATS, HitTarget, QUAD_STRIDE_FLOATS, RenderClipRect, RenderFrame,
+    RenderLayer, compute_split_layout, cursor_line_and_display_col,
 };
 use slimvim_render::primitives::PRIMITIVE_STRIDE_FLOATS;
 use std::collections::{BTreeSet, VecDeque};
@@ -91,13 +98,24 @@ pub struct DomTouchSnapshot {
     pub selections: Vec<DomTouchSelectionUtf16>,
 }
 
+struct PreBufferWalState {
+    buffer_id: BufferId,
+    uri: Uri,
+    was_dirty: bool,
+    base_revision: Option<BaseRevision>,
+    language_id: Option<String>,
+    base_buffer_revision: BufferRevision,
+    base_rope: Option<Rope>,
+    selections: SelectionSet,
+    viewport: slimvim_core::Viewport,
+}
+
 /// Pure-Rust synchronous editor engine combining `HostBootstrap`, `GlyphAtlas`, and `RenderFrame`.
 pub struct EditorEngine {
     host: HostBootstrap,
     conflict: ConflictHandle,
     atlas: GlyphAtlas,
     frame: RenderFrame,
-    theme: ThemeTokens,
     width_px: u32,
     height_px: u32,
     touch_viewport_rows: Option<usize>,
@@ -105,6 +123,10 @@ pub struct EditorEngine {
     next_wal_seq: u64,
     pending_wal_ops: VecDeque<PendingWalOp>,
     last_wal_frame: Vec<u8>,
+    pointer_drag_view: Option<ViewId>,
+    pointer_anchor_byte: Option<usize>,
+    syntax_step_limit: Option<usize>,
+    synthetic_clock_ms: u64,
 }
 
 impl EditorEngine {
@@ -121,12 +143,16 @@ impl EditorEngine {
         let conflict = conflict_plugin.handle();
         host.register_plugin(Box::new(conflict_plugin), 0)?;
         host.register_plugin(Box::new(LspClientPlugin::new()), 0)?;
+        host.register_plugin(Box::new(PickerPlugin::new()), 0)?;
+        host.register_plugin(Box::new(ModeTouchPlugin::new()), 10)?;
+        let _ = host.set_plugin_enabled("mode_touch", false, 0);
+        host.register_plugin(Box::new(ModeVimPlugin::new()), 20)?;
+        host.register_plugin(Box::new(ClipboardPlugin::new()), 30)?;
         let mut engine = Self {
             host,
             conflict,
             atlas,
             frame: RenderFrame::default(),
-            theme: ThemeTokens::default(),
             width_px: 800,
             height_px: 600,
             touch_viewport_rows: None,
@@ -134,6 +160,10 @@ impl EditorEngine {
             next_wal_seq: 1,
             pending_wal_ops: VecDeque::new(),
             last_wal_frame: Vec::new(),
+            pointer_drag_view: None,
+            pointer_anchor_byte: None,
+            syntax_step_limit: None,
+            synthetic_clock_ms: 1,
         };
         engine.rebuild_frame();
         Ok(engine)
@@ -149,10 +179,29 @@ impl EditorEngine {
         &mut self.host
     }
 
+    pub fn set_syntax_step_limit(&mut self, limit: Option<usize>) {
+        self.syntax_step_limit = limit;
+    }
+
+    pub fn set_workspace_root(&mut self, root_uri: &str) -> Result<(), EngineError> {
+        let mut cfg = self.host.config().clone();
+        cfg.plugin_settings.insert(
+            "mode_vim".to_owned(),
+            serde_json::json!({ "workspace_root": root_uri }),
+        );
+        cfg.plugin_settings.insert(
+            "picker".to_owned(),
+            serde_json::json!({ "root_uri": root_uri }),
+        );
+        let now_ms = self.next_clock_ms();
+        self.host.apply_config(cfg, now_ms)?;
+        Ok(())
+    }
+
     pub fn set_metrics(&mut self, font_size_css: f32, line_height: f32, dpr: f32) -> bool {
         let changed = self.atlas.set_metrics(font_size_css, line_height, dpr);
         if changed {
-            self.sync_active_viewport_dimensions();
+            self.sync_all_viewport_dimensions();
             if let Some(view_id) = self.host.workspace().active_view_id() {
                 self.ensure_cursor_visible(view_id);
             }
@@ -167,7 +216,7 @@ impl EditorEngine {
         if self.width_px != w || self.height_px != h {
             self.width_px = w;
             self.height_px = h;
-            self.sync_active_viewport_dimensions();
+            self.sync_all_viewport_dimensions();
             if let Some(view_id) = self.host.workspace().active_view_id() {
                 self.ensure_cursor_visible(view_id);
             }
@@ -190,9 +239,19 @@ impl EditorEngine {
             let _ = language_id;
             None
         };
-        self.host
-            .open_buffer(uri, text, base_revision, lang, 0)?;
-        self.sync_active_viewport_dimensions();
+        let now_ms = self.next_clock_ms();
+        let (buf_id, _) = self.host.open_buffer(uri, text, base_revision, lang, now_ms)?;
+        if let Some(limit) = self.syntax_step_limit
+            && let Some(buf) = self.host.workspace_mut().buffer_mut(buf_id)
+        {
+            *buf = std::mem::replace(buf, Buffer::new(buf_id, buf.uri().clone(), ""))
+                .with_syntax_step_limit(Some(limit));
+        }
+        if self.touch_viewport_rows.is_none() && self.host.active_mode() != "normal" {
+            let esc_ms = self.next_clock_ms();
+            let _ = self.host.dispatch_command("vim.escape", &[], esc_ms);
+        }
+        self.sync_all_viewport_dimensions();
         self.rebuild_frame();
         Ok(())
     }
@@ -218,6 +277,11 @@ impl EditorEngine {
             &[uri.as_str().to_owned()],
             0,
         );
+        self.host.sync_focus_to_active_view();
+        if self.touch_viewport_rows.is_none() && self.host.active_mode() != "normal" {
+            let now_ms = self.next_clock_ms();
+            let _ = self.host.dispatch_command("vim.escape", &[], now_ms);
+        }
         if !self.read_only {
             self.pending_wal_ops.push_back(PendingWalOp {
                 meta: WalOpMeta {
@@ -227,13 +291,14 @@ impl EditorEngine {
                 frame_bytes: Vec::new(),
             });
         }
-        self.sync_active_viewport_dimensions();
+        self.sync_all_viewport_dimensions();
         self.rebuild_frame();
         Ok(())
     }
 
     pub fn set_read_only(&mut self, read_only: bool) {
         self.read_only = read_only;
+        self.rebuild_frame();
     }
 
     #[must_use]
@@ -273,12 +338,13 @@ impl EditorEngine {
 
     pub fn replay_wal_bytes(&mut self, bytes: &[u8]) -> Result<WalReplayReport, EngineError> {
         let report = core_replay_wal_bytes(self.host.workspace_mut(), bytes)?;
+        self.host.sync_focus_to_active_view();
         self.next_wal_seq = self
             .next_wal_seq
             .max((report.applied_tx_count as u64).saturating_add(1));
         self.pending_wal_ops.clear();
         self.last_wal_frame.clear();
-        self.sync_active_viewport_dimensions();
+        self.sync_all_viewport_dimensions();
         if let Some(view_id) = self.host.workspace().active_view_id() {
             self.ensure_cursor_visible(view_id);
         }
@@ -305,11 +371,6 @@ impl EditorEngine {
     }
 
     #[must_use]
-    pub fn status_message(&self) -> Option<String> {
-        self.host.status_message().map(str::to_owned)
-    }
-
-    #[must_use]
     pub fn cursor_byte(&self) -> Option<usize> {
         let view = self.host.workspace().active_view()?;
         let buf = self.host.workspace().buffer(view.buffer_id)?;
@@ -317,35 +378,78 @@ impl EditorEngine {
     }
 
     pub fn set_theme_json(&mut self, theme_json: &str) -> Result<(), EngineError> {
-        self.theme = serde_json::from_str(theme_json)?;
+        let tokens: ThemeTokens = serde_json::from_str(theme_json)?;
+        let mut cfg = self.host.config().clone();
+        cfg.theme = tokens;
+        let now_ms = self.next_clock_ms();
+        self.host.apply_config(cfg, now_ms)?;
+        self.rebuild_frame();
+        Ok(())
+    }
+
+    pub fn set_config_json(&mut self, config_json: &str) -> Result<(), EngineError> {
+        let cfg: ConfigFile = serde_json::from_str(config_json)?;
+        let now_ms = self.next_clock_ms();
+        self.host.apply_config(cfg, now_ms)?;
+        self.rebuild_frame();
+        Ok(())
+    }
+
+    pub fn set_decorations_json(
+        &mut self,
+        uri_str: &str,
+        decorations_json: &str,
+    ) -> Result<(), EngineError> {
+        let uri = Uri::parse(uri_str)?;
+        let Some(buf_id) = self.host.workspace().buffer_id_for_uri(&uri) else {
+            return Err(EngineError::NoActiveDocument);
+        };
+        let decos: Vec<Decoration> = serde_json::from_str(decorations_json)?;
+        let mut builder = Transaction::builder(buf_id)
+            .origin(EditOrigin::System)
+            .record_undo(false)
+            .decoration_op(slimvim_core::DecorationOp::ClearAll);
+        for d in decos {
+            builder = builder.add_decoration(d);
+        }
+        self.host
+            .workspace_mut()
+            .apply_transaction(builder.build())?;
         self.rebuild_frame();
         Ok(())
     }
 
     pub fn handle_system_response_json(&mut self, envelope_json: &str) -> Result<bool, EngineError> {
         let envelope: SystemResponseEnvelope = serde_json::from_str(envelope_json)?;
-        let mut theme_updated = false;
-        if let SystemResponse::Config(ref cfg) = envelope.response {
-            self.theme = cfg.theme.clone();
-            theme_updated = true;
-        }
+        let theme_updated = matches!(envelope.response, SystemResponse::Config(_));
+        let now_ms = self.next_clock_ms();
+        let pre_states = self.capture_pre_wal_states();
         let prev_uri = self.active_uri();
         let prev_snapshot = self.conflict.snapshot();
         let prev_overlay = self.host.active_overlay().cloned();
-        let report = self.host.handle_system_response(envelope, 0)?;
+        let prev_status = self.host.status_message().map(str::to_owned);
+
+        let report = self.host.handle_system_response(envelope, now_ms)?;
         self.drain_conflict_wal_clears();
+        self.record_wal_for_report(&pre_states, &report)?;
+
         let next_uri = self.active_uri();
         let next_snapshot = self.conflict.snapshot();
-        let overlay_changed = prev_overlay.as_ref() != self.host.active_overlay();
+        let overlay_changed = self.host.active_overlay() != prev_overlay.as_ref();
+        let status_changed = self.host.status_message() != prev_status.as_deref();
         let workspace_changed = !report.transactions.is_empty() || prev_uri != next_uri;
-        if workspace_changed || theme_updated || overlay_changed {
-            self.sync_active_viewport_dimensions();
-            if let Some(view_id) = self.host.workspace().active_view_id() {
+        if workspace_changed || theme_updated || overlay_changed || status_changed {
+            self.sync_all_viewport_dimensions();
+            if workspace_changed && let Some(view_id) = self.host.workspace().active_view_id() {
                 self.ensure_cursor_visible(view_id);
             }
             self.rebuild_frame();
         }
-        Ok(workspace_changed || theme_updated || overlay_changed || prev_snapshot != next_snapshot)
+        Ok(workspace_changed
+            || theme_updated
+            || prev_snapshot != next_snapshot
+            || overlay_changed
+            || status_changed)
     }
 
     pub fn take_outbound_requests_json(&mut self) -> Result<String, EngineError> {
@@ -358,23 +462,8 @@ impl EditorEngine {
         command: &str,
         args: &[String],
     ) -> Result<bool, EngineError> {
-        let prev_uri = self.active_uri();
-        let prev_snapshot = self.conflict.snapshot();
-        let report = self.host.dispatch_command(command, args, 0)?;
-        self.drain_conflict_wal_clears();
-        let next_uri = self.active_uri();
-        let next_snapshot = self.conflict.snapshot();
-        let workspace_changed = !report.transactions.is_empty() || prev_uri != next_uri;
-        if workspace_changed {
-            self.sync_active_viewport_dimensions();
-            if let Some(view_id) = self.host.workspace().active_view_id() {
-                self.ensure_cursor_visible(view_id);
-            }
-            self.rebuild_frame();
-        }
-        Ok(report.dispatch != PluginDispatch::Pass
-            || workspace_changed
-            || prev_snapshot != next_snapshot)
+        let now_ms = self.next_clock_ms();
+        self.dispatch_command_internal(command, args, now_ms, true)
     }
 
     pub fn conflict_snapshot_json(&self) -> Result<String, EngineError> {
@@ -399,133 +488,229 @@ impl EditorEngine {
 
     pub fn apply_edit_intent_json(&mut self, intent_json: &str) -> Result<bool, EngineError> {
         let intent: EditIntent = serde_json::from_str(intent_json)?;
-        self.apply_edit_intent(intent)
+        let now_ms = self.next_clock_ms();
+        self.apply_edit_intent_at(intent, now_ms)
+    }
+
+    pub fn apply_key_chord_json(
+        &mut self,
+        chord_or_intent_json: &str,
+        now_ms: f64,
+    ) -> Result<bool, EngineError> {
+        let intent: EditIntent = match serde_json::from_str::<EditIntent>(chord_or_intent_json) {
+            Ok(i) => i,
+            Err(_) => EditIntent::KeyChord(serde_json::from_str::<KeyChord>(chord_or_intent_json)?),
+        };
+        self.apply_edit_intent_at(intent, clamp_now_ms(now_ms))
+    }
+
+    pub fn apply_text_intent_json(
+        &mut self,
+        intent_json: &str,
+        now_ms: f64,
+    ) -> Result<bool, EngineError> {
+        let intent: EditIntent = match serde_json::from_str::<EditIntent>(intent_json) {
+            Ok(i) => i,
+            Err(_) => EditIntent::Text(serde_json::from_str::<TextIntent>(intent_json)?),
+        };
+        self.apply_edit_intent_at(intent, clamp_now_ms(now_ms))
+    }
+
+    pub fn dispatch_command(
+        &mut self,
+        name: &str,
+        args: &[String],
+        now_ms: f64,
+    ) -> Result<bool, EngineError> {
+        let ts = clamp_now_ms(now_ms);
+        if self.read_only && is_command_mutating(name) {
+            return Ok(false);
+        }
+        self.dispatch_command_internal(name, args, ts, false)
+    }
+
+    fn dispatch_command_internal(
+        &mut self,
+        name: &str,
+        args: &[String],
+        ts: u64,
+        track_conflict_snapshot: bool,
+    ) -> Result<bool, EngineError> {
+        let pre_states = self.capture_pre_wal_states();
+        let prev_uri = self.active_uri();
+        let prev_snapshot = track_conflict_snapshot.then(|| self.conflict.snapshot());
+        let report = self.host.dispatch_command(name, args, ts)?;
+        self.drain_conflict_wal_clears();
+        let next_uri = self.active_uri();
+        let snapshot_changed = prev_snapshot
+            .as_ref()
+            .is_some_and(|prev| prev != &self.conflict.snapshot());
+        let workspace_changed = !report.transactions.is_empty() || prev_uri != next_uri;
+        self.finalize_host_dispatch(pre_states, &report, true)?;
+        Ok(report.dispatch != PluginDispatch::Pass || workspace_changed || snapshot_changed)
+    }
+
+    pub fn tick_timeouts(&mut self, now_ms: f64) -> Result<bool, EngineError> {
+        let ts = clamp_now_ms(now_ms);
+        let pre_states = self.capture_pre_wal_states();
+        let report = self.host.tick_timeouts_with_report(ts)?;
+        if report.timed_out.is_none() && report.wal_txs.is_empty() && report.transactions.is_empty()
+        {
+            return Ok(false);
+        }
+        self.finalize_host_dispatch(pre_states, &report, true)
+    }
+
+    pub fn tick_idle_syntax(&mut self, max_steps: Option<usize>) -> Result<bool, EngineError> {
+        let ids = self.host.workspace().buffer_ids();
+        let mut progressed = false;
+        for buf_id in ids {
+            let needs_resume = self
+                .host
+                .workspace()
+                .buffer(buf_id)
+                .and_then(Buffer::syntax)
+                .is_some_and(|s| !s.is_parse_complete());
+            if !needs_resume {
+                continue;
+            }
+            if let Some(buf) = self.host.workspace_mut().buffer_mut(buf_id)
+                && buf.resume_syntax_parse(max_steps)?.is_some()
+            {
+                progressed = true;
+            }
+        }
+        if progressed {
+            self.rebuild_frame();
+        }
+        Ok(progressed)
+    }
+
+    pub fn drain_system_requests(&mut self) -> Vec<SystemRequestEnvelope> {
+        self.host.drain_system_requests()
     }
 
     pub fn apply_edit_intent(&mut self, intent: EditIntent) -> Result<bool, EngineError> {
-        if self.read_only && intent_mutates_buffer(&intent) {
+        let now_ms = self.next_clock_ms();
+        self.apply_edit_intent_at(intent, now_ms)
+    }
+
+    pub fn apply_edit_intent_at(
+        &mut self,
+        intent: EditIntent,
+        now_ms: u64,
+    ) -> Result<bool, EngineError> {
+        if self.read_only && self.intent_blocked_in_readonly(&intent) {
             return Ok(false);
         }
 
-        let overlay_focused = matches!(
-            self.host.focus_target(),
-            FocusTarget::Overlay(_) | FocusTarget::CommandLine
+        if let EditIntent::Text(TextIntent::SetSelections {
+            selections,
+            primary_index,
+        }) = &intent
+            && let Some(view) = self.host.workspace().active_view()
+            && let Some(buf) = self.host.workspace().buffer(view.buffer_id)
+        {
+            let mut sel_set = SelectionSet::from_vec(selections.clone(), *primary_index);
+            sel_set.clamp_to_buffer(buf);
+            if &sel_set == view.selections() {
+                return Ok(false);
+            }
+        }
+
+        let scroll_to_cursor = !matches!(
+            intent,
+            EditIntent::Text(TextIntent::SetSelections { .. })
         );
-        let should_try_plugins = overlay_focused
-            || matches!(intent, EditIntent::Command { .. })
-            || matches!(
-                intent,
-                EditIntent::KeyChord(ref chord) if chord.modifiers.ctrl || chord.modifiers.alt
-            );
+        let pre_states = self.capture_pre_wal_states();
+        let prev_mode = self.host.active_mode().to_owned();
+        let prev_overlay = self.host.active_overlay().cloned();
+        let prev_view = self.host.workspace().active_view_id();
+        let prev_views_count = self.view_count();
+        let prev_pending_op = self
+            .host
+            .keymap_resolver()
+            .pending_operator()
+            .map(|p| p.operator.clone());
+        let prev_pending_seq_len = self.host.keymap_resolver().pending_sequence().len();
 
-        if should_try_plugins {
-            let report = self.host.dispatch_intent(intent.clone(), 0)?;
-            if report.dispatch != PluginDispatch::Pass {
-                let mut changed = !report.transactions.is_empty();
-                if !report.transactions.is_empty() {
-                    self.sync_active_viewport_dimensions();
-                    if let Some(vid) = self.host.workspace().active_view_id() {
-                        self.ensure_cursor_visible(vid);
-                    }
+        let report = self.host.dispatch_intent(intent.clone(), now_ms)?;
+
+        if report.dispatch == PluginDispatch::Pass {
+            if let Some(fallback) = self.apply_fallback_intent(&intent)? {
+                self.sync_all_viewport_dimensions();
+                if fallback.scroll_to_cursor
+                    && let Some(view_id) = self.host.workspace().active_view_id()
+                {
+                    self.ensure_cursor_visible(view_id);
                 }
-                if overlay_focused || self.host.active_overlay().is_some() {
-                    changed = true;
-                }
+                self.record_wal_for_single_tx(&pre_states, (fallback.buffer_id, fallback.wal_tx))?;
                 self.rebuild_frame();
-                return Ok(changed);
+                return Ok(true);
             }
+            let pending_changed = self
+                .host
+                .keymap_resolver()
+                .pending_operator()
+                .map(|p| p.operator.clone())
+                != prev_pending_op
+                || self.host.keymap_resolver().pending_sequence().len() != prev_pending_seq_len;
+            if pending_changed {
+                self.rebuild_frame();
+                return Ok(true);
+            }
+            return Ok(false);
         }
-        let Some(view_id) = self.host.workspace().active_view_id() else {
-            return Ok(false);
-        };
-        let Some(view) = self.host.workspace().view(view_id) else {
-            return Ok(false);
-        };
-        let buffer_id = view.buffer_id;
 
-        let pre_state = self.capture_pre_wal_state(buffer_id, view_id);
+        let ui_changed = self.host.active_mode() != prev_mode
+            || self.host.active_overlay() != prev_overlay.as_ref()
+            || self.host.workspace().active_view_id() != prev_view
+            || self.view_count() != prev_views_count
+            || self
+                .host
+                .keymap_resolver()
+                .pending_operator()
+                .map(|p| p.operator.clone())
+                != prev_pending_op
+            || self.host.keymap_resolver().pending_sequence().len() != prev_pending_seq_len
+            || !report.transactions.is_empty()
+            || !report.wal_txs.is_empty()
+            || report.timed_out.is_some();
 
-        let tx_outcome = match intent {
-            EditIntent::Text(text_intent) => {
-                self.apply_text_intent(buffer_id, view_id, text_intent)?
-            }
-            EditIntent::KeyChord(chord) => match chord.key {
-                KeyCode::Char('z' | 'Z') if chord.modifiers.ctrl || chord.modifiers.meta => {
-                    if chord.modifiers.shift {
-                        self.apply_redo_with_wal(view_id)?
-                    } else {
-                        self.apply_undo_with_wal(view_id)?
-                    }
-                }
-                KeyCode::Char('y') if chord.modifiers.ctrl => self.apply_redo_with_wal(view_id)?,
-                KeyCode::Char(ch) if !chord.modifiers.ctrl && !chord.modifiers.meta => {
-                    let mut buf = [0u8; 4];
-                    let s = ch.encode_utf8(&mut buf);
-                    self.apply_text_intent(
-                        buffer_id,
-                        view_id,
-                        TextIntent::Insert {
-                            text: s.to_owned(),
-                        },
-                    )?
-                }
-                KeyCode::Enter => self.apply_text_intent(
-                    buffer_id,
-                    view_id,
-                    TextIntent::Insert {
-                        text: "\n".to_owned(),
-                    },
-                )?,
-                KeyCode::Tab => self.apply_text_intent(
-                    buffer_id,
-                    view_id,
-                    TextIntent::Insert {
-                        text: "\t".to_owned(),
-                    },
-                )?,
-                KeyCode::Backspace => self.apply_text_intent(
-                    buffer_id,
-                    view_id,
-                    TextIntent::Delete {
-                        range: None,
-                        direction: DeleteDirection::Backward,
-                    },
-                )?,
-                KeyCode::Delete => self.apply_text_intent(
-                    buffer_id,
-                    view_id,
-                    TextIntent::Delete {
-                        range: None,
-                        direction: DeleteDirection::Forward,
-                    },
-                )?,
-                KeyCode::Left => self.move_cursor(buffer_id, view_id, CursorMove::Left)?,
-                KeyCode::Right => self.move_cursor(buffer_id, view_id, CursorMove::Right)?,
-                KeyCode::Up => self.move_cursor(buffer_id, view_id, CursorMove::Up)?,
-                KeyCode::Down => self.move_cursor(buffer_id, view_id, CursorMove::Down)?,
-                KeyCode::Home => self.move_cursor(buffer_id, view_id, CursorMove::Home)?,
-                KeyCode::End => self.move_cursor(buffer_id, view_id, CursorMove::End)?,
-                KeyCode::PageUp => self.move_cursor(buffer_id, view_id, CursorMove::PageUp)?,
-                KeyCode::PageDown => self.move_cursor(buffer_id, view_id, CursorMove::PageDown)?,
-                _ => IntentOutcome::no_change(),
-            },
-            EditIntent::Command { .. } => IntentOutcome::no_change(),
-        };
+        self.finalize_host_dispatch(pre_states, &report, scroll_to_cursor)?;
+        Ok(ui_changed || report.dispatch != PluginDispatch::Pass)
+    }
 
-        if tx_outcome.changed {
-            self.sync_active_viewport_dimensions();
-            if tx_outcome.scroll_to_cursor {
+    fn finalize_host_dispatch(
+        &mut self,
+        pre_states: Vec<PreBufferWalState>,
+        report: &DispatchReport,
+        scroll_to_cursor: bool,
+    ) -> Result<bool, EngineError> {
+        self.sync_all_viewport_dimensions();
+        if !report.transactions.is_empty() || !report.wal_txs.is_empty() {
+            if scroll_to_cursor && let Some(view_id) = self.host.workspace().active_view_id() {
                 self.ensure_cursor_visible(view_id);
             }
-            self.record_post_wal_state(buffer_id, pre_state, tx_outcome.wal_tx)?;
-            self.rebuild_frame();
+            self.record_wal_for_report(&pre_states, report)?;
         }
-        Ok(tx_outcome.changed)
+        self.rebuild_frame();
+        Ok(true)
     }
 
     pub fn set_touch_viewport_rows(&mut self, height_rows: Option<usize>, keep_cursor_visible: bool) {
-        self.touch_viewport_rows = height_rows.map(|r| r.max(1));
-        self.sync_active_viewport_dimensions();
+        let next = height_rows.map(|r| r.max(1));
+        self.touch_viewport_rows = next;
+        let is_touch = next.is_some();
+        let now_ms = self.next_clock_ms();
+        let _ = self.host.set_plugin_enabled("mode_touch", is_touch, now_ms);
+        let _ = self.host.set_plugin_enabled("mode_vim", !is_touch, now_ms);
+        if is_touch {
+            let _ = self.host.dispatch_command("mode_touch.activate", &[], now_ms);
+        } else if self.host.active_mode() == "touch" {
+            let _ = self.host.dispatch_command("vim.escape", &[], now_ms);
+        }
+        self.sync_all_viewport_dimensions();
         if keep_cursor_visible && let Some(view_id) = self.host.workspace().active_view_id() {
             self.ensure_cursor_visible(view_id);
         }
@@ -791,8 +976,7 @@ impl EditorEngine {
 
     #[must_use]
     pub fn theme_css_vars_json(&self) -> String {
-        let resolved = ResolvedTheme::from_tokens(&self.theme).unwrap_or_default();
-        serde_json::to_string(&resolved.to_css_vars()).unwrap_or_else(|_| "{}".to_owned())
+        serde_json::to_string(&self.host.theme().to_css_vars()).unwrap_or_else(|_| "{}".to_owned())
     }
 
     #[must_use]
@@ -841,14 +1025,278 @@ impl EditorEngine {
         Ok(())
     }
 
-    pub fn rebuild_frame(&mut self) {
-        self.frame.rebuild(
+    pub fn pointer_down(
+        &mut self,
+        x_px: f32,
+        y_px: f32,
+        button: u8,
+        shift: bool,
+        _ctrl: bool,
+        _alt: bool,
+    ) -> bool {
+        if self.host.active_overlay().is_some() || button != 0 {
+            return false;
+        }
+        let Some(hit) = self.hit_test(x_px, y_px) else {
+            return false;
+        };
+        let Some((buf_id, target_byte, prev_anchor)) =
+            self.resolve_hit_byte(&hit, self.host.active_mode() == "normal")
+        else {
+            return false;
+        };
+
+        if self.host.workspace().active_view_id() != Some(hit.view_id) {
+            if self.host.workspace_mut().focus_view(hit.view_id).is_err() {
+                return false;
+            }
+            self.host.sync_focus_to_active_view();
+        }
+
+        self.pointer_drag_view = Some(hit.view_id);
+        let anchor = if shift { prev_anchor } else { target_byte };
+        self.pointer_anchor_byte = Some(anchor);
+
+        let sel = if anchor == target_byte {
+            Selection::cursor(target_byte)
+        } else {
+            Selection::new(anchor, target_byte)
+        };
+        let tx = Transaction::builder(buf_id)
+            .target_view(hit.view_id)
+            .origin(EditOrigin::User)
+            .record_undo(false)
+            .set_selections(SelectionSet::single(sel))
+            .build();
+        if self.host.workspace_mut().apply_transaction(tx).is_err() {
+            return false;
+        }
+        self.rebuild_frame();
+        true
+    }
+
+    pub fn pointer_move(&mut self, x_px: f32, y_px: f32) -> bool {
+        let Some(drag_view) = self.pointer_drag_view else {
+            return false;
+        };
+        let Some(anchor) = self.pointer_anchor_byte else {
+            return false;
+        };
+        let Some(hit) = self.frame.hit_test_view(
             self.host.workspace(),
-            &self.theme,
+            drag_view,
+            x_px,
+            y_px,
+            self.atlas.cell_width,
+            self.atlas.cell_height,
+        ) else {
+            return false;
+        };
+        let Some((buf_id, target_byte, _)) =
+            self.resolve_hit_byte(&hit, self.host.active_mode() == "normal")
+        else {
+            return false;
+        };
+        let sel = if anchor == target_byte {
+            Selection::cursor(target_byte)
+        } else {
+            Selection::new(anchor, target_byte)
+        };
+        let tx = Transaction::builder(buf_id)
+            .target_view(drag_view)
+            .origin(EditOrigin::User)
+            .record_undo(false)
+            .set_selections(SelectionSet::single(sel))
+            .build();
+        if self.host.workspace_mut().apply_transaction(tx).is_err() {
+            return false;
+        }
+        self.rebuild_frame();
+        true
+    }
+
+    pub fn pointer_up(&mut self, _x_px: f32, _y_px: f32) -> bool {
+        let had = self.pointer_drag_view.is_some();
+        self.pointer_drag_view = None;
+        self.pointer_anchor_byte = None;
+        had
+    }
+
+    pub fn wheel_scroll(
+        &mut self,
+        x_px: f32,
+        y_px: f32,
+        delta_rows: i32,
+        delta_cols: i32,
+    ) -> bool {
+        if delta_rows == 0 && delta_cols == 0 {
+            return false;
+        }
+        let target_view_id = self
+            .hit_test(x_px, y_px)
+            .map(|h| h.view_id)
+            .or_else(|| self.host.workspace().active_view_id());
+        let Some(view_id) = target_view_id else {
+            return false;
+        };
+        let Some(view) = self.host.workspace().view(view_id) else {
+            return false;
+        };
+        let Some(buf) = self.host.workspace().buffer(view.buffer_id) else {
+            return false;
+        };
+        let max_line = buf.len_lines().saturating_sub(1);
+        let mut vp = view.viewport;
+        let next_line = apply_signed_delta(vp.scroll_line, delta_rows).min(max_line);
+        let next_col = if vp.soft_wrap {
+            0
+        } else {
+            apply_signed_delta(vp.scroll_col, delta_cols)
+        };
+        if next_line == vp.scroll_line && next_col == vp.scroll_col {
+            return false;
+        }
+        vp.scroll_line = next_line;
+        vp.scroll_col = next_col;
+        if let Some(view_mut) = self.host.workspace_mut().view_mut(view_id) {
+            view_mut.viewport = vp;
+        }
+        self.rebuild_frame();
+        true
+    }
+
+    #[must_use]
+    pub fn hit_test(&self, x_px: f32, y_px: f32) -> Option<HitTarget> {
+        self.frame.hit_test(
+            self.host.workspace(),
+            x_px,
+            y_px,
+            self.atlas.cell_width,
+            self.atlas.cell_height,
+        )
+    }
+
+    #[must_use]
+    pub fn copy_selection_text(&self) -> Option<String> {
+        let view = self.host.workspace().active_view()?;
+        let buf = self.host.workspace().buffer(view.buffer_id)?;
+        let rope = buf.rope();
+        let mut out = Vec::new();
+        for sel in view.selections().selections() {
+            let s = clamp_byte_to_char_boundary(rope, sel.start());
+            let e = clamp_byte_to_char_boundary(rope, sel.end()).max(s);
+            if s < e {
+                let sc = rope.byte_to_char(s);
+                let ec = rope.byte_to_char(e);
+                out.push(rope.slice(sc..ec).to_string());
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out.join("\n"))
+        }
+    }
+
+    pub fn paste_clipboard_text(&mut self, text: &str, now_ms: f64) -> Result<bool, EngineError> {
+        if text.is_empty() {
+            return Ok(false);
+        }
+        self.apply_edit_intent_at(
+            EditIntent::Text(TextIntent::Insert {
+                text: text.to_owned(),
+            }),
+            clamp_now_ms(now_ms),
+        )
+    }
+
+    pub fn toggle_soft_wrap(&mut self) -> Result<bool, EngineError> {
+        let now_ms = self.next_clock_ms();
+        self.dispatch_command("vim.toggle_wrap", &[], now_ms as f64)
+    }
+
+    pub fn rebuild_frame(&mut self) {
+        let pending_op = self
+            .host
+            .keymap_resolver()
+            .pending_operator()
+            .map(|p| p.operator.as_str());
+        let ctx = FrameContext {
+            active_mode: self.host.active_mode(),
+            pending_operator: pending_op,
+            status_message: self.host.status_message(),
+            active_overlay: self.host.active_overlay(),
+            read_only: self.read_only,
+        };
+        self.frame.rebuild_with_context(
+            self.host.workspace(),
+            self.host.theme(),
+            &ctx,
             &mut self.atlas,
             self.width_px,
             self.height_px,
         );
+    }
+
+    #[must_use]
+    pub fn layers(&self) -> &[RenderLayer] {
+        &self.frame.layers
+    }
+
+    #[must_use]
+    pub fn active_mode(&self) -> &str {
+        self.host.active_mode()
+    }
+
+    #[must_use]
+    pub fn active_view_id(&self) -> Option<ViewId> {
+        self.host.workspace().active_view_id()
+    }
+
+    #[must_use]
+    pub fn view_count(&self) -> usize {
+        let Some(root) = self.host.workspace().root_split() else {
+            return usize::from(self.host.workspace().active_view().is_some());
+        };
+        let mut leaves = Vec::new();
+        root.collect_leaves(&mut leaves);
+        leaves.len()
+    }
+
+    #[must_use]
+    pub fn view_scroll_line(&self, view_id: ViewId) -> Option<usize> {
+        self.host
+            .workspace()
+            .view(view_id)
+            .map(|v| v.viewport.scroll_line)
+    }
+
+    #[must_use]
+    pub fn view_cursor_byte(&self, view_id: ViewId) -> Option<usize> {
+        self.host
+            .workspace()
+            .view(view_id)
+            .map(|v| v.selections().primary().head)
+    }
+
+    #[must_use]
+    pub fn status_message(&self) -> Option<&str> {
+        self.host.status_message()
+    }
+
+    #[must_use]
+    pub fn status_line_text(&self) -> &str {
+        self.frame.status_text()
+    }
+
+    #[must_use]
+    pub fn active_overlay(&self) -> Option<&OverlaySpec> {
+        self.host.active_overlay()
+    }
+
+    #[must_use]
+    pub fn overlay_json(&self) -> Option<String> {
+        self.active_overlay_json().ok().flatten()
     }
 
     #[must_use]
@@ -1018,7 +1466,7 @@ impl EditorEngine {
         self.host
             .workspace()
             .buffer(view.buffer_id)
-            .map(slimvim_core::Buffer::text)
+            .map(Buffer::text)
             .unwrap_or_default()
     }
 
@@ -1035,7 +1483,7 @@ impl EditorEngine {
             .workspace()
             .active_view()
             .and_then(|v| self.host.workspace().buffer(v.buffer_id))
-            .is_some_and(slimvim_core::Buffer::is_dirty)
+            .is_some_and(Buffer::is_dirty)
     }
 
     #[must_use]
@@ -1047,31 +1495,163 @@ impl EditorEngine {
             .and_then(|b| b.base_revision().cloned())
     }
 
-    fn apply_text_intent(
+    #[must_use]
+    pub fn resolved_theme(&self) -> &ResolvedTheme {
+        self.host.theme()
+    }
+
+    fn next_clock_ms(&mut self) -> u64 {
+        let current = self.synthetic_clock_ms;
+        self.synthetic_clock_ms = self.synthetic_clock_ms.saturating_add(10);
+        current
+    }
+
+    fn resolve_hit_byte(&self, hit: &HitTarget, clamp_normal: bool) -> Option<(BufferId, usize, usize)> {
+        let view = self.host.workspace().view(hit.view_id)?;
+        let buf = self.host.workspace().buffer(view.buffer_id)?;
+        let rope = buf.rope();
+        let line = hit.logical_line.min(rope.len_lines().saturating_sub(1));
+        let line_start = rope.line_to_byte(line);
+        let content_len = buf.line_content_byte_len(line).unwrap_or(0);
+        let mut target_byte = buf.clamp_byte_to_char_boundary(
+            line_start.saturating_add(hit.byte_col.min(content_len)),
+        );
+        if clamp_normal && content_len > 0 && target_byte >= line_start.saturating_add(content_len) {
+            let line_end_ch = rope.byte_to_char(line_start.saturating_add(content_len));
+            if line_end_ch > 0 {
+                target_byte = rope.char_to_byte(line_end_ch - 1).max(line_start);
+            }
+        }
+        Some((view.buffer_id, target_byte, view.selections().primary().anchor))
+    }
+
+    fn intent_blocked_in_readonly(&self, intent: &EditIntent) -> bool {
+        if !matches!(self.host.focus_target(), FocusTarget::BufferView(_)) {
+            return match intent {
+                EditIntent::Command { name, .. } => is_command_mutating(name),
+                _ => false,
+            };
+        }
+        match intent {
+            EditIntent::Text(
+                TextIntent::Insert { .. }
+                | TextIntent::Delete { .. }
+                | TextIntent::ReplaceRange { .. }
+                | TextIntent::ReplaceRangeUtf16 { .. }
+                | TextIntent::CompositionCommit { .. }
+                | TextIntent::Undo
+                | TextIntent::Redo,
+            ) => true,
+            EditIntent::Text(TextIntent::SetSelections { .. }) => false,
+            EditIntent::Command { name, .. } => is_command_mutating(name),
+            EditIntent::KeyChord(chord) => {
+                if self.host.active_mode() == "insert" {
+                    return chord.key != KeyCode::Escape;
+                }
+                match chord.key {
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Escape => false,
+                    KeyCode::Char(c) if chord.modifiers.ctrl => {
+                        !matches!(c.to_ascii_lowercase(), 'd' | 'u' | 'w' | 'p')
+                    }
+                    KeyCode::Char(c) if !chord.modifiers.alt && !chord.modifiers.meta => {
+                        !matches!(
+                            c,
+                            'h' | 'j'
+                                | 'k'
+                                | 'l'
+                                | 'w'
+                                | 'b'
+                                | 'e'
+                                | '0'
+                                | '^'
+                                | '$'
+                                | 'g'
+                                | 'G'
+                                | 'f'
+                                | 'F'
+                                | 't'
+                                | 'T'
+                                | 'n'
+                                | 'N'
+                                | '/'
+                                | '?'
+                                | ':'
+                                | 'v'
+                                | 'V'
+                        )
+                    }
+                    _ => true,
+                }
+            }
+        }
+    }
+
+    fn apply_fallback_intent(
+        &mut self,
+        intent: &EditIntent,
+    ) -> Result<Option<FallbackOutcome>, EngineError> {
+        let Some(view_id) = self.host.workspace().active_view_id() else {
+            return Ok(None);
+        };
+        let Some(view) = self.host.workspace().view(view_id) else {
+            return Ok(None);
+        };
+        let buffer_id = view.buffer_id;
+
+        match intent {
+            EditIntent::Text(text_intent) => {
+                self.apply_fallback_text_intent(buffer_id, view_id, text_intent)
+            }
+            EditIntent::KeyChord(chord) => match chord.key {
+                KeyCode::Char('z' | 'Z') if chord.modifiers.ctrl || chord.modifiers.meta => {
+                    if chord.modifiers.shift {
+                        self.apply_fallback_redo(buffer_id, view_id)
+                    } else {
+                        self.apply_fallback_undo(buffer_id, view_id)
+                    }
+                }
+                KeyCode::Char('y') if chord.modifiers.ctrl => {
+                    self.apply_fallback_redo(buffer_id, view_id)
+                }
+                _ => Ok(None),
+            },
+            EditIntent::Command { .. } => Ok(None),
+        }
+    }
+
+    fn apply_fallback_text_intent(
         &mut self,
         buffer_id: BufferId,
         view_id: ViewId,
-        text_intent: TextIntent,
-    ) -> Result<IntentOutcome, EngineError> {
+        text_intent: &TextIntent,
+    ) -> Result<Option<FallbackOutcome>, EngineError> {
         let Some(buf) = self.host.workspace().buffer(buffer_id) else {
-            return Ok(IntentOutcome::no_change());
+            return Ok(None);
         };
         let Some(view) = self.host.workspace().view(view_id) else {
-            return Ok(IntentOutcome::no_change());
+            return Ok(None);
         };
         let primary = view.selections().primary();
+        let mut scroll_to_cursor = true;
 
-        match text_intent {
+        let tx = match text_intent {
             TextIntent::Insert { text } => {
                 let start = clamp_byte_to_char_boundary(buf.rope(), primary.start());
                 let end = clamp_byte_to_char_boundary(buf.rope(), primary.end());
                 let next_cursor = start.saturating_add(text.len());
-                let tx = Transaction::builder(buffer_id)
+                Transaction::builder(buffer_id)
                     .target_view(view_id)
-                    .replace(start, end, text)
+                    .replace(start, end, text.clone())
                     .set_selections(SelectionSet::single(Selection::cursor(next_cursor)))
-                    .build();
-                self.commit_tx_with_wal(tx)
+                    .build()
             }
             TextIntent::Delete { range, direction } => {
                 let (start, end) = if let Some(r) = range {
@@ -1086,20 +1666,31 @@ impl EditorEngine {
                     let head = clamp_byte_to_char_boundary(buf.rope(), primary.head);
                     let rope = buf.rope();
                     match direction {
-                        DeleteDirection::Backward => (prev_char_byte(rope, head), head),
-                        DeleteDirection::Forward => (head, next_char_byte(rope, head)),
-                        DeleteDirection::Range => return Ok(IntentOutcome::no_change()),
+                        DeleteDirection::Backward => {
+                            let prev = prev_char_byte(rope, head);
+                            if prev == head {
+                                return Ok(None);
+                            }
+                            (prev, head)
+                        }
+                        DeleteDirection::Forward => {
+                            let next = next_char_byte(rope, head);
+                            if next == head {
+                                return Ok(None);
+                            }
+                            (head, next)
+                        }
+                        DeleteDirection::Range => return Ok(None),
                     }
                 };
                 if start >= end {
-                    return Ok(IntentOutcome::no_change());
+                    return Ok(None);
                 }
-                let tx = Transaction::builder(buffer_id)
+                Transaction::builder(buffer_id)
                     .target_view(view_id)
                     .replace(start, end, "")
                     .set_selections(SelectionSet::single(Selection::cursor(start)))
-                    .build();
-                self.commit_tx_with_wal(tx)
+                    .build()
             }
             TextIntent::ReplaceRange {
                 start_byte,
@@ -1111,56 +1702,54 @@ impl EditorEngine {
                 end_byte,
                 text,
             } => {
-                let s = clamp_byte_to_char_boundary(buf.rope(), start_byte);
-                let e = clamp_byte_to_char_boundary(buf.rope(), end_byte).max(s);
+                let s = clamp_byte_to_char_boundary(buf.rope(), *start_byte);
+                let e = clamp_byte_to_char_boundary(buf.rope(), *end_byte).max(s);
                 let next_cursor = s.saturating_add(text.len());
-                let tx = Transaction::builder(buffer_id)
+                Transaction::builder(buffer_id)
                     .target_view(view_id)
-                    .replace(s, e, text)
+                    .replace(s, e, text.clone())
                     .set_selections(SelectionSet::single(Selection::cursor(next_cursor)))
-                    .build();
-                self.commit_tx_with_wal(tx)
+                    .build()
             }
             TextIntent::ReplaceRangeUtf16 {
                 start_utf16,
                 end_utf16,
                 text,
             } => {
-                let s = buf.utf16_to_utf8_byte(start_utf16);
-                let e = buf.utf16_to_utf8_byte(end_utf16).max(s);
+                let s = buf.utf16_to_utf8_byte(*start_utf16);
+                let e = buf.utf16_to_utf8_byte(*end_utf16).max(s);
                 let next_cursor = s.saturating_add(text.len());
-                let tx = Transaction::builder(buffer_id)
+                Transaction::builder(buffer_id)
                     .target_view(view_id)
-                    .replace(s, e, text)
+                    .replace(s, e, text.clone())
                     .set_selections(SelectionSet::single(Selection::cursor(next_cursor)))
-                    .build();
-                self.commit_tx_with_wal(tx)
+                    .build()
             }
             TextIntent::SetSelections {
                 selections,
                 primary_index,
             } => {
-                let mut sel_set = SelectionSet::from_vec(selections, primary_index);
+                let mut sel_set = SelectionSet::from_vec(selections.clone(), *primary_index);
                 sel_set.clamp_to_buffer(buf);
                 if &sel_set == view.selections() {
-                    return Ok(IntentOutcome::no_change());
+                    return Ok(None);
                 }
-                let tx = Transaction::builder(buffer_id)
+                scroll_to_cursor = false;
+                Transaction::builder(buffer_id)
                     .target_view(view_id)
                     .record_undo(false)
                     .set_selections(sel_set)
-                    .build();
-                let mut outcome = self.commit_tx_with_wal(tx)?;
-                outcome.scroll_to_cursor = false;
-                Ok(outcome)
+                    .build()
             }
-            TextIntent::Undo => self.apply_undo_with_wal(view_id),
-            TextIntent::Redo => self.apply_redo_with_wal(view_id),
-        }
-    }
+            TextIntent::Undo => {
+                return self.apply_fallback_undo(buffer_id, view_id);
+            }
+            TextIntent::Redo => {
+                return self.apply_fallback_redo(buffer_id, view_id);
+            }
+        };
 
-    fn commit_tx_with_wal(&mut self, tx: Transaction) -> Result<IntentOutcome, EngineError> {
-        let wal_kind = WalTxKind::Apply {
+        let kind = WalTxKind::Apply {
             origin: tx.origin.clone(),
             changes: tx.changes.clone(),
             selection_update: tx.selection_update.clone(),
@@ -1169,160 +1758,186 @@ impl EditorEngine {
             mark_dirty: tx.mark_dirty,
             base_revision_update: tx.base_revision_update.clone(),
         };
-        let receipt = self.host.apply_transaction(tx, 0)?;
-        Ok(IntentOutcome::changed(receipt, wal_kind))
+        let now_ms = self.next_clock_ms();
+        let receipt = self.host.apply_transaction(tx, now_ms)?;
+        Ok(Some(FallbackOutcome {
+            buffer_id,
+            wal_tx: CommittedWalTx {
+                buffer_id,
+                from_rev: receipt.from_rev,
+                to_rev: receipt.to_rev,
+                kind,
+            },
+            scroll_to_cursor,
+        }))
     }
 
-    fn apply_undo_with_wal(&mut self, view_id: ViewId) -> Result<IntentOutcome, EngineError> {
-        let Some(receipt) = self.host.undo(view_id, 0)? else {
-            return Ok(IntentOutcome::no_change());
-        };
-        Ok(IntentOutcome::changed(receipt, WalTxKind::Undo))
-    }
-
-    fn apply_redo_with_wal(&mut self, view_id: ViewId) -> Result<IntentOutcome, EngineError> {
-        let Some(receipt) = self.host.redo(view_id, 0)? else {
-            return Ok(IntentOutcome::no_change());
-        };
-        Ok(IntentOutcome::changed(receipt, WalTxKind::Redo))
-    }
-
-    fn move_cursor(
+    fn apply_fallback_undo(
         &mut self,
         buffer_id: BufferId,
         view_id: ViewId,
-        movement: CursorMove,
-    ) -> Result<IntentOutcome, EngineError> {
-        let Some(buf) = self.host.workspace().buffer(buffer_id) else {
-            return Ok(IntentOutcome::no_change());
+    ) -> Result<Option<FallbackOutcome>, EngineError> {
+        let now_ms = self.next_clock_ms();
+        let Some(receipt) = self.host.undo(view_id, now_ms)? else {
+            return Ok(None);
         };
-        let Some(view) = self.host.workspace().view(view_id) else {
-            return Ok(IntentOutcome::no_change());
-        };
-        let rope = buf.rope();
-        let head = clamp_byte_to_char_boundary(rope, view.selections().primary().head);
-        let ch_idx = rope.byte_to_char(head);
-        let line_idx = rope.char_to_line(ch_idx);
-        let line_start_char = rope.line_to_char(line_idx);
-        let col_chars = ch_idx.saturating_sub(line_start_char);
-        let page_rows = view.viewport.height_rows.max(1);
-
-        let next_byte = match movement {
-            CursorMove::Left => prev_char_byte(rope, head),
-            CursorMove::Right => next_char_byte(rope, head),
-            CursorMove::Home => rope.char_to_byte(line_start_char),
-            CursorMove::End => {
-                let len = buf.line_content_char_len(line_idx).unwrap_or(0);
-                rope.char_to_byte(line_start_char.saturating_add(len))
-            }
-            CursorMove::Up => {
-                if line_idx == 0 {
-                    head
-                } else {
-                    let prev_line = line_idx - 1;
-                    let target_col =
-                        col_chars.min(buf.line_content_char_len(prev_line).unwrap_or(0));
-                    rope.char_to_byte(rope.line_to_char(prev_line).saturating_add(target_col))
-                }
-            }
-            CursorMove::Down => {
-                if line_idx.saturating_add(1) >= rope.len_lines() {
-                    head
-                } else {
-                    let next_line = line_idx + 1;
-                    let target_col =
-                        col_chars.min(buf.line_content_char_len(next_line).unwrap_or(0));
-                    rope.char_to_byte(rope.line_to_char(next_line).saturating_add(target_col))
-                }
-            }
-            CursorMove::PageUp => {
-                let prev_line = line_idx.saturating_sub(page_rows);
-                let target_col = col_chars.min(buf.line_content_char_len(prev_line).unwrap_or(0));
-                rope.char_to_byte(rope.line_to_char(prev_line).saturating_add(target_col))
-            }
-            CursorMove::PageDown => {
-                let max_line = rope.len_lines().saturating_sub(1);
-                let next_line = line_idx.saturating_add(page_rows).min(max_line);
-                let target_col = col_chars.min(buf.line_content_char_len(next_line).unwrap_or(0));
-                rope.char_to_byte(rope.line_to_char(next_line).saturating_add(target_col))
-            }
-        };
-
-        if next_byte == head {
-            return Ok(IntentOutcome::no_change());
-        }
-
-        let tx = Transaction::builder(buffer_id)
-            .target_view(view_id)
-            .record_undo(false)
-            .set_selections(SelectionSet::single(Selection::cursor(next_byte)))
-            .build();
-        self.commit_tx_with_wal(tx)
+        Ok(Some(FallbackOutcome {
+            buffer_id,
+            wal_tx: CommittedWalTx {
+                buffer_id,
+                from_rev: receipt.from_rev,
+                to_rev: receipt.to_rev,
+                kind: WalTxKind::Undo,
+            },
+            scroll_to_cursor: true,
+        }))
     }
 
-    fn capture_pre_wal_state(&self, buffer_id: BufferId, view_id: ViewId) -> Option<PreWalState> {
-        let buf = self.host.workspace().buffer(buffer_id)?;
-        let view = self.host.workspace().view(view_id)?;
-        let snapshot = if buf.is_dirty() {
-            None
-        } else {
-            Some(WalSnapshot {
-                uri: buf.uri().clone(),
-                base_revision: buf.base_revision().cloned(),
-                language_id: buf.syntax().map(|s| s.language().id().to_owned()),
-                base_text: buf.text(),
-                base_buffer_revision: buf.revision(),
-                selections: view.selections().clone(),
-                viewport: view.viewport,
-            })
-        };
-        Some(PreWalState {
-            was_dirty: buf.is_dirty(),
-            snapshot,
-        })
-    }
-
-    fn record_post_wal_state(
+    fn apply_fallback_redo(
         &mut self,
         buffer_id: BufferId,
-        pre: Option<PreWalState>,
-        wal_tx: Option<CapturedWalTx>,
+        view_id: ViewId,
+    ) -> Result<Option<FallbackOutcome>, EngineError> {
+        let now_ms = self.next_clock_ms();
+        let Some(receipt) = self.host.redo(view_id, now_ms)? else {
+            return Ok(None);
+        };
+        Ok(Some(FallbackOutcome {
+            buffer_id,
+            wal_tx: CommittedWalTx {
+                buffer_id,
+                from_rev: receipt.from_rev,
+                to_rev: receipt.to_rev,
+                kind: WalTxKind::Redo,
+            },
+            scroll_to_cursor: true,
+        }))
+    }
+
+    fn capture_pre_wal_states(&self) -> Vec<PreBufferWalState> {
+        let ws = self.host.workspace();
+        let active_view = ws.active_view();
+        ws.buffer_ids()
+            .into_iter()
+            .filter_map(|buf_id| {
+                let buf = ws.buffer(buf_id)?;
+                let (selections, viewport) = active_view
+                    .filter(|v| v.buffer_id == buf_id)
+                    .map_or_else(
+                        || (SelectionSet::default(), slimvim_core::Viewport::default()),
+                        |v| (v.selections().clone(), v.viewport),
+                    );
+                Some(PreBufferWalState {
+                    buffer_id: buf_id,
+                    uri: buf.uri().clone(),
+                    was_dirty: buf.is_dirty(),
+                    base_revision: buf.base_revision().cloned(),
+                    language_id: buf.syntax().map(|s| s.language().id().to_owned()),
+                    base_buffer_revision: buf.revision(),
+                    base_rope: (!buf.is_dirty()).then(|| buf.rope().clone()),
+                    selections,
+                    viewport,
+                })
+            })
+            .collect()
+    }
+
+    fn record_wal_for_single_tx(
+        &mut self,
+        pre_states: &[PreBufferWalState],
+        committed: (BufferId, CommittedWalTx),
+    ) -> Result<(), EngineError> {
+        self.record_wal_entries(pre_states, &[committed.1])
+    }
+
+    fn record_wal_for_report(
+        &mut self,
+        pre_states: &[PreBufferWalState],
+        report: &DispatchReport,
+    ) -> Result<(), EngineError> {
+        self.record_wal_entries(pre_states, &report.wal_txs)
+    }
+
+    fn record_wal_entries(
+        &mut self,
+        pre_states: &[PreBufferWalState],
+        wal_txs: &[CommittedWalTx],
     ) -> Result<(), EngineError> {
         if self.read_only {
             return Ok(());
         }
-        let Some(buf) = self.host.workspace().buffer(buffer_id) else {
-            return Ok(());
-        };
-        if !buf.is_dirty() {
-            return Ok(());
-        }
-        let uri = buf.uri().clone();
-        let uri_str = uri.as_str().to_owned();
 
-        if let Some(pre_state) = pre
-            && !pre_state.was_dirty
-            && let Some(snap) = pre_state.snapshot
-        {
-            let frame_bytes = encode_wal_frame(&WalRecord::Snapshot(snap))?;
-            self.pending_wal_ops.push_back(PendingWalOp {
-                meta: WalOpMeta {
-                    kind: "snapshot",
-                    uri: uri_str.clone(),
-                },
-                frame_bytes,
-            });
+        // Track clean -> dirty snapshots and dirty -> clean clears
+        let mut emitted_snapshot: Vec<BufferId> = Vec::new();
+        for pre in pre_states {
+            let Some(buf) = self.host.workspace().buffer(pre.buffer_id) else {
+                continue;
+            };
+            if pre.was_dirty && !buf.is_dirty() {
+                self.pending_wal_ops.push_back(PendingWalOp {
+                    meta: WalOpMeta {
+                        kind: "clear",
+                        uri: pre.uri.as_str().to_owned(),
+                    },
+                    frame_bytes: Vec::new(),
+                });
+            }
         }
 
-        if let Some(tx) = wal_tx {
+        for tx in wal_txs {
+            if let WalTxKind::Apply {
+                changes,
+                mark_dirty,
+                base_revision_update,
+                ..
+            } = &tx.kind
+                && changes.is_empty()
+                && mark_dirty.is_none()
+                && base_revision_update.is_none()
+            {
+                continue;
+            }
+            let Some(buf) = self.host.workspace().buffer(tx.buffer_id) else {
+                continue;
+            };
+            if !buf.is_dirty() {
+                continue;
+            }
+            if !emitted_snapshot.contains(&tx.buffer_id)
+                && let Some(pre) = pre_states.iter().find(|p| p.buffer_id == tx.buffer_id)
+                && !pre.was_dirty
+                && let Some(base_rope) = &pre.base_rope
+            {
+                let snap = WalSnapshot {
+                    uri: pre.uri.clone(),
+                    base_revision: pre.base_revision.clone(),
+                    language_id: pre.language_id.clone(),
+                    base_text: base_rope.to_string(),
+                    base_buffer_revision: pre.base_buffer_revision,
+                    selections: pre.selections.clone(),
+                    viewport: pre.viewport,
+                };
+                let frame_bytes = encode_wal_frame(&WalRecord::Snapshot(snap))?;
+                self.pending_wal_ops.push_back(PendingWalOp {
+                    meta: WalOpMeta {
+                        kind: "snapshot",
+                        uri: pre.uri.as_str().to_owned(),
+                    },
+                    frame_bytes,
+                });
+                emitted_snapshot.push(tx.buffer_id);
+            }
+
             let seq = self.next_wal_seq;
             self.next_wal_seq = self.next_wal_seq.saturating_add(1);
+            let uri = buf.uri().clone();
+            let uri_str = uri.as_str().to_owned();
             let entry = WalTxEntry {
                 uri,
                 seq,
                 from_rev: tx.from_rev,
                 to_rev: tx.to_rev,
-                kind: tx.kind,
+                kind: tx.kind.clone(),
             };
             let frame_bytes = encode_wal_frame(&WalRecord::Tx(entry))?;
             self.pending_wal_ops.push_back(PendingWalOp {
@@ -1337,33 +1952,59 @@ impl EditorEngine {
         Ok(())
     }
 
-    fn sync_active_viewport_dimensions(&mut self) {
-        let (total_cols, total_rows) = RenderFrame::grid_dimensions(
-            self.width_px,
-            self.height_px,
-            self.atlas.cell_width,
-            self.atlas.cell_height,
-        );
-        let text_rows = self
-            .touch_viewport_rows
-            .unwrap_or_else(|| RenderFrame::text_rows_for_total_rows(total_rows));
+    fn sync_all_viewport_dimensions(&mut self) {
+        let cw = self.atlas.cell_width.max(1.0);
+        let ch = self.atlas.cell_height.max(1.0);
+        let (total_cols, total_rows) =
+            RenderFrame::grid_dimensions(self.width_px, self.height_px, cw, ch);
+        let text_rows = RenderFrame::text_rows_for_total_rows(total_rows);
+        let text_area_h = if total_rows >= 2 {
+            (text_rows as f32 * ch).min(self.height_px as f32).max(ch)
+        } else {
+            self.height_px as f32
+        };
+        let divider_px = (self.atlas.font_size_px * 0.14).round().clamp(1.0, 3.0);
+        let area = RenderClipRect {
+            x: 0.0,
+            y: 0.0,
+            w: self.width_px as f32,
+            h: text_area_h,
+        };
+        let mut layout = compute_split_layout(self.host.workspace().root_split(), area, divider_px);
+        let active_id = self.host.workspace().active_view_id();
+        if layout.panes.is_empty()
+            && let Some(active) = active_id
+        {
+            layout.panes.push(slimvim_render::frame::PaneRect {
+                view_id: active,
+                rect: area,
+            });
+        }
+        let _ = total_cols;
 
-        if let Some(view_id) = self.host.workspace().active_view_id() {
+        for pane in layout.panes {
+            let pane_cols = (pane.rect.w / cw).floor().max(1.0) as usize;
+            let pane_rows = if active_id == Some(pane.view_id) {
+                self.touch_viewport_rows
+                    .unwrap_or_else(|| (pane.rect.h / ch).floor().max(1.0) as usize)
+            } else {
+                (pane.rect.h / ch).floor().max(1.0) as usize
+            };
             let line_count = self
                 .host
                 .workspace()
-                .view(view_id)
-                .and_then(|view| self.host.workspace().buffer(view.buffer_id))
+                .view(pane.view_id)
+                .and_then(|v| self.host.workspace().buffer(v.buffer_id))
                 .map_or(1, Buffer::len_lines);
-            let text_cols = RenderFrame::text_cols_for_line_count(total_cols, line_count);
-            if let Some(view) = self.host.workspace_mut().view_mut(view_id) {
+            let text_cols = RenderFrame::text_cols_for_line_count(pane_cols, line_count);
+            if let Some(view) = self.host.workspace_mut().view_mut(pane.view_id) {
                 view.viewport.width_cols = text_cols;
-                view.viewport.height_rows = text_rows;
+                view.viewport.height_rows = pane_rows;
             }
         }
     }
 
-    fn ensure_cursor_visible(&mut self, view_id: slimvim_core::ViewId) {
+    fn ensure_cursor_visible(&mut self, view_id: ViewId) {
         let Some(view) = self.host.workspace().view(view_id) else {
             return;
         };
@@ -1373,23 +2014,42 @@ impl EditorEngine {
         };
         let head = view.selections().primary().head.min(buf.len_bytes());
         let (cursor_line, cursor_col) = cursor_line_and_display_col(buf, head);
+        let (_, cursor_col_byte) = buf.utf8_byte_to_line_col_utf8(head);
         let height = view.viewport.height_rows.max(1);
         let width = view.viewport.width_cols.max(1);
         let mut scroll_line = view.viewport.scroll_line;
         let mut scroll_col = view.viewport.scroll_col;
 
-        if cursor_line < scroll_line {
-            scroll_line = cursor_line;
-        } else if cursor_line >= scroll_line.saturating_add(height) {
-            scroll_line = cursor_line.saturating_add(1).saturating_sub(height);
-        }
-
         if view.viewport.soft_wrap {
             scroll_col = 0;
-        } else if cursor_col < scroll_col {
-            scroll_col = cursor_col;
-        } else if cursor_col >= scroll_col.saturating_add(width) {
-            scroll_col = cursor_col.saturating_add(1).saturating_sub(width);
+            if cursor_line < scroll_line {
+                scroll_line = cursor_line;
+            } else {
+                let mut probe = view.clone();
+                while scroll_line < cursor_line {
+                    probe.viewport.scroll_line = scroll_line;
+                    if probe
+                        .project_viewport(buf)
+                        .logical_to_visual(buf, cursor_line, cursor_col_byte)
+                        .is_some()
+                    {
+                        break;
+                    }
+                    scroll_line = scroll_line.saturating_add(1);
+                }
+            }
+        } else {
+            if cursor_line < scroll_line {
+                scroll_line = cursor_line;
+            } else if cursor_line >= scroll_line.saturating_add(height) {
+                scroll_line = cursor_line.saturating_add(1).saturating_sub(height);
+            }
+
+            if cursor_col < scroll_col {
+                scroll_col = cursor_col;
+            } else if cursor_col >= scroll_col.saturating_add(width) {
+                scroll_col = cursor_col.saturating_add(1).saturating_sub(width);
+            }
         }
 
         if let Some(view_mut) = self.host.workspace_mut().view_mut(view_id) {
@@ -1399,76 +2059,33 @@ impl EditorEngine {
     }
 }
 
-struct PreWalState {
-    was_dirty: bool,
-    snapshot: Option<WalSnapshot>,
-}
-
-struct CapturedWalTx {
-    from_rev: BufferRevision,
-    to_rev: BufferRevision,
-    kind: WalTxKind,
-}
-
-struct IntentOutcome {
-    changed: bool,
+struct FallbackOutcome {
+    buffer_id: BufferId,
+    wal_tx: CommittedWalTx,
     scroll_to_cursor: bool,
-    wal_tx: Option<CapturedWalTx>,
 }
 
-impl IntentOutcome {
-    const fn no_change() -> Self {
-        Self {
-            changed: false,
-            scroll_to_cursor: false,
-            wal_tx: None,
-        }
-    }
-
-    fn changed(receipt: TransactionReceipt, kind: WalTxKind) -> Self {
-        Self {
-            changed: true,
-            scroll_to_cursor: true,
-            wal_tx: Some(CapturedWalTx {
-                from_rev: receipt.from_rev,
-                to_rev: receipt.to_rev,
-                kind,
-            }),
-        }
+fn clamp_now_ms(raw: f64) -> u64 {
+    if raw.is_finite() && raw >= 0.0 {
+        raw.round() as u64
+    } else {
+        0
     }
 }
 
-const fn intent_mutates_buffer(intent: &EditIntent) -> bool {
-    match intent {
-        EditIntent::Text(
-            TextIntent::Insert { .. }
-            | TextIntent::Delete { .. }
-            | TextIntent::ReplaceRange { .. }
-            | TextIntent::ReplaceRangeUtf16 { .. }
-            | TextIntent::CompositionCommit { .. }
-            | TextIntent::Undo
-            | TextIntent::Redo,
-        ) => true,
-        EditIntent::Text(TextIntent::SetSelections { .. }) | EditIntent::Command { .. } => false,
-        EditIntent::KeyChord(chord) => match chord.key {
-            KeyCode::Char('z' | 'Z') if chord.modifiers.ctrl || chord.modifiers.meta => true,
-            KeyCode::Char('y') if chord.modifiers.ctrl => true,
-            KeyCode::Char(_) if !chord.modifiers.ctrl && !chord.modifiers.meta => true,
-            KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Delete => true,
-            _ => false,
-        },
+fn apply_signed_delta(base: usize, delta: i32) -> usize {
+    if delta >= 0 {
+        base.saturating_add(delta as usize)
+    } else {
+        base.saturating_sub(delta.unsigned_abs() as usize)
     }
 }
 
-enum CursorMove {
-    Left,
-    Right,
-    Up,
-    Down,
-    Home,
-    End,
-    PageUp,
-    PageDown,
+fn is_command_mutating(name: &str) -> bool {
+    matches!(
+        name,
+        "vim.write" | "w" | "vim.write_quit" | "wq" | "vim.undo" | "vim.redo"
+    )
 }
 
 fn line_ends_with_crlf(buf: &Buffer, line_idx: usize) -> Option<bool> {

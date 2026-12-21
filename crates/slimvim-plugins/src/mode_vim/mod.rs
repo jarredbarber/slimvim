@@ -27,8 +27,8 @@ use ropey::Rope;
 use search::{SearchQuery, find_next_match};
 use slimvim_core::{
     Buffer, BufferId, DeleteDirection, EditIntent, EditOrigin, KeyChord, KeyCode, Selection,
-    SelectionSet, SplitDirection, TextIntent, Transaction, TransactionReceipt, ViewId, Viewport,
-    Workspace, clamp_byte_to_char_boundary, next_char_byte, prev_char_byte,
+    SelectionSet, SplitDirection, SplitNode, TextIntent, Transaction, TransactionReceipt, ViewId,
+    Viewport, Workspace, clamp_byte_to_char_boundary, next_char_byte, prev_char_byte,
 };
 use slimvim_protocol::{RequestId, SystemRequest, SystemResponse, Uri};
 use text_object::resolve_text_object;
@@ -95,6 +95,7 @@ enum PendingPrefix {
     G,
     Find { backward: bool, till: bool },
     TextObj { inner: bool },
+    Window,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -164,6 +165,7 @@ impl PendingState {
             }
             (None, Some(PendingPrefix::TextObj { inner: true })) => "i".to_owned(),
             (None, Some(PendingPrefix::TextObj { inner: false })) => "a".to_owned(),
+            (None, Some(PendingPrefix::Window)) => "^W".to_owned(),
             (None, None) => "count".to_owned(),
         };
         let count_u32 = self
@@ -482,6 +484,9 @@ impl ModeVimPlugin {
                     target_view: None,
                     delta: -*count,
                 });
+            }
+            ExCommand::SetWrap(state) => {
+                self.set_soft_wrap(*state, ctx);
             }
             ExCommand::Unknown(raw) => {
                 ctx.set_status_message(Some(format!("E492: Not an editor command: {raw}")));
@@ -808,6 +813,18 @@ impl ModeVimPlugin {
             return PluginDispatch::Handled;
         }
 
+        if let Some(prefix) = self.pending.prefix {
+            self.pending.prefix = None;
+            if prefix == PendingPrefix::Window {
+                return self.handle_window_followup(chord, &snap, ctx);
+            }
+            let KeyCode::Char(c) = chord.key else {
+                self.clear_pending(ctx);
+                return PluginDispatch::Handled;
+            };
+            return self.handle_prefix_followup(prefix, c, &snap, ctx);
+        }
+
         if chord.modifiers.ctrl && !chord.modifiers.alt && !chord.modifiers.meta {
             return self.handle_ctrl_chord(chord, &snap, ctx);
         }
@@ -818,11 +835,6 @@ impl ModeVimPlugin {
         let KeyCode::Char(c) = chord.key else {
             return self.handle_non_char_nav(chord, &snap, ctx);
         };
-
-        if let Some(prefix) = self.pending.prefix {
-            self.pending.prefix = None;
-            return self.handle_prefix_followup(prefix, c, &snap, ctx);
-        }
 
         if let Some(digit) = c.to_digit(10).map(|d| d as usize)
             && (digit != 0 || self.pending.has_active_count_digit_target())
@@ -930,6 +942,11 @@ impl ModeVimPlugin {
                     ctx.queue_view_action(ViewAction::Redo(Some(snap.view_id)));
                 }
                 PluginDispatch::Handled
+            }
+            'w' => {
+                self.pending.prefix = Some(PendingPrefix::Window);
+                self.sync_pending_spec(ctx);
+                PluginDispatch::Pending
             }
             _ => PluginDispatch::Pass,
         }
@@ -1051,7 +1068,109 @@ impl ModeVimPlugin {
                 }
                 PluginDispatch::Handled
             }
+            PendingPrefix::Window => PluginDispatch::Handled,
         }
+    }
+
+    fn set_soft_wrap(&self, target_wrap: Option<bool>, ctx: &mut PluginContext<'_>) {
+        let Some(view) = ctx.active_view() else {
+            return;
+        };
+        let mut vp = view.viewport;
+        let next = target_wrap.unwrap_or(!vp.soft_wrap);
+        if vp.soft_wrap != next {
+            vp.soft_wrap = next;
+            if next {
+                vp.scroll_col = 0;
+            }
+            let tx = Transaction::builder(view.buffer_id)
+                .target_view(view.id)
+                .origin(self.origin())
+                .record_undo(false)
+                .viewport(vp)
+                .build();
+            ctx.queue_transaction(tx);
+        }
+        ctx.set_status_message(Some(if next {
+            "wrap enabled".to_owned()
+        } else {
+            "wrap disabled".to_owned()
+        }));
+    }
+
+    fn handle_window_followup(
+        &mut self,
+        chord: &KeyChord,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        self.clear_pending(ctx);
+        if chord.modifiers.alt || chord.modifiers.meta {
+            return PluginDispatch::Handled;
+        }
+        match chord.key {
+            KeyCode::Char('v') => {
+                ctx.queue_view_action(ViewAction::Split {
+                    target_view: Some(snap.view_id),
+                    direction: SplitDirection::Vertical,
+                    buffer_id: None,
+                });
+            }
+            KeyCode::Char('s') => {
+                ctx.queue_view_action(ViewAction::Split {
+                    target_view: Some(snap.view_id),
+                    direction: SplitDirection::Horizontal,
+                    buffer_id: None,
+                });
+            }
+            KeyCode::Char('c' | 'q') => {
+                if workspace_view_count(ctx.workspace()) > 1 {
+                    ctx.queue_view_action(ViewAction::Close(snap.view_id));
+                } else {
+                    ctx.set_status_message(Some("Already at last view".to_owned()));
+                }
+            }
+            KeyCode::Char('w') => {
+                if let Some(next_id) = cycle_split_leaf(ctx.workspace(), snap.view_id, 1) {
+                    ctx.queue_view_action(ViewAction::Focus(next_id));
+                }
+            }
+            KeyCode::Char('W') => {
+                if let Some(prev_id) = cycle_split_leaf(ctx.workspace(), snap.view_id, -1) {
+                    ctx.queue_view_action(ViewAction::Focus(prev_id));
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                if let Some(target) =
+                    neighbor_split_leaf(ctx.workspace(), snap.view_id, WindowDir::Left)
+                {
+                    ctx.queue_view_action(ViewAction::Focus(target));
+                }
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                if let Some(target) =
+                    neighbor_split_leaf(ctx.workspace(), snap.view_id, WindowDir::Right)
+                {
+                    ctx.queue_view_action(ViewAction::Focus(target));
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if let Some(target) =
+                    neighbor_split_leaf(ctx.workspace(), snap.view_id, WindowDir::Up)
+                {
+                    ctx.queue_view_action(ViewAction::Focus(target));
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if let Some(target) =
+                    neighbor_split_leaf(ctx.workspace(), snap.view_id, WindowDir::Down)
+                {
+                    ctx.queue_view_action(ViewAction::Focus(target));
+                }
+            }
+            _ => {}
+        }
+        PluginDispatch::Handled
     }
 
     fn handle_normal_char(
@@ -1877,6 +1996,10 @@ impl ModeVimPlugin {
                 }
                 PluginDispatch::Handled
             }
+            "vim.toggle_wrap" => {
+                self.set_soft_wrap(None, ctx);
+                PluginDispatch::Handled
+            }
             _ => PluginDispatch::Pass,
         }
     }
@@ -2129,6 +2252,127 @@ fn workspace_view_count(workspace: &Workspace) -> usize {
     let mut leaves = Vec::new();
     root.collect_leaves(&mut leaves);
     leaves.len()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+fn cycle_split_leaf(workspace: &Workspace, current: ViewId, delta: isize) -> Option<ViewId> {
+    let root = workspace.root_split()?;
+    let mut leaves = Vec::new();
+    root.collect_leaves(&mut leaves);
+    let len = leaves.len();
+    if len <= 1 {
+        return None;
+    }
+    let idx = leaves.iter().position(|&id| id == current)?;
+    let step = delta.unsigned_abs() % len;
+    let next = if delta >= 0 {
+        (idx + step) % len
+    } else {
+        (idx + len - step) % len
+    };
+    leaves.get(next).copied()
+}
+
+fn collect_normalized_rects(
+    node: &SplitNode,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    out: &mut Vec<(ViewId, [f32; 4])>,
+) {
+    match node {
+        SplitNode::Leaf { view_id } => out.push((*view_id, [x, y, w, h])),
+        SplitNode::Split {
+            direction,
+            ratio_milli,
+            first,
+            second,
+        } => {
+            let r = (*ratio_milli as f32 / 1000.0).clamp(0.1, 0.9);
+            match direction {
+                SplitDirection::Vertical => {
+                    let w1 = w * r;
+                    collect_normalized_rects(first, x, y, w1, h, out);
+                    collect_normalized_rects(second, x + w1, y, w - w1, h, out);
+                }
+                SplitDirection::Horizontal => {
+                    let h1 = h * r;
+                    collect_normalized_rects(first, x, y, w, h1, out);
+                    collect_normalized_rects(second, x, y + h1, w, h - h1, out);
+                }
+            }
+        }
+    }
+}
+
+fn neighbor_split_leaf(workspace: &Workspace, current: ViewId, dir: WindowDir) -> Option<ViewId> {
+    let root = workspace.root_split()?;
+    let mut rects = Vec::new();
+    collect_normalized_rects(root, 0.0, 0.0, 1.0, 1.0, &mut rects);
+    let (_, [cx, cy, cw, ch]) = rects.iter().find(|(id, _)| *id == current).copied()?;
+    let center_x = cx + cw * 0.5;
+    let center_y = cy + ch * 0.5;
+
+    let mut best: Option<(ViewId, (bool, f32))> = None;
+    for (vid, [rx, ry, rw, rh]) in rects {
+        if vid == current {
+            continue;
+        }
+        let r_cx = rx + rw * 0.5;
+        let r_cy = ry + rh * 0.5;
+        let overlap_y = ry < cy + ch - 1e-4 && ry + rh > cy + 1e-4;
+        let overlap_x = rx < cx + cw - 1e-4 && rx + rw > cx + 1e-4;
+        let (in_dir, overlaps_perp, primary_dist, secondary_dist) = match dir {
+            WindowDir::Left => (
+                rx + rw <= cx + 1e-4 || r_cx < center_x - 1e-4,
+                overlap_y,
+                center_x - r_cx,
+                (center_y - r_cy).abs(),
+            ),
+            WindowDir::Right => (
+                rx >= cx + cw - 1e-4 || r_cx > center_x + 1e-4,
+                overlap_y,
+                r_cx - center_x,
+                (center_y - r_cy).abs(),
+            ),
+            WindowDir::Up => (
+                ry + rh <= cy + 1e-4 || r_cy < center_y - 1e-4,
+                overlap_x,
+                center_y - r_cy,
+                (center_x - r_cx).abs(),
+            ),
+            WindowDir::Down => (
+                ry >= cy + ch - 1e-4 || r_cy > center_y + 1e-4,
+                overlap_x,
+                r_cy - center_y,
+                (center_x - r_cx).abs(),
+            ),
+        };
+        if !in_dir {
+            continue;
+        }
+        let dist = primary_dist + secondary_dist * 0.5;
+        let candidate = (overlaps_perp, dist);
+        let is_better = match best {
+            None => true,
+            Some((_, (best_overlap, best_dist))) => {
+                (candidate.0 && !best_overlap)
+                    || (candidate.0 == best_overlap && candidate.1 < best_dist)
+            }
+        };
+        if is_better {
+            best = Some((vid, candidate));
+        }
+    }
+    best.map(|(vid, _)| vid)
 }
 
 fn is_escape_chord(chord: &KeyChord) -> bool {

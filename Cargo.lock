@@ -2865,7 +2865,9 @@ version = "0.1.0"
 dependencies = [
  "rustybuzz",
  "slimvim-core",
+ "slimvim-plugins",
  "slimvim-protocol",
+ "slimvim-syntax",
  "swash",
  "thiserror 2.0.21",
 ]
@@ -2908,6 +2910,7 @@ dependencies = [
 name = "slimvim-wasm"
 version = "0.1.0"
 dependencies = [
+ "ropey",
  "serde",
  "serde_json",
  "slimvim-core",

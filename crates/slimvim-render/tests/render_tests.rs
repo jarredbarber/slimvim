@@ -1,15 +1,22 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use slimvim_core::{Buffer, BufferId, Selection, SelectionSet, Transaction, Workspace};
-use slimvim_protocol::{RgbaColor, ThemeTokens, Uri};
+use slimvim_core::{
+    Buffer, BufferId, Decoration, DecorationId, DecorationKind, FoldRange, MappingBias, Selection,
+    SelectionSet, SplitDirection, SplitNode, Transaction, ViewId, Viewport, VirtualLine, Workspace,
+};
+use slimvim_plugins::{OverlayItem, OverlayKind, OverlaySpec, ResolvedTheme};
+use slimvim_protocol::{RgbaColor, ThemeAppearance, ThemeTokens, Uri};
+use slimvim_render::RenderError;
 use slimvim_render::atlas::{
     FONT_NERD_SYMBOLS, FONT_PRIMARY, GlyphAtlas, GlyphKey, MIN_DPR, clamp_dpr,
 };
 use slimvim_render::frame::{
-    GLYPH_STRIDE_FLOATS, QUAD_STRIDE_FLOATS, RenderFrame, cursor_line_and_display_col,
+    FrameContext, GLYPH_STRIDE_FLOATS, HitTarget, LayerKind, QUAD_STRIDE_FLOATS, RenderClipRect,
+    RenderFrame, SplitLayout, compute_split_layout, cursor_line_and_display_col,
 };
 use slimvim_render::primitives::{
     PRIMITIVE_STRIDE_FLOATS, PrimitiveMetrics, UnderlineStyle, emit_box_or_block,
@@ -18,7 +25,7 @@ use slimvim_render::primitives::{
 use slimvim_render::shaper::{
     RenderCell, ShapeFaces, ShapedPlacement, shape_row_cells, shape_run_rustybuzz_for_test,
 };
-use slimvim_render::RenderError;
+use slimvim_syntax::SyntaxLanguage;
 
 fn font_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -516,4 +523,441 @@ fn render_frame_resolves_short_and_alpha_hex_theme_tokens() {
             && (cursor_rgba[3] - (0x80 as f32 / 255.0)).abs() < 1e-6,
         "unexpected cursor overlay rgba: {cursor_rgba:?}"
     );
+}
+
+#[test]
+fn recursive_split_layout_clips_panes_and_renders_independent_cursors_on_one_buffer() {
+    let primary = load_primary_font();
+    let mut atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let theme = ResolvedTheme::default();
+
+    // Nested split tree: Vertical (v1 | Horizontal (v2 / v3))
+    let tree = SplitNode::Split {
+        direction: SplitDirection::Vertical,
+        ratio_milli: 500,
+        first: Box::new(SplitNode::Leaf { view_id: ViewId(1) }),
+        second: Box::new(SplitNode::Split {
+            direction: SplitDirection::Horizontal,
+            ratio_milli: 500,
+            first: Box::new(SplitNode::Leaf { view_id: ViewId(2) }),
+            second: Box::new(SplitNode::Leaf { view_id: ViewId(3) }),
+        }),
+    };
+    let layout: SplitLayout = compute_split_layout(
+        Some(&tree),
+        RenderClipRect {
+            x: 0.0,
+            y: 0.0,
+            w: 800.0,
+            h: 576.0,
+        },
+        2.0,
+    );
+    assert_eq!(layout.panes.len(), 3);
+    assert_eq!(layout.dividers.len(), 2);
+    assert!(layout.panes[0].rect.x < layout.panes[1].rect.x);
+    assert!(layout.panes[1].rect.y < layout.panes[2].rect.y);
+
+    // Real workspace with two splits sharing one BufferId at different cursors and scroll offsets
+    let mut ws = Workspace::new();
+    let uri = Uri::parse("file:///tmp/split.txt").unwrap();
+    let text = (0..30)
+        .map(|i| format!("line_{i:02}_content"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (buf_id, v1) = ws.open_buffer(uri, &text, None, None).unwrap();
+    let v2 = ws.split_view(v1, SplitDirection::Vertical, None).unwrap();
+
+    // v1 at line 0 col 2; v2 (active) scrolled to line 10 with cursor on line 12
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(v1)
+            .set_selections(SelectionSet::single(Selection::cursor(2)))
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap();
+    let line12_start = ws.buffer(buf_id).unwrap().rope().line_to_byte(12);
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(v2)
+            .set_selections(SelectionSet::single(Selection::cursor(line12_start + 5)))
+            .viewport(Viewport {
+                scroll_line: 10,
+                scroll_col: 0,
+                width_cols: 40,
+                height_rows: 15,
+                soft_wrap: false,
+            })
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap();
+
+    let mut frame = RenderFrame::default();
+    let ctx = FrameContext {
+        active_mode: "normal",
+        ..FrameContext::default()
+    };
+    frame.rebuild_with_context(&ws, &theme, &ctx, &mut atlas, 800, 600);
+
+    let pane_layers: Vec<_> = frame
+        .layers
+        .iter()
+        .filter(|l| l.kind == LayerKind::Pane)
+        .collect();
+    assert_eq!(pane_layers.len(), 2);
+    assert!(!pane_layers[0].is_active);
+    assert!(pane_layers[1].is_active);
+    assert!(pane_layers[0].clip_rect.x + pane_layers[0].clip_rect.w <= pane_layers[1].clip_rect.x);
+
+    // Every glyph in each pane must fall inside that pane's clip_rect
+    for layer in &pane_layers {
+        let glyphs = &frame.glyph_instances
+            [layer.glyph.start * GLYPH_STRIDE_FLOATS..(layer.glyph.start + layer.glyph.count) * GLYPH_STRIDE_FLOATS];
+        for g in glyphs.as_chunks::<GLYPH_STRIDE_FLOATS>().0.iter() {
+            assert!(
+                g[0] >= layer.clip_rect.x - 1.0 && g[0] < layer.clip_rect.x + layer.clip_rect.w + 1.0,
+                "glyph x={} outside pane {:?}",
+                g[0],
+                layer.clip_rect
+            );
+            assert!(
+                g[1] >= layer.clip_rect.y - 1.0 && g[1] < layer.clip_rect.y + layer.clip_rect.h + 1.0,
+                "glyph y={} outside pane {:?}",
+                g[1],
+                layer.clip_rect
+            );
+        }
+        // Each pane emits its own cursor overlay quad inside its own clip_rect
+        assert!(layer.overlay.count > 0);
+        let ov = &frame.overlay_instances
+            [layer.overlay.start * QUAD_STRIDE_FLOATS..(layer.overlay.start + layer.overlay.count) * QUAD_STRIDE_FLOATS];
+        assert!(ov[0] >= layer.clip_rect.x && ov[0] < layer.clip_rect.x + layer.clip_rect.w);
+    }
+
+    // Status layer exists and carries split divider + status bar
+    assert!(frame.layers.iter().any(|l| l.kind == LayerKind::Status));
+    assert_ne!(
+        pane_layers[0].overlay.start, pane_layers[1].overlay.start,
+        "independent panes must have distinct overlay ranges"
+    );
+}
+
+#[test]
+fn visual_projection_soft_wrap_folds_virtual_lines_and_hit_test_round_trips() {
+    let primary = load_primary_font();
+    let mut atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let theme = ResolvedTheme::default();
+
+    let mut ws = Workspace::new();
+    let uri = Uri::parse("file:///tmp/wrap_fold.txt").unwrap();
+    // Line 0 wraps across 2+ rows at narrow width, lines 1..=3 folded, line 4 normal
+    let text = "0123456789abcdefghijklmnopqrstuvwxyz\nfold_start\nfolded_a\nfolded_b\nafter_fold";
+    let (buf_id, v1) = ws.open_buffer(uri, text, None, None).unwrap();
+    let v2 = ws.split_view(v1, SplitDirection::Vertical, None).unwrap();
+
+    ws.view_mut(v1).unwrap().viewport.soft_wrap = true;
+    ws.view_mut(v1).unwrap().add_fold(FoldRange {
+        start_line: 1,
+        end_line: 3,
+        placeholder: None,
+    });
+    ws.view_mut(v1).unwrap().add_virtual_line(VirtualLine {
+        after_logical_line: 1,
+        text: "// virtual hint".to_owned(),
+        style_token: Some("info".to_owned()),
+    });
+
+    let mut frame = RenderFrame::default();
+    frame.rebuild_with_context(&ws, &theme, &FrameContext::default(), &mut atlas, 500, 300);
+
+    // Hit test inside left pane (v1) on wrapped continuation row (row 1) -> logical_line 0, byte_col > 0
+    let p1 = frame.pane_rect(v1).unwrap();
+    let p2 = frame.pane_rect(v2).unwrap();
+    let (text_cols_1, _) = frame.pane_text_dims(v1).unwrap();
+    let gutter_px = (RenderFrame::gutter_cols_for_line_count(
+        ((p1.w / atlas.cell_width).floor() as usize).max(1),
+        5,
+    ) as f32)
+        * atlas.cell_width;
+
+    let hit_wrap: HitTarget = frame
+        .hit_test(
+            &ws,
+            p1.x + gutter_px + 2.0 * atlas.cell_width,
+            p1.y + 1.5 * atlas.cell_height,
+            atlas.cell_width,
+            atlas.cell_height,
+        )
+        .unwrap();
+    assert_eq!(hit_wrap.view_id, v1);
+    assert_eq!(hit_wrap.logical_line, 0);
+    assert_eq!(hit_wrap.byte_col, text_cols_1 + 2);
+
+    // Hit test inside right pane (v2) routes to v2
+    let hit_right = frame
+        .hit_test(
+            &ws,
+            p2.x + gutter_px + 3.0 * atlas.cell_width,
+            p2.y + 0.5 * atlas.cell_height,
+            atlas.cell_width,
+            atlas.cell_height,
+        )
+        .unwrap();
+    assert_eq!(hit_right.view_id, v2);
+    assert_eq!(hit_right.logical_line, 0);
+    assert_eq!(hit_right.byte_col, 3);
+
+    // Verify fold summary and virtual line text rendered in v1 glyphs
+    assert!(ws.buffer(buf_id).is_some());
+    assert!(!frame.glyph_instances.is_empty());
+    // Ensure v1's logical_to_visual matches hit_wrap round-trip
+    let buf = ws.buffer(buf_id).unwrap();
+    let mut proj_view = ws.view(v1).unwrap().clone();
+    let (tc, tr) = frame.pane_text_dims(v1).unwrap();
+    proj_view.viewport.width_cols = tc;
+    proj_view.viewport.height_rows = tr;
+    let proj = proj_view.project_viewport(buf);
+    assert!(proj.rows.iter().any(|r| r.is_folded_summary && r.folded_line_count == 2));
+    assert!(proj.rows.iter().any(|r| r.virtual_line.is_some()));
+    assert_eq!(
+        proj.logical_to_visual(buf, hit_wrap.logical_line, hit_wrap.byte_col),
+        Some((1, 2))
+    );
+}
+
+#[test]
+fn viewport_syntax_highlights_and_anchored_decorations_emit_theme_colors() {
+    let primary = load_primary_font();
+    let mut atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+
+    let mut syntax = BTreeMap::new();
+    syntax.insert("keyword".to_owned(), "#ff00aa".to_owned());
+    syntax.insert("string".to_owned(), "#00ff88".to_owned());
+    syntax.insert("number".to_owned(), "#33aaff".to_owned());
+    let mut diagnostics = BTreeMap::new();
+    diagnostics.insert("error".to_owned(), "#ff3344".to_owned());
+    let theme = ResolvedTheme::from_tokens(&ThemeTokens {
+        name: "syntax-test".to_owned(),
+        appearance: ThemeAppearance::Dark,
+        background: "#101216".to_owned(),
+        foreground: "#dddddd".to_owned(),
+        syntax,
+        diagnostics,
+        ..ThemeTokens::default()
+    })
+    .unwrap();
+
+    let mut ws = Workspace::new();
+    let uri = Uri::parse("file:///tmp/demo.rs").unwrap();
+    // 20 lines; number literal 999 only appears on offscreen line 18 (outside 5-row viewport)
+    let mut lines = vec!["fn alpha() { let msg = \"hi\"; }".to_owned()];
+    for i in 1..20 {
+        if i == 18 {
+            lines.push("fn offscreen_18() -> i32 { 999 }".to_owned());
+        } else {
+            lines.push(format!("fn offscreen_{i}() {{ let s = \"off\"; }}"));
+        }
+    }
+    let src = lines.join("\n");
+    let (buf_id, view_id) = ws
+        .open_buffer(uri, &src, None, Some(SyntaxLanguage::Rust))
+        .unwrap();
+
+    // Add an anchored diagnostic + search decoration on line 0
+    let msg_start = src.find("msg").unwrap();
+    let hi_start = src.find("\"hi\"").unwrap();
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .add_decoration(Decoration {
+                id: DecorationId(1),
+                namespace: "lsp".to_owned(),
+                kind: DecorationKind::Diagnostic,
+                start_byte: msg_start,
+                end_byte: msg_start + 3,
+                start_bias: MappingBias::Left,
+                end_bias: MappingBias::Right,
+                label: Some("unused".to_owned()),
+                style_token: Some("error".to_owned()),
+            })
+            .add_decoration(Decoration {
+                id: DecorationId(2),
+                namespace: "search".to_owned(),
+                kind: DecorationKind::Search,
+                start_byte: hi_start,
+                end_byte: hi_start + 4,
+                start_bias: MappingBias::Left,
+                end_bias: MappingBias::Right,
+                label: None,
+                style_token: None,
+            })
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap();
+
+    let mut frame = RenderFrame::default();
+    // Small height: only ~4 text rows visible
+    frame.rebuild_with_context(&ws, &theme, &FrameContext::default(), &mut atlas, 600, 120);
+
+    let kw_rgba = RgbaColor::rgb(0xff, 0x00, 0xaa).to_f32_array();
+    let str_rgba = RgbaColor::rgb(0x00, 0xff, 0x88).to_f32_array();
+    let num_rgba = RgbaColor::rgb(0x33, 0xaa, 0xff).to_f32_array();
+    let err_rgba = RgbaColor::rgb(0xff, 0x33, 0x44).to_f32_array();
+
+    let has_kw = frame
+        .glyph_instances
+        .as_chunks::<GLYPH_STRIDE_FLOATS>()
+        .0
+        .iter()
+        .any(|g| (g[8] - kw_rgba[0]).abs() < 1e-4 && (g[9] - kw_rgba[1]).abs() < 1e-4 && (g[10] - kw_rgba[2]).abs() < 1e-4);
+    let has_str = frame
+        .glyph_instances
+        .as_chunks::<GLYPH_STRIDE_FLOATS>()
+        .0
+        .iter()
+        .any(|g| (g[8] - str_rgba[0]).abs() < 1e-4 && (g[9] - str_rgba[1]).abs() < 1e-4 && (g[10] - str_rgba[2]).abs() < 1e-4);
+    let has_offscreen_num = frame
+        .glyph_instances
+        .as_chunks::<GLYPH_STRIDE_FLOATS>()
+        .0
+        .iter()
+        .any(|g| (g[8] - num_rgba[0]).abs() < 1e-4 && (g[9] - num_rgba[1]).abs() < 1e-4 && (g[10] - num_rgba[2]).abs() < 1e-4);
+    assert!(has_kw, "expected keyword syntax glyph color");
+    assert!(has_str, "expected string syntax glyph color");
+    assert!(!has_offscreen_num, "offscreen line 18 syntax color must not be emitted");
+    assert!(frame.row_texts.iter().all(|r| !r.contains("offscreen_18")));
+
+    // Diagnostic underline primitive emitted with error color
+    let has_diag_prim = frame
+        .primitive_instances
+        .as_chunks::<PRIMITIVE_STRIDE_FLOATS>()
+        .0
+        .iter()
+        .any(|p| (p[4] - err_rgba[0]).abs() < 1e-4 && (p[5] - err_rgba[1]).abs() < 1e-4 && (p[6] - err_rgba[2]).abs() < 1e-4);
+    assert!(has_diag_prim, "expected diagnostic underline primitive");
+
+    // Insert 2 spaces at byte 0: anchored diagnostic shifts forward and remains rendered
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .replace(0, 0, "  ")
+            .build(),
+    )
+    .unwrap();
+    let shifted_diag = &ws.buffer(buf_id).unwrap().decorations()[0];
+    assert_eq!(shifted_diag.start_byte, msg_start + 2);
+    frame.rebuild_with_context(&ws, &theme, &FrameContext::default(), &mut atlas, 600, 120);
+    assert!(
+        frame
+            .primitive_instances
+            .as_chunks::<PRIMITIVE_STRIDE_FLOATS>()
+            .0
+            .iter()
+            .any(|p| (p[4] - err_rgba[0]).abs() < 1e-4)
+    );
+}
+
+#[test]
+fn render_frame_packs_command_line_picker_overlay_and_status_bar() {
+    let primary = load_primary_font();
+    let mut atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let theme = ResolvedTheme::default();
+
+    let mut ws = Workspace::new();
+    let uri = Uri::parse("file:///tmp/app.rs").unwrap();
+    let (buf_id, view_id) = ws.open_buffer(uri, "fn main() {}", None, None).unwrap();
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .replace(0, 0, "// ")
+            .build(),
+    )
+    .unwrap();
+
+    let mut frame = RenderFrame::default();
+
+    // 1. CommandLine overlay (`:` prompt) + status bar reflects mode, filename, dirty `[+]`, and message
+    let cmd_overlay = OverlaySpec {
+        id: "mode_vim.cmdline".to_owned(),
+        kind: OverlayKind::CommandLine,
+        title: "Command".to_owned(),
+        prompt: ":".to_owned(),
+        input: "vsp lib.rs".to_owned(),
+        items: Vec::new(),
+        selected_index: 0,
+        captures_focus: true,
+    };
+    let cmd_ctx = FrameContext {
+        active_mode: "command",
+        pending_operator: None,
+        status_message: Some("Ready"),
+        active_overlay: Some(&cmd_overlay),
+        read_only: false,
+    };
+    frame.rebuild_with_context(&ws, &theme, &cmd_ctx, &mut atlas, 800, 600);
+    assert!(frame.status_text().contains("COMMAND"));
+    assert!(frame.status_text().contains("app.rs"));
+    assert!(frame.status_text().contains("[+]"));
+    assert!(frame.status_text().contains("Ln 1, Col 4"));
+    let cmd_layer = frame
+        .layers
+        .iter()
+        .find(|l| l.kind == LayerKind::Overlay)
+        .expect("expected CommandLine overlay layer");
+    assert!(cmd_layer.bg.count > 0);
+    assert!(cmd_layer.glyph.count > 0);
+    assert!(cmd_layer.overlay.count > 0);
+
+    // Long URI + status message must still preserve right-aligned cursor Ln/Col
+    let long_ctx = FrameContext {
+        active_mode: "normal",
+        pending_operator: None,
+        status_message: Some("a very long transient status message that exceeds the viewport"),
+        active_overlay: None,
+        read_only: false,
+    };
+    frame.rebuild_with_context(&ws, &theme, &long_ctx, &mut atlas, 400, 300);
+    assert!(frame.status_text().contains("Ln 1, Col 4"));
+
+    // 2. Picker overlay with items and selected index
+    let picker_overlay = OverlaySpec {
+        id: "picker.overlay".to_owned(),
+        kind: OverlayKind::Picker,
+        title: "Picker (Files)".to_owned(),
+        prompt: "files> ".to_owned(),
+        input: "lib".to_owned(),
+        items: vec![
+            OverlayItem {
+                id: "1".to_owned(),
+                label: "src/main.rs".to_owned(),
+                detail: Some("120 B".to_owned()),
+            },
+            OverlayItem {
+                id: "2".to_owned(),
+                label: "src/lib.rs".to_owned(),
+                detail: Some("420 B".to_owned()),
+            },
+        ],
+        selected_index: 1,
+        captures_focus: true,
+    };
+    let picker_ctx = FrameContext {
+        active_mode: "normal",
+        pending_operator: Some("d"),
+        status_message: None,
+        active_overlay: Some(&picker_overlay),
+        read_only: false,
+    };
+    frame.rebuild_with_context(&ws, &theme, &picker_ctx, &mut atlas, 800, 600);
+    let picker_layer = frame
+        .layers
+        .iter()
+        .find(|l| l.kind == LayerKind::Overlay)
+        .expect("expected Picker overlay layer");
+    assert!(picker_layer.bg.count >= 2, "expected modal bg + selected row bg");
+    assert!(picker_layer.glyph.count > 10, "expected title + prompt + candidate glyphs");
+    assert!(picker_layer.overlay.count > 0, "expected input cursor");
 }

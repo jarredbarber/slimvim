@@ -34,7 +34,7 @@ pub use fuzzy::{
     FuzzyScratch, PreparedCandidate, PreparedQuery, fuzzy_match_path, fuzzy_match_prepared,
     prepare_path_chars,
 };
-pub use host::{DispatchReport, FocusRouter, FocusTarget, HostBootstrap, HostError};
+pub use host::{CommittedWalTx, DispatchReport, FocusRouter, FocusTarget, HostBootstrap, HostError};
 pub use keymap::{
     ChordOutcome, KeymapEntry, KeymapError, KeymapResolver, KeymapSource, PendingOperator,
     PendingOperatorSpec, ResolvedBinding, normalize_key_chord, parse_key_sequence,

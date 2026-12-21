@@ -49,6 +49,16 @@ test('encodeKeyboardEventToIntent maps keys and skips composing events', () => {
 
   expect(
     encodeKeyboardEventToIntent({
+      key: 'Dead',
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: false,
+    }),
+  ).toBeNull();
+
+  expect(
+    encodeKeyboardEventToIntent({
       key: 'Shift',
       ctrlKey: false,
       altKey: false,
@@ -58,9 +68,10 @@ test('encodeKeyboardEventToIntent maps keys and skips composing events', () => {
   ).toBeNull();
 });
 
-test('WebGL2View builds fresh TypedArray views over memory.buffer across memory.grow()', () => {
+test('WebGL2View builds fresh TypedArray views over memory.buffer across layers and memory.grow()', () => {
   const memory = new WebAssembly.Memory({ initial: 1, maximum: 8 });
   const uploadedPayloads: Array<{ kind: 'atlas' | 'vbo'; bytes: Uint8Array }> = [];
+  const scissorCalls: Array<[number, number, number, number]> = [];
 
   const mockGl = {
     VERTEX_SHADER: 0x8b31,
@@ -144,7 +155,9 @@ test('WebGL2View builds fresh TypedArray views over memory.buffer across memory.
     viewport: () => {},
     clearColor: () => {},
     clear: () => {},
-    scissor: () => {},
+    scissor: (x: number, y: number, w: number, h: number) => {
+      scissorCalls.push([x, y, w, h]);
+    },
     useProgram: () => {},
     uniform2f: () => {},
     uniform1f: () => {},
@@ -184,9 +197,23 @@ test('WebGL2View builds fresh TypedArray views over memory.buffer across memory.
     clip_y: () => 0,
     clip_w: () => 800,
     clip_h: () => 600,
-    bg_count: () => 1,
+    layer_count: () => 2,
+    layer_kind: (i: number) => (i === 0 ? 1 : 2),
+    layer_clip_x: (i: number) => (i === 0 ? 0 : 400),
+    layer_clip_y: () => 0,
+    layer_clip_w: () => 400,
+    layer_clip_h: () => 600,
+    layer_bg_start: (i: number) => (i === 0 ? 0 : 1),
+    layer_bg_count: () => 1,
+    layer_glyph_start: () => 0,
+    layer_glyph_count: () => 0,
+    layer_primitive_start: () => 0,
+    layer_primitive_count: () => 0,
+    layer_overlay_start: () => 0,
+    layer_overlay_count: () => 0,
+    bg_count: () => 2,
     bg_ptr: () => 0,
-    bg_len: () => 8,
+    bg_len: () => 16,
     glyph_count: () => 0,
     glyph_ptr: () => 0,
     glyph_len: () => 0,
@@ -198,18 +225,30 @@ test('WebGL2View builds fresh TypedArray views over memory.buffer across memory.
     overlay_len: () => 0,
   } as unknown as SlimVimEditor;
 
+  new Float32Array(memory.buffer, 0, 16).set([
+    1, 2, 3, 4, 0.5, 0.5, 0.5, 1.0,
+    401, 2, 3, 4, 0.2, 0.3, 0.4, 1.0,
+  ]);
+
   view.render(mockEditor);
-  expect(uploadedPayloads).toHaveLength(2);
+  expect(uploadedPayloads).toHaveLength(3);
+  expect(scissorCalls).toEqual([
+    [0, 0, 400, 600],
+    [400, 0, 400, 600],
+  ]);
 
   // Grow WASM memory (detaches the previous memory.buffer!) and mutate new buffer
   memory.grow(2);
   atlasDirty = true;
-  new Float32Array(memory.buffer, 0, 8).set([9, 8, 7, 6, 1, 0, 0, 1]);
+  new Float32Array(memory.buffer, 0, 16).set([
+    9, 8, 7, 6, 1, 0, 0, 1,
+    409, 8, 7, 6, 0, 1, 0, 1,
+  ]);
   new Uint8Array(memory.buffer, 128, 4).set([99, 88, 77, 66]);
 
   uploadedPayloads.length = 0;
   view.render(mockEditor);
-  expect(uploadedPayloads).toHaveLength(2);
+  expect(uploadedPayloads).toHaveLength(3);
   expect(Array.from(uploadedPayloads[0].bytes)).toEqual([99, 88, 77, 66]);
   const vboFloats = new Float32Array(
     uploadedPayloads[1].bytes.buffer,
@@ -217,6 +256,12 @@ test('WebGL2View builds fresh TypedArray views over memory.buffer across memory.
     8,
   );
   expect(Array.from(vboFloats)).toEqual([9, 8, 7, 6, 1, 0, 0, 1]);
+  const vboFloatsLayer2 = new Float32Array(
+    uploadedPayloads[2].bytes.buffer,
+    uploadedPayloads[2].bytes.byteOffset,
+    8,
+  );
+  expect(Array.from(vboFloatsLayer2)).toEqual([409, 8, 7, 6, 0, 1, 0, 1]);
   view.dispose();
 });
 
@@ -268,11 +313,13 @@ test('browser fetches external fonts, connects over WebSocket, edits and saves f
     expect(stats.overlayCount).toBeGreaterThan(0);
     expect(stats.uniqueColors).toBeGreaterThanOrEqual(2);
 
-    // Focus canvas, type text, verify dirty flag + row update
-    await page.locator('#editor-canvas').click();
+    // Focus canvas at line 0, enter Insert mode, type text, return to Normal mode, verify dirty flag + row update
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await page.keyboard.press('i');
     await page.keyboard.press('End');
     await page.keyboard.press('Enter');
     await page.keyboard.type('from playwright', { delay: 5 });
+    await page.keyboard.press('Escape');
 
     await page.waitForFunction(() => window.__slimvim?.getRowText(1).includes('from playwright'));
     expect(await page.evaluate(() => window.__slimvim!.isDirty())).toBe(true);
@@ -288,7 +335,9 @@ test('browser fetches external fonts, connects over WebSocket, edits and saves f
     // Trigger WASM memory.grow() and verify rendering + input still work with zero detached buffers
     const grown = await page.evaluate(() => window.__slimvim!.triggerMemoryGrow(4));
     expect(grown.nextBytes).toBeGreaterThan(grown.prevBytes);
+    await page.keyboard.press('A');
     await page.keyboard.type('!', { delay: 5 });
+    await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__slimvim?.getRowText(1).includes('from playwright!'));
     const afterGrowStats = await sampleCanvasUniqueColors(page, { width: 400, height: 200 });
     expect(afterGrowStats.glError).toBe(0);

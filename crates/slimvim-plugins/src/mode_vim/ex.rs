@@ -23,6 +23,7 @@ pub enum ExCommand {
     BufferPrev {
         count: isize,
     },
+    SetWrap(Option<bool>),
     Noop,
     Unknown(String),
 }
@@ -60,6 +61,12 @@ impl ExCommand {
             },
             "bn" | "bnext" => Self::BufferNext { count: 1 },
             "bp" | "bprev" | "bprevious" => Self::BufferPrev { count: 1 },
+            "set" => match rest {
+                Some("wrap") => Self::SetWrap(Some(true)),
+                Some("nowrap") => Self::SetWrap(Some(false)),
+                Some("wrap!") => Self::SetWrap(None),
+                _ => Self::Unknown(trimmed.to_owned()),
+            },
             _ => Self::Unknown(trimmed.to_owned()),
         }
     }

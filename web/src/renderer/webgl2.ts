@@ -478,6 +478,100 @@ export class WebGL2View {
     gl.scissor(sx, sy, sw, sh);
   }
 
+  private drawLayerContents(
+    editor: SlimVimEditor,
+    idx: number,
+    bgAll: Float32Array,
+    glyphAll: Float32Array,
+    primitiveAll: Float32Array,
+    overlayAll: Float32Array,
+    w: number,
+    h: number,
+  ): void {
+    const cx = editor.layer_clip_x(idx);
+    const cy = editor.layer_clip_y(idx);
+    const cw = editor.layer_clip_w(idx);
+    const ch = editor.layer_clip_h(idx);
+    if (cw <= 0 || ch <= 0) return;
+
+    this.setScissorTopLeft(cx, cy, cw, ch, w, h);
+
+    const bgStart = editor.layer_bg_start(idx);
+    const bgCount = editor.layer_bg_count(idx);
+    if (bgCount > 0) {
+      this.quadVboCapacityBytes = this.drawInstancedPass(
+        this.quadProgram,
+        this.quadResolutionLoc,
+        this.quadVao,
+        this.quadInstanceVbo,
+        this.quadVboCapacityBytes,
+        bgAll.subarray(bgStart * 8, (bgStart + bgCount) * 8),
+        w,
+        h,
+        bgCount,
+        (ctx) => {
+          ctx.uniform1f(this.quadAlphaScaleLoc, 1.0);
+        },
+      );
+    }
+
+    const glyphStart = editor.layer_glyph_start(idx);
+    const glyphCount = editor.layer_glyph_count(idx);
+    if (glyphCount > 0) {
+      this.glyphVboCapacityBytes = this.drawInstancedPass(
+        this.glyphProgram,
+        this.glyphResolutionLoc,
+        this.glyphVao,
+        this.glyphInstanceVbo,
+        this.glyphVboCapacityBytes,
+        glyphAll.subarray(glyphStart * 12, (glyphStart + glyphCount) * 12),
+        w,
+        h,
+        glyphCount,
+        (ctx) => {
+          ctx.uniform1i(this.glyphAtlasLoc, 0);
+          ctx.activeTexture(ctx.TEXTURE0);
+          ctx.bindTexture(ctx.TEXTURE_2D, this.atlasTexture);
+        },
+      );
+    }
+
+    const primStart = editor.layer_primitive_start(idx);
+    const primCount = editor.layer_primitive_count(idx);
+    if (primCount > 0) {
+      this.primitiveVboCapacityBytes = this.drawInstancedPass(
+        this.primitiveProgram,
+        this.primitiveResolutionLoc,
+        this.primitiveVao,
+        this.primitiveInstanceVbo,
+        this.primitiveVboCapacityBytes,
+        primitiveAll.subarray(primStart * 12, (primStart + primCount) * 12),
+        w,
+        h,
+        primCount,
+      );
+    }
+
+    const ovStart = editor.layer_overlay_start(idx);
+    const ovCount = editor.layer_overlay_count(idx);
+    if (ovCount > 0) {
+      this.quadVboCapacityBytes = this.drawInstancedPass(
+        this.quadProgram,
+        this.quadResolutionLoc,
+        this.quadVao,
+        this.quadInstanceVbo,
+        this.quadVboCapacityBytes,
+        overlayAll.subarray(ovStart * 8, (ovStart + ovCount) * 8),
+        w,
+        h,
+        ovCount,
+        (ctx) => {
+          ctx.uniform1f(this.quadAlphaScaleLoc, 1.0);
+        },
+      );
+    }
+  }
+
   render(editor: SlimVimEditor): void {
     if (this.disposed) return;
     const gl = this.gl;
@@ -491,6 +585,22 @@ export class WebGL2View {
     gl.clearColor(editor.default_bg_r(), editor.default_bg_g(), editor.default_bg_b(), 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
+    // Construct fresh TypedArray views over memory.buffer per draw so memory.grow() never detaches views.
+    const bgAll = this.wasmFloatSlice(editor.bg_ptr(), editor.bg_len());
+    const glyphAll = this.wasmFloatSlice(editor.glyph_ptr(), editor.glyph_len());
+    const primitiveAll = this.wasmFloatSlice(editor.primitive_ptr(), editor.primitive_len());
+    const overlayAll = this.wasmFloatSlice(editor.overlay_ptr(), editor.overlay_len());
+
+    const layerCount = typeof editor.layer_count === 'function' ? editor.layer_count() : 0;
+    if (layerCount > 0) {
+      for (let i = 0; i < layerCount; i += 1) {
+        this.drawLayerContents(editor, i, bgAll, glyphAll, primitiveAll, overlayAll, w, h);
+      }
+      gl.disable(gl.SCISSOR_TEST);
+      gl.bindVertexArray(null);
+      return;
+    }
+
     this.setScissorTopLeft(
       editor.clip_x(),
       editor.clip_y(),
@@ -502,14 +612,13 @@ export class WebGL2View {
 
     const bgCount = editor.bg_count();
     if (bgCount > 0) {
-      const bgData = this.wasmFloatSlice(editor.bg_ptr(), editor.bg_len());
       this.quadVboCapacityBytes = this.drawInstancedPass(
         this.quadProgram,
         this.quadResolutionLoc,
         this.quadVao,
         this.quadInstanceVbo,
         this.quadVboCapacityBytes,
-        bgData,
+        bgAll,
         w,
         h,
         bgCount,
@@ -521,14 +630,13 @@ export class WebGL2View {
 
     const glyphCount = editor.glyph_count();
     if (glyphCount > 0) {
-      const glyphData = this.wasmFloatSlice(editor.glyph_ptr(), editor.glyph_len());
       this.glyphVboCapacityBytes = this.drawInstancedPass(
         this.glyphProgram,
         this.glyphResolutionLoc,
         this.glyphVao,
         this.glyphInstanceVbo,
         this.glyphVboCapacityBytes,
-        glyphData,
+        glyphAll,
         w,
         h,
         glyphCount,
@@ -542,14 +650,13 @@ export class WebGL2View {
 
     const primCount = editor.primitive_count();
     if (primCount > 0) {
-      const primData = this.wasmFloatSlice(editor.primitive_ptr(), editor.primitive_len());
       this.primitiveVboCapacityBytes = this.drawInstancedPass(
         this.primitiveProgram,
         this.primitiveResolutionLoc,
         this.primitiveVao,
         this.primitiveInstanceVbo,
         this.primitiveVboCapacityBytes,
-        primData,
+        primitiveAll,
         w,
         h,
         primCount,
@@ -558,14 +665,13 @@ export class WebGL2View {
 
     const overlayCount = editor.overlay_count();
     if (overlayCount > 0) {
-      const overlayData = this.wasmFloatSlice(editor.overlay_ptr(), editor.overlay_len());
       this.quadVboCapacityBytes = this.drawInstancedPass(
         this.quadProgram,
         this.quadResolutionLoc,
         this.quadVao,
         this.quadInstanceVbo,
         this.quadVboCapacityBytes,
-        overlayData,
+        overlayAll,
         w,
         h,
         overlayCount,

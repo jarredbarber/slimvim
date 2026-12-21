@@ -25,28 +25,22 @@ pub struct ResolvedTheme {
 impl Default for ResolvedTheme {
     fn default() -> Self {
         let tokens = ThemeTokens::default();
+        if let Ok(resolved) = Self::from_tokens(&tokens) {
+            return resolved;
+        }
         // ThemeTokens::default() uses valid hex literals; fallback constants avoid unwrap/expect.
         Self {
             name: tokens.name.clone(),
             appearance: tokens.appearance,
-            background: RgbaColor::parse_hex_token("background", &tokens.background)
-                .unwrap_or(RgbaColor::rgb(0x16, 0x18, 0x1d)),
-            foreground: RgbaColor::parse_hex_token("foreground", &tokens.foreground)
-                .unwrap_or(RgbaColor::rgb(0xe4, 0xe7, 0xef)),
-            selection: RgbaColor::parse_hex_token("selection", &tokens.selection)
-                .unwrap_or(RgbaColor::rgb(0x2d, 0x3b, 0x59)),
-            cursor: RgbaColor::parse_hex_token("cursor", &tokens.cursor)
-                .unwrap_or(RgbaColor::rgb(0xf6, 0xc1, 0x77)),
-            gutter_fg: RgbaColor::parse_hex_token("gutter_fg", &tokens.gutter_fg)
-                .unwrap_or(RgbaColor::rgb(0x6e, 0x76, 0x81)),
-            gutter_bg: RgbaColor::parse_hex_token("gutter_bg", &tokens.gutter_bg)
-                .unwrap_or(RgbaColor::rgb(0x16, 0x18, 0x1d)),
-            line_highlight: RgbaColor::parse_hex_token("line_highlight", &tokens.line_highlight)
-                .unwrap_or(RgbaColor::rgb(0x1f, 0x23, 0x2b)),
-            status_bg: RgbaColor::parse_hex_token("status_bg", &tokens.status_bg)
-                .unwrap_or(RgbaColor::rgb(0x1f, 0x23, 0x2b)),
-            status_fg: RgbaColor::parse_hex_token("status_fg", &tokens.status_fg)
-                .unwrap_or(RgbaColor::rgb(0xc7, 0xcd, 0xd9)),
+            background: RgbaColor::rgb(0x16, 0x18, 0x1d),
+            foreground: RgbaColor::rgb(0xe4, 0xe7, 0xef),
+            selection: RgbaColor::rgb(0x2d, 0x3b, 0x59),
+            cursor: RgbaColor::rgb(0xf6, 0xc1, 0x77),
+            gutter_fg: RgbaColor::rgb(0x6e, 0x76, 0x81),
+            gutter_bg: RgbaColor::rgb(0x16, 0x18, 0x1d),
+            line_highlight: RgbaColor::rgb(0x1f, 0x23, 0x2b),
+            status_bg: RgbaColor::rgb(0x1f, 0x23, 0x2b),
+            status_fg: RgbaColor::rgb(0xc7, 0xcd, 0xd9),
             syntax: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
             tokens,
@@ -138,6 +132,40 @@ impl ResolvedTheme {
     #[must_use]
     pub fn diagnostic_color(&self, severity: &str) -> RgbaColor {
         self.try_diagnostic_color(severity).unwrap_or(self.foreground)
+    }
+
+    /// Resolve an arbitrary semantic style token (diagnostic severity, hex color, UI token, or syntax capture).
+    #[must_use]
+    pub fn try_style_token(&self, token: &str) -> Option<RgbaColor> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with('#') {
+            return RgbaColor::parse_hex(trimmed).ok();
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let diag_key = lower.strip_prefix("diagnostic.").unwrap_or(&lower);
+        if let Some(c) = self.try_diagnostic_color(diag_key) {
+            return Some(c);
+        }
+        match lower.as_str() {
+            "background" | "bg" => Some(self.background),
+            "foreground" | "fg" => Some(self.foreground),
+            "selection" | "search" => Some(self.selection),
+            "cursor" => Some(self.cursor),
+            "gutter_fg" | "gutter" => Some(self.gutter_fg),
+            "gutter_bg" => Some(self.gutter_bg),
+            "line_highlight" => Some(self.line_highlight),
+            "status_bg" => Some(self.status_bg),
+            "status_fg" => Some(self.status_fg),
+            _ => self.try_syntax_color(trimmed.strip_prefix("syntax.").unwrap_or(trimmed)),
+        }
+    }
+
+    #[must_use]
+    pub fn style_token(&self, token: &str) -> RgbaColor {
+        self.try_style_token(token).unwrap_or(self.foreground)
     }
 
     /// Generate CSS custom properties consumed by `DomTouchView` and host UI chrome.

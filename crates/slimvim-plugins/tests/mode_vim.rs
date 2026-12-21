@@ -1064,3 +1064,51 @@ fn crlf_line_lengths_and_motions_match_core_buffer_line_content_byte_len() {
     type_str(&mut host, "ggA!\x1b", 40);
     assert_eq!(active_text(&host), "abc!\r\né🦀\r\n\r\nlf_line\nlast");
 }
+
+#[test]
+fn ctrl_w_split_navigation_creation_closing_and_set_wrap() {
+    let uri = Uri::mem("test/splits.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "alpha\nbeta\ngamma");
+    let v1 = host.workspace().active_view_id().unwrap_or_else(|| panic!("v1"));
+
+    // `<C-w> v` creates a vertical split and focuses the new view
+    feed_keys(&mut host, &[chord_ctrl('w'), chord_char('v')], 10);
+    let v2 = host.workspace().active_view_id().unwrap_or_else(|| panic!("v2"));
+    assert_ne!(v1, v2);
+
+    // `<C-w> h` moves focus left to v1, `<C-w> l` moves right to v2
+    feed_keys(&mut host, &[chord_ctrl('w'), chord_char('h')], 20);
+    assert_eq!(host.workspace().active_view_id(), Some(v1));
+    feed_keys(&mut host, &[chord_ctrl('w'), chord_char('l')], 30);
+    assert_eq!(host.workspace().active_view_id(), Some(v2));
+
+    // `<C-w> s` creates a horizontal split below v2
+    feed_keys(&mut host, &[chord_ctrl('w'), chord_char('s')], 40);
+    let v3 = host.workspace().active_view_id().unwrap_or_else(|| panic!("v3"));
+    assert_ne!(v3, v1);
+    assert_ne!(v3, v2);
+
+    // `<C-w> k` moves up to v2, `<C-w> j` moves back down to v3
+    feed_keys(&mut host, &[chord_ctrl('w'), chord_char('k')], 50);
+    assert_eq!(host.workspace().active_view_id(), Some(v2));
+    feed_keys(&mut host, &[chord_ctrl('w'), chord_char('j')], 60);
+    assert_eq!(host.workspace().active_view_id(), Some(v3));
+
+    // `<C-w> w` cycles forward across leaves
+    feed_keys(&mut host, &[chord_ctrl('w'), chord_char('w')], 70);
+    assert_eq!(host.workspace().active_view_id(), Some(v1));
+
+    // `:set wrap` / `:set nowrap` / `:set wrap!` toggle active view soft_wrap without touching sibling
+    type_str(&mut host, ":set wrap\n", 80);
+    assert!(host.workspace().view(v1).is_some_and(|v| v.viewport.soft_wrap));
+    assert!(host.workspace().view(v2).is_some_and(|v| !v.viewport.soft_wrap));
+    type_str(&mut host, ":set nowrap\n", 90);
+    assert!(host.workspace().view(v1).is_some_and(|v| !v.viewport.soft_wrap));
+    type_str(&mut host, ":set wrap!\n", 100);
+    assert!(host.workspace().view(v1).is_some_and(|v| v.viewport.soft_wrap));
+
+    // `<C-w> c` closes active view
+    feed_keys(&mut host, &[chord_ctrl('w'), chord_char('c')], 110);
+    assert!(host.workspace().view(v1).is_none());
+    assert!(host.workspace().active_view_id().is_some());
+}
