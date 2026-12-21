@@ -22,6 +22,10 @@ pub enum ViewAction {
     },
     Undo(Option<ViewId>),
     Redo(Option<ViewId>),
+    CycleBuffer {
+        target_view: Option<ViewId>,
+        delta: isize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

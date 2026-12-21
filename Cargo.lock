@@ -1568,6 +1568,7 @@ dependencies = [
 name = "slimvim-plugins"
 version = "0.1.0"
 dependencies = [
+ "ropey",
  "serde",
  "serde_json",
  "slimvim-core",
