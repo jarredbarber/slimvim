@@ -14,7 +14,6 @@ arboard = { version = "3.7", default-features = false }
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 pollster = "1.0"
-slimvim-config = { path = "../slimvim-config" }
 slimvim-core = { path = "../slimvim-core" }
 slimvim-plugins = { path = "../slimvim-plugins" }
 slimvim-protocol = { path = "../slimvim-protocol" }
@@ -28,6 +27,8 @@ wgpu = { version = "29", default-features = false, features = ["std", "metal", "
 winit = "0.30"
 
 [dev-dependencies]
+axum = "0.8"
+slimvim-daemon = { path = "../slimvim-daemon" }
 tempfile = "3"
 
 [lints]
