@@ -525,25 +525,88 @@ impl EditorEngine {
         let end_line_start = rope.line_to_byte(end_line);
         let end_line_content_len = buf.line_content_byte_len(end_line).unwrap_or(0);
         let block_end_byte = end_line_start.saturating_add(end_line_content_len);
-        let start_char = rope.byte_to_char(block_start_byte);
-        let end_char = rope.byte_to_char(block_end_byte);
-        let old_block_text = rope.slice(start_char..end_char).to_string();
+        let old_block_len = block_end_byte.saturating_sub(block_start_byte);
 
-        let cursor_hint = view
+        let orig_cursor_rel = view
             .selections()
             .primary()
             .head
             .checked_sub(block_start_byte)
-            .filter(|&rel| rel <= old_block_text.len());
+            .filter(|&rel| rel <= old_block_len);
 
-        let Some((rel_start, rel_end, text)) =
-            diff_utf8_strings(&old_block_text, new_block_text, cursor_hint)
+        let mut normalized_old = String::with_capacity(old_block_len);
+        let mut norm_to_orig = Vec::with_capacity(old_block_len.saturating_add(1));
+        let mut norm_cursor_hint = None;
+        let mut orig_offset = 0usize;
+
+        for line_idx in start_line..=end_line {
+            let Some(line_slice) = rope.get_line(line_idx) else {
+                return Ok(false);
+            };
+            let line_start_byte = rope.line_to_byte(line_idx);
+            let content_bytes = rope_line_content_byte_len(line_slice);
+            let line_start_char = rope.line_to_char(line_idx);
+            let content_end_char = rope.byte_to_char(line_start_byte.saturating_add(content_bytes));
+            let content_slice =
+                line_slice.slice(..content_end_char.saturating_sub(line_start_char));
+            for chunk in content_slice.chunks() {
+                normalized_old.push_str(chunk);
+            }
+            for b in 0..content_bytes {
+                let rel = orig_offset.saturating_add(b);
+                if orig_cursor_rel == Some(rel) {
+                    norm_cursor_hint = Some(norm_to_orig.len());
+                }
+                norm_to_orig.push(rel);
+            }
+
+            let content_end_rel = orig_offset.saturating_add(content_bytes);
+            if line_idx < end_line {
+                let eol_bytes = line_slice.len_bytes().saturating_sub(content_bytes);
+                let next_rel = content_end_rel.saturating_add(eol_bytes);
+                if orig_cursor_rel
+                    .is_some_and(|rel| rel >= content_end_rel && rel < next_rel)
+                {
+                    norm_cursor_hint = Some(norm_to_orig.len());
+                }
+                norm_to_orig.push(content_end_rel);
+                normalized_old.push('\n');
+                orig_offset = next_rel;
+            } else {
+                if orig_cursor_rel == Some(content_end_rel) {
+                    norm_cursor_hint = Some(norm_to_orig.len());
+                }
+                norm_to_orig.push(content_end_rel);
+            }
+        }
+
+        let normalized_new: std::borrow::Cow<'_, str> = if new_block_text.contains("\r\n") {
+            std::borrow::Cow::Owned(new_block_text.replace("\r\n", "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(new_block_text)
+        };
+
+        let Some((norm_start, norm_end, text)) =
+            diff_utf8_strings(&normalized_old, normalized_new.as_ref(), norm_cursor_hint)
         else {
             return Ok(false);
         };
 
+        let rel_start = norm_to_orig.get(norm_start).copied().unwrap_or(0);
+        let rel_end = norm_to_orig
+            .get(norm_end)
+            .copied()
+            .unwrap_or(old_block_len);
         let abs_start = block_start_byte.saturating_add(rel_start);
         let abs_end = block_start_byte.saturating_add(rel_end);
+
+        let text = if text.contains('\n')
+            && block_edit_uses_crlf(buf, start_line, end_line, abs_start)
+        {
+            text.replace('\n', "\r\n")
+        } else {
+            text
+        };
 
         let intent = if is_composition_commit {
             EditIntent::Text(TextIntent::CompositionCommit {
@@ -656,24 +719,6 @@ impl EditorEngine {
     pub fn theme_css_vars_json(&self) -> String {
         let resolved = ResolvedTheme::from_tokens(&self.theme).unwrap_or_default();
         serde_json::to_string(&resolved.to_css_vars()).unwrap_or_else(|_| "{}".to_owned())
-    }
-
-    #[must_use]
-    pub fn utf8_byte_to_utf16(&self, byte_offset: usize) -> usize {
-        self.host
-            .workspace()
-            .active_view()
-            .and_then(|v| self.host.workspace().buffer(v.buffer_id))
-            .map_or(0, |b| b.utf8_byte_to_utf16(byte_offset))
-    }
-
-    #[must_use]
-    pub fn utf16_to_utf8_byte(&self, utf16_offset: usize) -> usize {
-        self.host
-            .workspace()
-            .active_view()
-            .and_then(|v| self.host.workspace().buffer(v.buffer_id))
-            .map_or(0, |b| b.utf16_to_utf8_byte(utf16_offset))
     }
 
     #[must_use]
@@ -1375,4 +1420,31 @@ enum CursorMove {
     End,
     PageUp,
     PageDown,
+}
+
+fn line_ends_with_crlf(buf: &Buffer, line_idx: usize) -> Option<bool> {
+    let line = buf.rope().get_line(line_idx)?;
+    let content_bytes = rope_line_content_byte_len(line);
+    let eol_bytes = line.len_bytes().saturating_sub(content_bytes);
+    if eol_bytes == 0 {
+        None
+    } else {
+        Some(eol_bytes == 2)
+    }
+}
+
+fn block_edit_uses_crlf(
+    buf: &Buffer,
+    start_line: usize,
+    end_line: usize,
+    abs_start: usize,
+) -> bool {
+    let edit_line = buf.rope().byte_to_line(abs_start);
+    if let Some(crlf) = line_ends_with_crlf(buf, edit_line) {
+        return crlf;
+    }
+    if let Some(crlf) = (start_line..=end_line).find_map(|l| line_ends_with_crlf(buf, l)) {
+        return crlf;
+    }
+    edit_line > 0 && line_ends_with_crlf(buf, edit_line.saturating_sub(1)).unwrap_or(false)
 }

@@ -344,11 +344,6 @@ async function bootstrap(): Promise<void> {
       onDismissNotice: (id) => {
         void runConflictCommand('conflict.dismiss_notice', [String(id)]);
       },
-      onOpenSaveAsForExternal: (uri) => {
-        void runConflictCommand('conflict.diff', [uri]).then(() => {
-          conflictModal.focusSaveAs();
-        });
-      },
     },
   });
 
