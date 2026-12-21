@@ -6,7 +6,6 @@ use crate::plugin::parent_dir_uri;
 use ropey::Rope;
 use slimvim_core::{KeyChord, KeyCode, KeyModifiers, SplitDirection};
 use slimvim_protocol::Uri;
-use std::collections::BTreeMap;
 
 /// Vim editor options configurable via `:set`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -421,6 +420,11 @@ pub enum ExCommand {
     DiffGet,
     DiffPut,
     DiffUpdate,
+    Fold {
+        range: Option<ExRange>,
+    },
+    FoldOpen,
+    FoldClose,
     ParseError(String),
     Noop,
     Unknown(String),
@@ -512,6 +516,9 @@ impl ExCommand {
             "tabn" | "tabnext" => Self::TabNext { count: 1 },
             "tabp" | "tabprev" | "tabprevious" => Self::TabPrev { count: 1 },
             "tabo" | "tabonly" => Self::TabOnly,
+            "fo" | "fold" => Self::Fold { range },
+            "foldo" | "foldopen" => Self::FoldOpen,
+            "foldc" | "foldclose" => Self::FoldClose,
             "noh" | "nohl" | "nohls" | "nohlsearch" => Self::NoHlSearch,
             "set" | "se" | "setlocal" => match tail_trimmed {
                 "wrap" => Self::SetWrap(Some(true)),
@@ -928,16 +935,19 @@ fn consume_usize(input: &str) -> Option<(usize, &str)> {
 
 /// Resolve an [`ExRange`] against `rope` to 0-based inclusive `(start_line, end_line)`.
 #[allow(clippy::too_many_arguments)]
-pub fn resolve_ex_range(
+pub fn resolve_ex_range<F>(
     range: &ExRange,
     rope: &Rope,
     cur_line: usize,
     visual_lines: Option<(usize, usize)>,
-    marks: &BTreeMap<char, usize>,
+    resolve_mark: F,
     last_search: Option<&str>,
     ignore_case: bool,
     smartcase: bool,
-) -> Result<(usize, usize), String> {
+) -> Result<(usize, usize), String>
+where
+    F: Fn(char) -> Option<usize>,
+{
     let line_count = effective_line_count(rope);
     let last_line = line_count.saturating_sub(1);
     let safe_cur = cur_line.min(last_line);
@@ -953,9 +963,8 @@ pub fn resolve_ex_range(
             ExAddressAtom::Mark('>') => visual_lines
                 .map(|(_, e)| e.min(last_line))
                 .ok_or_else(|| "E20: Mark not set: '>".to_owned())?,
-            ExAddressAtom::Mark(ch) => marks
-                .get(ch)
-                .map(|&byte| rope.byte_to_line(byte.min(rope.len_bytes())).min(last_line))
+            ExAddressAtom::Mark(ch) => resolve_mark(*ch)
+                .map(|byte| rope.byte_to_line(byte.min(rope.len_bytes())).min(last_line))
                 .ok_or_else(|| format!("E20: Mark not set: '{ch}"))?,
             ExAddressAtom::SearchForward(pat) | ExAddressAtom::SearchBackward(pat) => {
                 let effective_pat = if pat.is_empty() {

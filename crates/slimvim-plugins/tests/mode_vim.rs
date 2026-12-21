@@ -3306,3 +3306,373 @@ fn review_fixes_empty_group_repeat_bounds_async_filter_revision_and_delete_last_
             .is_some_and(|msg| msg.contains("Filter aborted"))
     );
 }
+
+#[test]
+fn marks_local_global_special_forward_mapping_and_operators() {
+    let uri_a = Uri::file("/tmp/marks_a.rs").unwrap_or_else(|e| panic!("uri_a: {e}"));
+    let uri_b = Uri::file("/tmp/marks_b.rs").unwrap_or_else(|e| panic!("uri_b: {e}"));
+    let mut host = setup_host_with_text(
+        uri_a.clone(),
+        "  alpha 🦀\n    beta gamma\n  delta epsilon\n",
+    );
+
+    // Move to `'g'` in `"    beta gamma"` (line 1, byte 13 + 4 + 5 = 22)
+    type_str(&mut host, "jfgma", 10);
+    assert_eq!(active_sel(&host).head, 22);
+
+    // Jump to line 0, check `'a` (first non-blank = 'b' at 17) vs `` `a `` (exact byte = 22)
+    type_str(&mut host, "gg'a", 20);
+    assert_eq!(active_sel(&host).head, 17);
+    type_str(&mut host, "gg`a", 30);
+    assert_eq!(active_sel(&host).head, 22);
+
+    // `''` and `` `` `` jump back to line 0 (last jump position, first non-blank byte 2)
+    type_str(&mut host, "``", 40);
+    assert_eq!(active_sel(&host).head, 2);
+    type_str(&mut host, "''", 50);
+    assert_eq!(active_sel(&host).head, 17);
+
+    // Insert a line at top -> mark `'a` maps forward by `"XX\n".len()` (3 bytes)
+    type_str(&mut host, "ggOXX\x1b", 60);
+    type_str(&mut host, "`a", 70);
+    assert_eq!(active_sel(&host).head, 25);
+
+    // Special marks `.` (last edit) and `^` (last insert)
+    type_str(&mut host, "G$`^", 80);
+    assert_eq!(active_sel(&host).head, 1);
+    type_str(&mut host, "G`.", 90);
+    assert_eq!(active_sel(&host).head, 1);
+
+    // Special marks `<` and `>` (last visual bounds)
+    type_str(&mut host, "j^vll\x1b", 100);
+    type_str(&mut host, "G`<", 110);
+    assert_eq!(active_sel(&host).head, 5);
+    type_str(&mut host, "G`>", 120);
+    assert_eq!(active_sel(&host).head, 7);
+
+    // Operator targets: `` d`a `` (charwise exclusive) and `d'b` (linewise)
+    type_str(&mut host, "j^d`a", 130);
+    assert_eq!(
+        active_text(&host),
+        "XX\n  alpha 🦀\n    gamma\n  delta epsilon\n"
+    );
+    type_str(&mut host, "$mbggd'b", 140);
+    assert_eq!(active_text(&host), "  delta epsilon\n");
+
+    // Global marks `A-Z` across buffers (open buffer switch + edit forward mapping)
+    type_str(&mut host, "gg^wfemb", 150);
+    type_str(&mut host, "mA", 160); // 'e' in epsilon (byte 8)
+    let _ = host.open_buffer(uri_b.clone(), "zero\none two\nthree\n", None, None, 165);
+    type_str(&mut host, "jftmB", 170); // 't' in "one two" (byte 9)
+
+    // Jump back to mark `A` in `marks_a.rs`
+    type_str(&mut host, "`A", 180);
+    let active_uri = host
+        .workspace()
+        .active_view()
+        .and_then(|v| host.workspace().buffer(v.buffer_id).map(|b| b.uri().clone()));
+    assert_eq!(active_uri, Some(uri_a));
+    assert_eq!(active_sel(&host).head, 8);
+
+    // Edit `marks_b.rs` before mark `B` and verify `B` maps forward
+    let _ = host.open_buffer(uri_b.clone(), "", None, None, 185);
+    type_str(&mut host, "ggOHEAD\x1b", 190); // adds 5 bytes before "zero..."
+    type_str(&mut host, "`A", 200);
+    type_str(&mut host, "`B", 210);
+    let active_uri2 = host
+        .workspace()
+        .active_view()
+        .and_then(|v| host.workspace().buffer(v.buffer_id).map(|b| b.uri().clone()));
+    assert_eq!(active_uri2, Some(uri_b));
+    assert_eq!(active_sel(&host).head, 14);
+}
+
+#[test]
+fn jumplist_ctrl_o_ctrl_i_intra_and_cross_buffer() {
+    let uri_a = Uri::file("/tmp/jump_a.rs").unwrap_or_else(|e| panic!("uri_a: {e}"));
+    let uri_b = Uri::file("/tmp/jump_b.rs").unwrap_or_else(|e| panic!("uri_b: {e}"));
+    let mut host = setup_host_with_text(
+        uri_a.clone(),
+        "fn main() {\n    let x = 1;\n}\n\nfn helper() {\n    let needle = 2;\n}\n",
+    );
+
+    // Start at byte 0 (`fn main`), jump with `G` (last line), `/needle`, `:2`
+    type_str(&mut host, "G", 10);
+    let pos_after_g = active_sel(&host).head;
+    type_str(&mut host, "/needle\n", 20);
+    let pos_needle = active_sel(&host).head;
+    assert_ne!(pos_needle, pos_after_g);
+    type_str(&mut host, ":2\n", 30);
+    let line2_pos = active_sel(&host).head;
+    assert_eq!(
+        host.workspace()
+            .active_view()
+            .and_then(|v| host.workspace().buffer(v.buffer_id).map(|b| b.rope().byte_to_line(v.selections().primary().head))),
+        Some(1)
+    );
+
+    // `<C-o>` steps back through `:2` -> `needle` -> `G` -> `0`
+    feed_keys(&mut host, &[chord_ctrl('o')], 40);
+    assert_eq!(active_sel(&host).head, pos_needle);
+    feed_keys(&mut host, &[chord_ctrl('o')], 50);
+    assert_eq!(active_sel(&host).head, pos_after_g);
+    feed_keys(&mut host, &[chord_ctrl('o')], 60);
+    assert_eq!(active_sel(&host).head, 0);
+
+    // `<C-i>` steps forward: `0` -> `G` -> `needle` -> `line2`
+    feed_keys(&mut host, &[chord_ctrl('i')], 70);
+    assert_eq!(active_sel(&host).head, pos_after_g);
+    feed_keys(&mut host, &[chord_ctrl('i')], 80);
+    assert_eq!(active_sel(&host).head, pos_needle);
+    feed_keys(&mut host, &[chord_ctrl('i')], 90);
+    assert_eq!(active_sel(&host).head, line2_pos);
+
+    // `:e /tmp/jump_b.rs` triggers SystemRequest::Read -> SystemResponse::Read
+    type_str(&mut host, ":e /tmp/jump_b.rs\n", 100);
+    let reqs = host.drain_system_requests();
+    let read_req = reqs
+        .iter()
+        .find(|r| matches!(&r.request, SystemRequest::Read { uri } if *uri == uri_b))
+        .unwrap_or_else(|| panic!("expected Read request for jump_b.rs"));
+    let rev_b = BaseRevision::new(18, "b");
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(read_req.id.clone()),
+            SystemResponse::Read {
+                uri: uri_b.clone(),
+                content: "b line 0\nb line 1\n".to_owned(),
+                base_revision: rev_b.clone(),
+                metadata: FileMetadata {
+                    uri: uri_b.clone(),
+                    byte_len: 18,
+                    modified_unix_ms: None,
+                    base_revision: Some(rev_b),
+                    is_dir: false,
+                    readonly: false,
+                },
+            },
+        ),
+        110,
+    )
+    .unwrap_or_else(|e| panic!("read response: {e}"));
+    type_str(&mut host, "G", 120);
+
+    // `<C-o>` goes back inside `jump_b.rs` (0), then `<C-o>` switches back to `jump_a.rs` at `line2_pos`
+    feed_keys(&mut host, &[chord_ctrl('o')], 130);
+    assert_eq!(active_sel(&host).head, 0);
+    feed_keys(&mut host, &[chord_ctrl('o')], 140);
+    let active_uri = host
+        .workspace()
+        .active_view()
+        .and_then(|v| host.workspace().buffer(v.buffer_id).map(|b| b.uri().clone()));
+    assert_eq!(active_uri, Some(uri_a));
+    assert_eq!(active_sel(&host).head, line2_pos);
+
+    // `<C-i>` goes forward to `jump_b.rs`
+    feed_keys(&mut host, &[chord_ctrl('i')], 150);
+    let active_uri_b = host
+        .workspace()
+        .active_view()
+        .and_then(|v| host.workspace().buffer(v.buffer_id).map(|b| b.uri().clone()));
+    assert_eq!(active_uri_b, Some(uri_b));
+}
+
+#[test]
+fn changelist_g_semicolon_g_comma_and_forward_mapping() {
+    let uri = Uri::mem("test/changelist.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "line0\nline1\nline2\nline3");
+
+    // Edit 1: Insert "AAA" at line 0 (single Insert session -> 1 changelist entry)
+    type_str(&mut host, "ggIAAA\x1b", 10);
+    // Edit 2: `x` at line 1 col 0
+    type_str(&mut host, "j0x", 20);
+    // Edit 3: Insert "ZZ" at line 3 end
+    type_str(&mut host, "GAZZ\x1b", 30);
+
+    let line_of = |h: &HostBootstrap| -> usize {
+        h.workspace()
+            .active_view()
+            .and_then(|v| {
+                h.workspace()
+                    .buffer(v.buffer_id)
+                    .map(|b| b.rope().byte_to_line(v.selections().primary().head))
+            })
+            .unwrap_or(999)
+    };
+    assert_eq!(line_of(&host), 3);
+
+    // `g;` steps back to Edit 2 (line 1), then Edit 1 (line 0)
+    type_str(&mut host, "g;", 40);
+    assert_eq!(line_of(&host), 1);
+    type_str(&mut host, "g;", 50);
+    assert_eq!(line_of(&host), 0);
+
+    // `g,` steps forward to Edit 2 (line 1), then Edit 3 (line 3)
+    type_str(&mut host, "g,", 60);
+    assert_eq!(line_of(&host), 1);
+    type_str(&mut host, "g,", 70);
+    assert_eq!(line_of(&host), 3);
+
+    // Insert a new line at top -> prior changelist entries shift down by 1 line!
+    type_str(&mut host, "ggOtop\x1b", 80);
+    type_str(&mut host, "g;", 90);
+    assert_eq!(line_of(&host), 4);
+    type_str(&mut host, "g;", 100);
+    assert_eq!(line_of(&host), 2);
+
+    // Boundary status messages distinguish empty vs oldest/newest
+    type_str(&mut host, "5g;g;", 110);
+    assert_eq!(host.status_message(), Some("At start of changelist"));
+    type_str(&mut host, "5g,g,", 120);
+    assert_eq!(host.status_message(), Some("At end of changelist"));
+
+    let mut empty_host = setup_host_with_text(
+        Uri::mem("test/changelist_empty.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "hello",
+    );
+    type_str(&mut empty_host, "g;", 10);
+    assert_eq!(empty_host.status_message(), Some("E664: changelist is empty"));
+}
+
+#[test]
+fn fold_commands_and_visual_projection() {
+    let uri = Uri::mem("test/folds.rs").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(
+        uri,
+        "fn outer() {\n    fn inner() {\n        let a = 1;\n        let b = 2;\n    }\n    let c = 3;\n}\nlet tail = 4;\n",
+    );
+
+    let folds_for_active = |h: &HostBootstrap| -> Vec<(usize, usize)> {
+        h.workspace()
+            .active_view()
+            .map(|v| {
+                v.folds()
+                    .iter()
+                    .map(|f| (f.start_line, f.end_line))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // `zf2j` on line 1 creates fold `(1, 3)`
+    type_str(&mut host, "jzf2j", 10);
+    assert_eq!(folds_for_active(&host), vec![(1, 3)]);
+
+    // Verify VisualProjection hides lines 2..=3 under summary row at line 1
+    {
+        let view = host
+            .workspace()
+            .active_view()
+            .unwrap_or_else(|| panic!("active view"));
+        let buf = host
+            .workspace()
+            .buffer(view.buffer_id)
+            .unwrap_or_else(|| panic!("active buffer"));
+        let proj = view.project_viewport(buf);
+        assert!(proj.logical_to_visual(buf, 1, 0).is_some());
+        assert!(proj.logical_to_visual(buf, 2, 0).is_none());
+        assert!(proj.logical_to_visual(buf, 3, 0).is_none());
+        assert!(proj.logical_to_visual(buf, 4, 0).is_some());
+        let summary_row = proj
+            .rows
+            .iter()
+            .find(|r| r.logical_line == 1)
+            .unwrap_or_else(|| panic!("row 1"));
+        assert!(summary_row.is_folded_summary);
+        assert_eq!(summary_row.folded_line_count, 2);
+    }
+
+    // `zo` opens fold `(1, 3)`, `zc` re-closes it, `za` toggles open then closed
+    type_str(&mut host, "zo", 20);
+    assert_eq!(folds_for_active(&host), Vec::<(usize, usize)>::new());
+    type_str(&mut host, "zc", 30);
+    assert_eq!(folds_for_active(&host), vec![(1, 3)]);
+    type_str(&mut host, "za", 40);
+    assert_eq!(folds_for_active(&host), Vec::<(usize, usize)>::new());
+    type_str(&mut host, "za", 50);
+    assert_eq!(folds_for_active(&host), vec![(1, 3)]);
+
+    // `zR` opens all folds (`ViewState::folds` empty), and `za` can re-close remembered fold
+    type_str(&mut host, "zR", 60);
+    assert_eq!(folds_for_active(&host), Vec::<(usize, usize)>::new());
+    type_str(&mut host, "za", 70);
+    assert_eq!(folds_for_active(&host), vec![(1, 3)]);
+
+    // `zM` closes all brace folds: outer `(0, 6)` and inner `(1, 4)`
+    type_str(&mut host, "zR", 80);
+    type_str(&mut host, "zM", 90);
+    let closed_all = folds_for_active(&host);
+    assert!(closed_all.iter().any(|&(s, e)| s == 0 && e == 6));
+    assert!(closed_all.iter().any(|&(s, _)| s == 1));
+
+    // `:foldopen` and `:foldclose` on outer fold line 0
+    type_str(&mut host, "gg:foldopen\n", 100);
+    assert!(!folds_for_active(&host).iter().any(|&(s, _)| s == 0));
+    type_str(&mut host, ":foldclose\n", 110);
+    assert!(folds_for_active(&host).iter().any(|&(s, e)| s == 0 && e == 6));
+
+    // Visual `zf` and `:fold`
+    type_str(&mut host, "zR", 120);
+    type_str(&mut host, "2GVjzf", 130);
+    assert_eq!(folds_for_active(&host), vec![(1, 2)]);
+    type_str(&mut host, "zR:4,6fold\n", 140);
+    assert_eq!(folds_for_active(&host), vec![(3, 5)]);
+
+    // Indent-based `zM` / `zR` / `za` on Python-style indented blocks
+    let py_uri = Uri::mem("test/indent_folds.py").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut py_host = setup_host_with_text(
+        py_uri,
+        "def foo():\n    x = 1\n    y = 2\nprint(foo())\n",
+    );
+    type_str(&mut py_host, "zM", 10);
+    assert_eq!(folds_for_active(&py_host), vec![(0, 2)]);
+    type_str(&mut py_host, "za", 20);
+    assert_eq!(folds_for_active(&py_host), Vec::<(usize, usize)>::new());
+    type_str(&mut py_host, "za", 30);
+    assert_eq!(folds_for_active(&py_host), vec![(0, 2)]);
+    type_str(&mut py_host, "zR", 40);
+    assert_eq!(folds_for_active(&py_host), Vec::<(usize, usize)>::new());
+
+    // Regression 1: Cross-buffer fold isolation when switching buffers in same view (`:bn` / `open_buffer`)
+    let buf_a_uri = Uri::mem("test/fold_iso_a.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let buf_b_uri = Uri::mem("test/fold_iso_b.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut iso_host = setup_host_with_text(buf_a_uri.clone(), "a0\na1\na2\na3\n");
+    let (buf_a_id, _) = iso_host
+        .workspace()
+        .active_view()
+        .map(|v| (v.buffer_id, v.id))
+        .unwrap_or_else(|| panic!("active view"));
+    type_str(&mut iso_host, "zf2jzo", 10);
+    assert_eq!(folds_for_active(&iso_host), Vec::<(usize, usize)>::new());
+    // Switch same view to buffer B (no braces, no indent folds, no explicit folds)
+    let _ = iso_host.open_buffer(buf_b_uri.clone(), "b0\nb1\nb2\nb3\n", None, None, 20);
+    type_str(&mut iso_host, "zc", 30);
+    assert_eq!(folds_for_active(&iso_host), Vec::<(usize, usize)>::new());
+    type_str(&mut iso_host, "zM", 40);
+    assert_eq!(folds_for_active(&iso_host), Vec::<(usize, usize)>::new());
+    // Switching back to buffer A retains buffer A's remembered fold and `on_buffer_close` prunes it
+    type_str(&mut iso_host, ":bn\n", 50);
+    type_str(&mut iso_host, "zc", 60);
+    assert_eq!(folds_for_active(&iso_host), vec![(0, 2)]);
+    iso_host
+        .notify_buffer_closed(buf_a_id, &buf_a_uri, 70)
+        .unwrap_or_else(|e| panic!("notify_buffer_closed: {e}"));
+
+    // Regression 2: `zf{motion}` / `zf{textobj}` does not pollute dot-repeat (`.`)
+    let dot_uri = Uri::mem("test/fold_dot.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut dot_host = setup_host_with_text(dot_uri, "hello world\nfoo\nbar\nbaz\n");
+    type_str(&mut dot_host, "x", 10); // deletes 'h'
+    assert_eq!(active_text(&dot_host), "ello world\nfoo\nbar\nbaz\n");
+    type_str(&mut dot_host, "zf2jzfip", 20);
+    type_str(&mut dot_host, ".", 30); // still repeats `x`, deleting 'e'!
+    assert_eq!(active_text(&dot_host), "llo world\nfoo\nbar\nbaz\n");
+
+    // Regression 3: Rust lifetimes (`'a`) in `discover_brace_folds` do not break `zM`
+    let lt_uri = Uri::mem("test/fold_lifetime.rs").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut lt_host = setup_host_with_text(
+        lt_uri,
+        "fn foo<'a>(s: &'a str) {\n    let c = '{';\n    let x = 1;\n}\n",
+    );
+    type_str(&mut lt_host, "zM", 10);
+    assert_eq!(folds_for_active(&lt_host), vec![(0, 3)]);
+}
