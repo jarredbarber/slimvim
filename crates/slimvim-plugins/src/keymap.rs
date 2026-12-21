@@ -210,6 +210,7 @@ pub enum ChordOutcome {
 pub struct KeymapResolver {
     timeout_ms: u64,
     entries: Vec<KeymapEntry>,
+    active_overlay_id: Option<String>,
     pending_sequence: Vec<KeyChord>,
     pending_started_ms: Option<u64>,
     pending_operator: Option<PendingOperator>,
@@ -230,11 +231,16 @@ impl KeymapResolver {
         Self {
             timeout_ms,
             entries: Vec::new(),
+            active_overlay_id: None,
             pending_sequence: Vec::new(),
             pending_started_ms: None,
             pending_operator: None,
             pending_replay: VecDeque::new(),
         }
+    }
+
+    pub fn set_active_overlay_id(&mut self, id: Option<String>) {
+        self.active_overlay_id = id;
     }
 
     #[must_use]
@@ -366,8 +372,9 @@ impl KeymapResolver {
     }
 
     fn has_longer_prefix(&self, mode: &str, focus: &FocusTarget, prefix: &[KeyChord]) -> bool {
+        let active_overlay_id = self.active_overlay_id.as_deref();
         self.entries.iter().any(|entry| {
-            entry_rank(entry, mode, focus).is_some()
+            entry_rank(entry, mode, focus, active_overlay_id).is_some()
                 && entry.sequence.len() > prefix.len()
                 && entry.sequence.starts_with(prefix)
         })
@@ -380,12 +387,13 @@ impl KeymapResolver {
         sequence: &[KeyChord],
     ) -> Option<ResolvedBinding> {
         let mut best: Option<((u8, u8), usize, &KeymapEntry)> = None;
+        let active_overlay_id = self.active_overlay_id.as_deref();
 
         for (idx, entry) in self.entries.iter().enumerate() {
             if entry.sequence != sequence {
                 continue;
             }
-            let Some(rank) = entry_rank(entry, mode, focus) else {
+            let Some(rank) = entry_rank(entry, mode, focus, active_overlay_id) else {
                 continue;
             };
             let replace = match best {
@@ -414,7 +422,12 @@ impl KeymapResolver {
     }
 }
 
-fn entry_rank(entry: &KeymapEntry, mode: &str, focus: &FocusTarget) -> Option<(u8, u8)> {
+fn entry_rank(
+    entry: &KeymapEntry,
+    mode: &str,
+    focus: &FocusTarget,
+    active_overlay_id: Option<&str>,
+) -> Option<(u8, u8)> {
     let mode_rank = if entry.mode == mode {
         1
     } else if entry.mode == "*" {
@@ -430,7 +443,9 @@ fn entry_rank(entry: &KeymapEntry, mode: &str, focus: &FocusTarget) -> Option<(u
         },
         FocusTarget::CommandLine => match &entry.source {
             KeymapSource::Overlay(overlay_id)
-                if overlay_id == "cmdline" || overlay_id == "commandline" =>
+                if active_overlay_id == Some(overlay_id.as_str())
+                    || overlay_id == "cmdline"
+                    || overlay_id == "commandline" =>
             {
                 Some((3, mode_rank))
             }

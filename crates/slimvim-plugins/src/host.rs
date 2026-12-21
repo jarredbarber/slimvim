@@ -449,6 +449,22 @@ impl HostBootstrap {
     }
 
     pub fn tick_timeouts(&mut self, now_ms: u64) -> Result<Option<TimeoutEvent>, HostError> {
+        let mut report = DispatchReport::default();
+        self.tick_timeouts_into(now_ms, &mut report)
+    }
+
+    pub fn tick_timeouts_with_report(&mut self, now_ms: u64) -> Result<DispatchReport, HostError> {
+        let mut report = DispatchReport::default();
+        let event = self.tick_timeouts_into(now_ms, &mut report)?;
+        report.timed_out = event;
+        Ok(report)
+    }
+
+    fn tick_timeouts_into(
+        &mut self,
+        now_ms: u64,
+        report: &mut DispatchReport,
+    ) -> Result<Option<TimeoutEvent>, HostError> {
         let outcome = self.state.keymap_resolver.tick(
             &self.state.active_mode,
             self.state.focus_router.current(),
@@ -467,12 +483,17 @@ impl HostBootstrap {
             expired_sequence,
             expired_operator,
         };
-        let mut report = DispatchReport::default();
-        self.notify_timeout(&event, now_ms, &mut report, 0)?;
+        self.notify_timeout(&event, now_ms, report, 0)?;
 
         if let Some(binding) = fallback {
             report.resolved_commands.push(binding.command.clone());
-            self.dispatch_command_into(&binding.command, &binding.args, now_ms, &mut report, 0)?;
+            report.dispatch = self.dispatch_command_into(
+                &binding.command,
+                &binding.args,
+                now_ms,
+                report,
+                0,
+            )?;
         }
 
         Ok(Some(event))
@@ -529,7 +550,7 @@ impl HostBootstrap {
             EditIntent::KeyChord(chord) => {
                 // If only a pending operator expired before this chord, fire timeout first.
                 if self.state.keymap_resolver.pending_sequence().is_empty()
-                    && let Some(timeout) = self.tick_timeouts(now_ms)?
+                    && let Some(timeout) = self.tick_timeouts_into(now_ms, report)?
                 {
                     report.timed_out = Some(timeout);
                 }
@@ -868,8 +889,12 @@ impl HostBootstrap {
                             _ => FocusTarget::Overlay(spec.id.clone()),
                         };
                         self.state.focus_router.replace_or_push_overlay(target);
+                        self.state
+                            .keymap_resolver
+                            .set_active_overlay_id(Some(spec.id.clone()));
                     } else {
                         self.state.focus_router.pop_overlay();
+                        self.state.keymap_resolver.set_active_overlay_id(None);
                     }
                     self.state.active_overlay = Some(spec);
                     self.state.overlay_owner = Some(source_plugin_id.to_owned());
@@ -878,6 +903,7 @@ impl HostBootstrap {
                     self.state.active_overlay = None;
                     self.state.overlay_owner = None;
                     self.state.focus_router.pop_overlay();
+                    self.state.keymap_resolver.set_active_overlay_id(None);
                 }
             }
         }

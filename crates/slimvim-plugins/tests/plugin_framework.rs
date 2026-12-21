@@ -1,8 +1,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use slimvim_core::{
-    EditIntent, EditOrigin, KeyChord, KeyCode, KeyModifiers, SplitDirection, TextIntent,
-    Transaction, TransactionReceipt, Workspace,
+    CoreError, EditIntent, EditOrigin, KeyChord, KeyCode, KeyModifiers, SplitDirection, TextIntent,
+    Transaction, TransactionReceipt, ViewId, Workspace,
 };
 use slimvim_plugins::{
     ChordOutcome, ConfigCache, ConfigError, FocusTarget, HostBootstrap, HostError, KeymapEntry,
@@ -1032,4 +1032,265 @@ fn keymap_special_tokens_shifted_chars_and_config_unknown_keys() {
         parse_config_toml("unknown_typo_field = true"),
         Err(ConfigError::InvalidStructure(_))
     ));
+}
+
+struct ViewActionsPlugin;
+
+impl Plugin for ViewActionsPlugin {
+    fn id(&self) -> &'static str {
+        "view_actions"
+    }
+
+    fn handle_command(
+        &mut self,
+        name: &str,
+        args: &[String],
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        match name {
+            "open_rust_doc" => {
+                let Some(raw_uri) = args.first() else {
+                    return PluginDispatch::Pass;
+                };
+                let uri = Uri::parse(raw_uri).unwrap_or_else(|e| panic!("uri: {e}"));
+                let text = args.get(1).cloned().unwrap_or_default();
+                ctx.queue_view_action(ViewAction::Open {
+                    uri,
+                    text,
+                    base_revision: None,
+                    language_id: Some("rust".to_owned()),
+                });
+                PluginDispatch::Handled
+            }
+            "split_for_open" => {
+                ctx.queue_view_action(ViewAction::Split {
+                    target_view: None,
+                    direction: SplitDirection::Horizontal,
+                    buffer_id: None,
+                });
+                PluginDispatch::Handled
+            }
+            "focus_view" => {
+                let Some(raw_id) = args.first() else {
+                    return PluginDispatch::Pass;
+                };
+                let Ok(num) = raw_id.parse::<u64>() else {
+                    return PluginDispatch::Pass;
+                };
+                ctx.queue_view_action(ViewAction::Focus(ViewId(num)));
+                PluginDispatch::Handled
+            }
+            "close_view" => {
+                let Some(raw_id) = args.first() else {
+                    return PluginDispatch::Pass;
+                };
+                let Ok(num) = raw_id.parse::<u64>() else {
+                    return PluginDispatch::Pass;
+                };
+                ctx.queue_view_action(ViewAction::Close(ViewId(num)));
+                PluginDispatch::Handled
+            }
+            "open_custom_cmdline" => {
+                ctx.set_overlay(OverlaySpec {
+                    id: "custom_prompt".to_owned(),
+                    kind: OverlayKind::CommandLine,
+                    title: "Prompt".to_owned(),
+                    prompt: "cmd> ".to_owned(),
+                    input: String::new(),
+                    items: Vec::new(),
+                    selected_index: 0,
+                    captures_focus: true,
+                });
+                PluginDispatch::Handled
+            }
+            "timeout_append" => {
+                if let Some(buf) = ctx.active_buffer() {
+                    let tx = Transaction::builder(buf.id())
+                        .origin(EditOrigin::Plugin(self.id().to_owned()))
+                        .replace(buf.len_bytes(), buf.len_bytes(), "!")
+                        .build();
+                    ctx.queue_transaction(tx);
+                }
+                PluginDispatch::Handled
+            }
+            _ => PluginDispatch::Pass,
+        }
+    }
+}
+
+#[test]
+fn view_actions_open_focus_and_close_work_end_to_end() {
+    let mut host = HostBootstrap::new(test_workspace());
+    host.register_plugin(Box::new(ViewActionsPlugin), 0)
+        .unwrap_or_else(|e| panic!("register: {e}"));
+
+    let initial_view = host
+        .workspace()
+        .active_view_id()
+        .unwrap_or_else(|| panic!("expected initial view"));
+    assert_eq!(host.focus_target(), &FocusTarget::BufferView(initial_view));
+
+    // Split so we have two views, then open a new Rust buffer via ViewAction::Open in the new split.
+    host.dispatch_command("split_for_open", &[], 10)
+        .unwrap_or_else(|e| panic!("split: {e}"));
+    let second_view = host
+        .workspace()
+        .active_view_id()
+        .unwrap_or_else(|| panic!("expected second view"));
+    assert_ne!(second_view, initial_view);
+    assert_eq!(host.focus_target(), &FocusTarget::BufferView(second_view));
+
+    let opened_uri = Uri::mem("doc/main.rs").unwrap_or_else(|e| panic!("uri: {e}"));
+    host.dispatch_command(
+        "open_rust_doc",
+        &[opened_uri.as_str().to_owned(), "fn main() {}\n".to_owned()],
+        20,
+    )
+    .unwrap_or_else(|e| panic!("open_rust_doc: {e}"));
+
+    let opened_buf_id = host
+        .workspace()
+        .buffer_id_for_uri(&opened_uri)
+        .unwrap_or_else(|| panic!("buffer_id_for_uri missing"));
+    let opened_buf = host
+        .workspace()
+        .buffer(opened_buf_id)
+        .unwrap_or_else(|| panic!("buffer missing"));
+    assert_eq!(opened_buf.text(), "fn main() {}\n");
+    assert!(opened_buf.syntax().is_some());
+    assert_eq!(
+        host.workspace().active_view().map(|v| v.buffer_id),
+        Some(opened_buf_id)
+    );
+
+    // ViewAction::Focus switches back to initial_view and updates FocusTarget.
+    host.dispatch_command("focus_view", &[initial_view.0.to_string()], 30)
+        .unwrap_or_else(|e| panic!("focus_view: {e}"));
+    assert_eq!(host.workspace().active_view_id(), Some(initial_view));
+    assert_eq!(host.focus_target(), &FocusTarget::BufferView(initial_view));
+
+    // ViewAction::Close removes second_view; closing the last remaining view fails cleanly.
+    host.dispatch_command("close_view", &[second_view.0.to_string()], 40)
+        .unwrap_or_else(|e| panic!("close second_view: {e}"));
+    assert!(host.workspace().view(second_view).is_none());
+    assert_eq!(host.workspace().active_view_id(), Some(initial_view));
+
+    let close_last = host.dispatch_command("close_view", &[initial_view.0.to_string()], 50);
+    assert_eq!(
+        close_last.err(),
+        Some(HostError::Core(CoreError::CannotCloseLastView))
+    );
+}
+
+#[test]
+fn commandline_custom_id_matches_overlay_keymap_and_timeout_reports_transactions() {
+    let mut host = HostBootstrap::new(test_workspace());
+    host.keymap_resolver_mut().set_timeout_ms(200);
+    host.register_plugin(Box::new(ViewActionsPlugin), 0)
+        .unwrap_or_else(|e| panic!("register: {e}"));
+
+    host.apply_config(
+        ConfigFile {
+            keymaps: vec![
+                KeymapBinding {
+                    mode: "normal".to_owned(),
+                    sequence: "t".to_owned(),
+                    command: "timeout_append".to_owned(),
+                    args: Vec::new(),
+                },
+                KeymapBinding {
+                    mode: "normal".to_owned(),
+                    sequence: "t t".to_owned(),
+                    command: "noop".to_owned(),
+                    args: Vec::new(),
+                },
+            ],
+            ..ConfigFile::default()
+        },
+        0,
+    )
+    .unwrap_or_else(|e| panic!("apply_config: {e}"));
+
+    host.register_overlay_keymap(
+        "custom_prompt",
+        KeymapBinding {
+            mode: "*".to_owned(),
+            sequence: "<CR>".to_owned(),
+            command: "timeout_append".to_owned(),
+            args: Vec::new(),
+        },
+    )
+    .unwrap_or_else(|e| panic!("register_overlay_keymap: {e}"));
+
+    // Open CommandLine overlay with arbitrary id "custom_prompt".
+    host.dispatch_command("open_custom_cmdline", &[], 10)
+        .unwrap_or_else(|e| panic!("open_custom_cmdline: {e}"));
+    assert_eq!(host.focus_target(), &FocusTarget::CommandLine);
+
+    let cmdline_enter = host
+        .dispatch_intent(
+            EditIntent::KeyChord(KeyChord {
+                key: KeyCode::Enter,
+                modifiers: KeyModifiers::default(),
+            }),
+            20,
+        )
+        .unwrap_or_else(|e| panic!("cmdline enter: {e}"));
+    assert_eq!(
+        cmdline_enter.resolved_commands,
+        vec!["timeout_append".to_owned()]
+    );
+    assert_eq!(cmdline_enter.transactions.len(), 1);
+
+    // Clear overlay by disabling/restoring or manual clear via overlay plugin; let's test timeout report directly.
+    let mut host2 = HostBootstrap::new(test_workspace());
+    host2.keymap_resolver_mut().set_timeout_ms(200);
+    host2
+        .register_plugin(Box::new(ViewActionsPlugin), 0)
+        .unwrap_or_else(|e| panic!("register: {e}"));
+    host2
+        .apply_config(
+            ConfigFile {
+                keymaps: vec![
+                    KeymapBinding {
+                        mode: "normal".to_owned(),
+                        sequence: "t".to_owned(),
+                        command: "timeout_append".to_owned(),
+                        args: Vec::new(),
+                    },
+                    KeymapBinding {
+                        mode: "normal".to_owned(),
+                        sequence: "t t".to_owned(),
+                        command: "noop".to_owned(),
+                        args: Vec::new(),
+                    },
+                ],
+                ..ConfigFile::default()
+            },
+            0,
+        )
+        .unwrap_or_else(|e| panic!("apply_config: {e}"));
+
+    let pending = host2
+        .dispatch_intent(EditIntent::KeyChord(chord_char('t')), 100)
+        .unwrap_or_else(|e| panic!("t: {e}"));
+    assert_eq!(pending.dispatch, PluginDispatch::Pending);
+
+    let timeout_report = host2
+        .tick_timeouts_with_report(300)
+        .unwrap_or_else(|e| panic!("tick_timeouts_with_report: {e}"));
+    assert!(timeout_report.timed_out.is_some());
+    assert_eq!(
+        timeout_report.resolved_commands,
+        vec!["timeout_append".to_owned()]
+    );
+    assert_eq!(timeout_report.transactions.len(), 1);
+    assert_eq!(
+        host2
+            .workspace()
+            .active_view()
+            .and_then(|v| host2.workspace().buffer(v.buffer_id))
+            .map(|b| b.text()),
+        Some("hello!".to_owned())
+    );
 }
