@@ -203,13 +203,6 @@ export class SystemClient {
     return { ...resp, id: envelope.id };
   }
 
-  sendRawEnvelope(envelope: unknown): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return;
-    }
-    this.ws.send(JSON.stringify(envelope));
-  }
-
   async watch(uri: string, recursive = true): Promise<string> {
     const resp = await this.request('watch', { uri, recursive });
     if (resp.kind === 'watch_ack') {

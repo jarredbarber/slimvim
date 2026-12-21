@@ -1,5 +1,3 @@
-use std::io;
-use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -9,8 +7,8 @@ use slimvim_protocol::{
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
-use crate::file_service::{FileService, FileServiceError};
-use crate::path_guard::resolve_candidate_within_canon_root;
+use crate::file_service::FileService;
+use crate::process_guard::{map_spawn_error, resolve_cwd_within_canon_root, validate_command};
 use crate::utf8_stream::{PipeRead, Utf8Pipe};
 
 const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(60);
@@ -30,50 +28,29 @@ pub async fn run_exec(
     outbound_tx: mpsc::Sender<SystemResponseEnvelope>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    if params.command.is_empty()
-        || params.command.trim().is_empty()
-        || params.command.chars().any(char::is_control)
-    {
+    if let Err(err) = validate_command(&params.command, &params.args) {
         let _ = outbound_tx
             .send(SystemResponseEnvelope::new(
                 Some(req_id),
-                SystemResponse::Error(ProtocolError {
-                    code: ErrorCode::InvalidRequest,
-                    message: "command must be non-empty and must not contain control characters"
-                        .to_owned(),
-                    retryable: false,
-                }),
+                SystemResponse::Error(err),
             ))
             .await;
         return;
     }
 
-    if params.args.iter().any(|arg| arg.contains('\0')) {
-        let _ = outbound_tx
-            .send(SystemResponseEnvelope::new(
-                Some(req_id),
-                SystemResponse::Error(ProtocolError {
-                    code: ErrorCode::InvalidRequest,
-                    message: "command arguments must not contain NUL bytes".to_owned(),
-                    retryable: false,
-                }),
-            ))
-            .await;
-        return;
-    }
-
-    let resolved_cwd = match resolve_exec_cwd(&file_service, params.cwd.as_ref()) {
-        Ok(cwd) => cwd,
-        Err(err) => {
-            let _ = outbound_tx
-                .send(SystemResponseEnvelope::new(
-                    Some(req_id),
-                    SystemResponse::Error(err.to_protocol_error()),
-                ))
-                .await;
-            return;
-        }
-    };
+    let resolved_cwd =
+        match resolve_cwd_within_canon_root(file_service.canon_root(), params.cwd.as_ref()) {
+            Ok(cwd) => cwd,
+            Err(err) => {
+                let _ = outbound_tx
+                    .send(SystemResponseEnvelope::new(
+                        Some(req_id),
+                        SystemResponse::Error(err.to_protocol_error()),
+                    ))
+                    .await;
+                return;
+            }
+        };
 
     let mut cmd = Command::new(&params.command);
     cmd.args(&params.args)
@@ -86,19 +63,10 @@ pub async fn run_exec(
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
-            let code = match err.kind() {
-                io::ErrorKind::NotFound => ErrorCode::NotFound,
-                io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
-                _ => ErrorCode::IoError,
-            };
             let _ = outbound_tx
                 .send(SystemResponseEnvelope::new(
                     Some(req_id),
-                    SystemResponse::Error(ProtocolError {
-                        code,
-                        message: format!("failed to spawn '{}': {err}", params.command),
-                        retryable: false,
-                    }),
+                    SystemResponse::Error(map_spawn_error(&params.command, &err)),
                 ))
                 .await;
             return;
@@ -209,25 +177,6 @@ pub async fn run_exec(
             SystemResponse::ExecDone { exit_code },
         ))
         .await;
-}
-
-fn resolve_exec_cwd(
-    file_service: &FileService,
-    cwd: Option<&Uri>,
-) -> Result<PathBuf, FileServiceError> {
-    let Some(uri) = cwd else {
-        return Ok(file_service.canon_root().to_path_buf());
-    };
-    if !uri.is_file() {
-        return Err(FileServiceError::UnsupportedScheme);
-    }
-    let resolved =
-        resolve_candidate_within_canon_root(file_service.canon_root(), Path::new(uri.path()))?;
-    let meta = std::fs::metadata(&resolved)?;
-    if !meta.is_dir() {
-        return Err(FileServiceError::NotDirectory);
-    }
-    Ok(resolved)
 }
 
 enum ExecPipeStep {

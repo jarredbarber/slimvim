@@ -1,19 +1,16 @@
 use std::collections::HashMap;
-use std::io;
-use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use slimvim_protocol::{
-    ErrorCode, LspStreamCancel, LspStreamChunk, LspStreamExit, LspStreamStart, ProtocolError, Uri,
+    ErrorCode, LspStreamCancel, LspStreamChunk, LspStreamExit, LspStreamStart, ProtocolError,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot, watch};
 
-use crate::file_service::FileServiceError;
-use crate::path_guard::resolve_candidate_within_canon_root;
+use crate::process_guard::{map_spawn_error, resolve_cwd_within_canon_root, validate_command};
 use crate::provider::{SystemError, SystemEvent};
 use crate::task_guard::{
     CANCEL_REAP_TIMEOUT, DoneGuard, TokenCleanupGuard, TrackedTask, cancel_all_tracked_sync,
@@ -52,27 +49,10 @@ impl LspStreamManager {
         &self,
         req: LspStreamStart,
     ) -> Result<(u64, oneshot::Sender<()>), SystemError> {
-        if req.command.is_empty()
-            || req.command.trim().is_empty()
-            || req.command.chars().any(char::is_control)
-        {
-            return Err(SystemError::from_protocol(ProtocolError {
-                code: ErrorCode::InvalidRequest,
-                message: "LSP command must be non-empty and must not contain control characters"
-                    .to_owned(),
-                retryable: false,
-            }));
-        }
+        validate_command(&req.command, &req.args).map_err(SystemError::from_protocol)?;
 
-        if req.args.iter().any(|arg| arg.contains('\0')) {
-            return Err(SystemError::from_protocol(ProtocolError {
-                code: ErrorCode::InvalidRequest,
-                message: "LSP arguments must not contain NUL bytes".to_owned(),
-                retryable: false,
-            }));
-        }
-
-        let resolved_cwd = resolve_lsp_cwd(&self.canon_root, req.root_uri.as_ref())?;
+        let resolved_cwd =
+            resolve_cwd_within_canon_root(&self.canon_root, req.root_uri.as_ref())?;
 
         {
             let guard = self
@@ -96,18 +76,9 @@ impl LspStreamManager {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let mut child = cmd.spawn().map_err(|err| {
-            let code = match err.kind() {
-                io::ErrorKind::NotFound => ErrorCode::NotFound,
-                io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
-                _ => ErrorCode::IoError,
-            };
-            SystemError::from_protocol(ProtocolError {
-                code,
-                message: format!("failed to spawn LSP command '{}': {err}", req.command),
-                retryable: false,
-            })
-        })?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| SystemError::from_protocol(map_spawn_error(&req.command, &err)))?;
 
         let stdin = Arc::new(AsyncMutex::new(child.stdin.take()));
         let stdout_opt = child.stdout.take();
@@ -275,25 +246,6 @@ impl LspStreamManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
     }
-}
-
-fn resolve_lsp_cwd(
-    canon_root: &Path,
-    root_uri: Option<&Uri>,
-) -> Result<std::path::PathBuf, SystemError> {
-    let Some(uri) = root_uri else {
-        return Ok(canon_root.to_path_buf());
-    };
-    if !uri.is_file() {
-        return Err(FileServiceError::UnsupportedScheme.into());
-    }
-    let resolved = resolve_candidate_within_canon_root(canon_root, Path::new(uri.path()))
-        .map_err(FileServiceError::from)?;
-    let meta = std::fs::metadata(&resolved).map_err(FileServiceError::from)?;
-    if !meta.is_dir() {
-        return Err(FileServiceError::NotDirectory.into());
-    }
-    Ok(resolved)
 }
 
 async fn run_lsp_stdio_loop(

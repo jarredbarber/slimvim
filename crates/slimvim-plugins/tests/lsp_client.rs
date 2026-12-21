@@ -6,11 +6,11 @@ use slimvim_core::{
     SelectionSet, Transaction, Workspace,
 };
 use slimvim_plugins::{
-    HostBootstrap, LspClientPlugin, LspFramer, OverlayKind, PluginDispatch,
+    HostBootstrap, LspClientPlugin, LspFrameError, LspFramer, OverlayKind, PluginDispatch,
 };
 use slimvim_protocol::{
-    BaseRevision, ConfigFile, FileMetadata, LspStreamChunk, RequestId, SystemRequest,
-    SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope, Uri,
+    BaseRevision, ConfigFile, FileMetadata, LspStreamChunk, ProtocolError, RequestId,
+    SystemRequest, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope, Uri,
 };
 
 fn file_uri(path: &str) -> Uri {
@@ -986,5 +986,400 @@ fn lsp_client_config_reapply_with_inferred_root_uri_does_not_restart_server() {
             .iter()
             .any(|r| matches!(&r.request, SystemRequest::LspStreamStart(s) if s.stream_id != stream_id)),
         "expected new LspStreamStart after config change, got {restart_reqs:?}"
+    );
+}
+
+#[test]
+fn lsp_client_treats_initialize_error_as_startup_failure() {
+    let mut ws = Workspace::new();
+    ws.open_buffer_with_language_id(file_uri("/repo/main.rs"), "fn main() {}\n", None, Some("rust"))
+        .unwrap_or_else(|e| panic!("open_buffer: {e}"));
+
+    let mut host = HostBootstrap::new(ws);
+    host.register_plugin(Box::new(LspClientPlugin::new()), 1)
+        .unwrap_or_else(|e| panic!("register lsp_client: {e}"));
+    host.apply_config(lsp_config_for_rust(), 2)
+        .unwrap_or_else(|e| panic!("apply_config: {e}"));
+
+    let reqs = host.drain_system_requests();
+    let start_env = reqs
+        .iter()
+        .find(|r| matches!(r.request, SystemRequest::LspStreamStart(_)))
+        .unwrap_or_else(|| panic!("expected LspStreamStart"));
+    let stream_id = match &start_env.request {
+        SystemRequest::LspStreamStart(s) => s.stream_id,
+        _ => unreachable!(),
+    };
+
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(start_env.id.clone()),
+            SystemResponse::LspStreamStarted { stream_id },
+        ),
+        3,
+    )
+    .unwrap_or_else(|e| panic!("LspStreamStarted: {e}"));
+
+    let init_msgs = decode_client_lsp_messages(&host.drain_system_requests());
+    let init_id = init_msgs
+        .iter()
+        .find(|(_, v)| v.get("method").and_then(|m| m.as_str()) == Some("initialize"))
+        .and_then(|(_, v)| v.get("id"))
+        .cloned()
+        .unwrap_or_else(|| panic!("missing initialize id"));
+
+    host.handle_system_response(
+        encode_server_chunk(
+            stream_id,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": init_id,
+                "error": { "code": -32600, "message": "init rejected" }
+            }),
+        ),
+        4,
+    )
+    .unwrap_or_else(|e| panic!("initialize error response: {e}"));
+
+    let after_reqs = host.drain_system_requests();
+    let after_lsp = decode_client_lsp_messages(&after_reqs);
+    assert!(
+        !after_lsp
+            .iter()
+            .any(|(_, v)| v.get("method").and_then(|m| m.as_str()) == Some("initialized")),
+        "must not send initialized after initialize error: {after_lsp:?}"
+    );
+    assert!(
+        !after_lsp
+            .iter()
+            .any(|(_, v)| v.get("method").and_then(|m| m.as_str()) == Some("textDocument/didOpen")),
+        "must not flush didOpen after initialize error: {after_lsp:?}"
+    );
+    assert!(
+        after_reqs.iter().any(
+            |r| matches!(&r.request, SystemRequest::LspStreamCancel(c) if c.stream_id == stream_id)
+        ),
+        "expected LspStreamCancel after initialize error, got {after_reqs:?}"
+    );
+    let status = host.status_message().unwrap_or("");
+    assert!(
+        status.contains("init rejected"),
+        "expected status message with initialize error, got {status:?}"
+    );
+
+    // Editing after initialize failure must not send didChange on the failed stream.
+    let buf_id = host
+        .workspace()
+        .buffer_id_for_uri(&file_uri("/repo/main.rs"))
+        .unwrap_or_else(|| panic!("buf_id"));
+    host.apply_transaction(Transaction::builder(buf_id).replace(0, 0, "// x\n").build(), 5)
+        .unwrap_or_else(|e| panic!("edit: {e}"));
+    let edit_lsp = decode_client_lsp_messages(&host.drain_system_requests());
+    assert!(
+        edit_lsp.is_empty(),
+        "must not send didChange after initialize error: {edit_lsp:?}"
+    );
+
+    // Hover must not send textDocument/hover to the failed stream.
+    host.dispatch_command("lsp.hover", &[], 6)
+        .unwrap_or_else(|e| panic!("hover: {e}"));
+    let hover_lsp = decode_client_lsp_messages(&host.drain_system_requests());
+    assert!(
+        !hover_lsp
+            .iter()
+            .any(|(sid, v)| *sid == stream_id
+                && v.get("method").and_then(|m| m.as_str()) == Some("textDocument/hover")),
+        "must not send hover to failed stream {stream_id}: {hover_lsp:?}"
+    );
+}
+
+#[test]
+fn lsp_framer_recovers_cleanly_on_body_too_large_and_malformed_headers() {
+    let valid_body = r#"{"jsonrpc":"2.0","id":7,"result":null}"#;
+    let valid_frame = LspFramer::encode_message(valid_body);
+
+    // 1. MissingContentLength followed by body with \r\n\r\n, then next valid chunk.
+    let mut framer = LspFramer::new();
+    let errs = framer.drain_messages("X-Custom: foo\r\n\r\n{\"bad\":true}\r\n\r\n{\"part\":2}");
+    assert_eq!(errs, vec![Err(LspFrameError::MissingContentLength)]);
+    let recovered = framer.drain_messages(&valid_frame);
+    assert_eq!(recovered, vec![Ok(valid_body.to_owned())]);
+
+    // 2. InvalidContentLength followed by body and subsequent valid chunk.
+    let errs2 = framer.drain_messages("Content-Length: nope\r\n\r\n{\"broken\":1}");
+    assert_eq!(
+        errs2,
+        vec![Err(LspFrameError::InvalidContentLength("nope".to_owned()))]
+    );
+    let recovered2 = framer.drain_messages(&valid_frame);
+    assert_eq!(recovered2, vec![Ok(valid_body.to_owned())]);
+
+    // 3. BodyTooLarge followed by body bytes and coalesced valid frame.
+    let huge_plus_valid = format!(
+        "Content-Length: 999999999\r\n\r\n{{\"huge\":1}}{}",
+        valid_frame
+    );
+    let res3 = framer.drain_messages(&huge_plus_valid);
+    assert_eq!(
+        res3,
+        vec![
+            Err(LspFrameError::BodyTooLarge(999_999_999)),
+            Ok(valid_body.to_owned()),
+        ]
+    );
+
+    // 4. BodyTooLarge without a trailing frame leaves buffer clean for the next chunk.
+    let res4 = framer.drain_messages("Content-Length: 999999999\r\n\r\n{\"huge\":1}");
+    assert_eq!(res4, vec![Err(LspFrameError::BodyTooLarge(999_999_999))]);
+    assert_eq!(
+        framer.drain_messages(&valid_frame),
+        vec![Ok(valid_body.to_owned())]
+    );
+}
+
+#[test]
+fn lsp_client_cleans_active_completion_on_buffer_close_and_reopens_after_stream_canceled() {
+    let (mut host, stream_id) =
+        setup_initialized_host("/repo/one.rs", "fn main() {\n    he\n}\n", Some("utf-8"));
+    let buf1 = host
+        .workspace()
+        .buffer_id_for_uri(&file_uri("/repo/one.rs"))
+        .unwrap_or_else(|| panic!("buf1"));
+    let view_id = host.workspace().active_view_id().unwrap_or_else(|| panic!("view_id"));
+
+    // Open a second Rust buffer so buf2 is on the active view, while buf1 remains open.
+    let uri2 = file_uri("/repo/two.rs");
+    let (buf2, _) = host
+        .open_buffer(uri2.clone(), "fn two() {\n    he\n}\n", None, Some("rust"), 10)
+        .unwrap_or_else(|e| panic!("open two.rs: {e}"));
+    let _ = host.drain_system_requests();
+
+    // Trigger completion on buf2.
+    let cursor = "fn two() {\n    he".len();
+    host.apply_transaction(
+        Transaction::builder(buf2)
+            .target_view(view_id)
+            .record_undo(false)
+            .set_selections(SelectionSet::single(Selection::cursor(cursor)))
+            .build(),
+        11,
+    )
+    .unwrap_or_else(|e| panic!("move cursor: {e}"));
+
+    host.dispatch_command("lsp.completion", &[], 12)
+        .unwrap_or_else(|e| panic!("completion: {e}"));
+    let comp_reqs = decode_client_lsp_messages(&host.drain_system_requests());
+    let comp_id = comp_reqs
+        .iter()
+        .find(|(_, v)| v.get("method").and_then(|m| m.as_str()) == Some("textDocument/completion"))
+        .and_then(|(_, v)| v.get("id"))
+        .cloned()
+        .unwrap_or_else(|| panic!("missing completion id"));
+
+    host.handle_system_response(
+        encode_server_chunk(
+            stream_id,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": comp_id,
+                "result": [
+                    { "label": "hello", "insertText": "hello()" },
+                    { "label": "help", "insertText": "help()" }
+                ]
+            }),
+        ),
+        13,
+    )
+    .unwrap_or_else(|e| panic!("completion resp: {e}"));
+
+    assert!(host.active_overlay().is_some());
+
+    // Exercise Ctrl-n / Ctrl-p navigation while overlay is open.
+    host.dispatch_intent(
+        EditIntent::KeyChord(KeyChord {
+            key: KeyCode::Char('n'),
+            modifiers: KeyModifiers {
+                ctrl: true,
+                ..KeyModifiers::default()
+            },
+        }),
+        14,
+    )
+    .unwrap_or_else(|e| panic!("ctrl-n: {e}"));
+    assert_eq!(host.active_overlay().map(|o| o.selected_index), Some(1));
+    host.dispatch_intent(
+        EditIntent::KeyChord(KeyChord {
+            key: KeyCode::Char('p'),
+            modifiers: KeyModifiers {
+                ctrl: true,
+                ..KeyModifiers::default()
+            },
+        }),
+        15,
+    )
+    .unwrap_or_else(|e| panic!("ctrl-p: {e}"));
+    assert_eq!(host.active_overlay().map(|o| o.selected_index), Some(0));
+
+    // Closing unrelated buffer buf1 must keep buf2's completion overlay intact.
+    host.notify_buffer_closed(buf1, &file_uri("/repo/one.rs"), 16)
+        .unwrap_or_else(|e| panic!("close buf1: {e}"));
+    assert!(
+        host.active_overlay().is_some(),
+        "closing unrelated buffer should not clear completion overlay"
+    );
+
+    // Closing buf2 (which owns the active completion) must clear active_completion + overlay.
+    host.notify_buffer_closed(buf2, &uri2, 17)
+        .unwrap_or_else(|e| panic!("close buf2: {e}"));
+    assert!(
+        host.active_overlay().is_none(),
+        "closing owning buffer should clear completion overlay"
+    );
+
+    // Reopen buf2, cancel the stream via LspStreamCanceled, then re-apply config and verify didOpen is sent again.
+    let (_buf2_again, _) = host
+        .open_buffer(uri2.clone(), "fn two() {}\n", None, Some("rust"), 18)
+        .unwrap_or_else(|e| panic!("reopen two.rs: {e}"));
+    let _ = host.drain_system_requests();
+
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(RequestId::Number(777)),
+            SystemResponse::LspStreamCanceled { stream_id },
+        ),
+        19,
+    )
+    .unwrap_or_else(|e| panic!("LspStreamCanceled: {e}"));
+
+    // Applying config restarts server for existing open buf2_again.
+    host.apply_config(lsp_config_for_rust(), 20)
+        .unwrap_or_else(|e| panic!("reapply config after cancel: {e}"));
+    let restart_reqs = host.drain_system_requests();
+    let start_env2 = restart_reqs
+        .iter()
+        .find(|r| matches!(r.request, SystemRequest::LspStreamStart(_)))
+        .unwrap_or_else(|| panic!("expected new LspStreamStart after LspStreamCanceled"));
+    let stream_id_2 = match &start_env2.request {
+        SystemRequest::LspStreamStart(s) => s.stream_id,
+        _ => unreachable!(),
+    };
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(start_env2.id.clone()),
+            SystemResponse::LspStreamStarted {
+                stream_id: stream_id_2,
+            },
+        ),
+        21,
+    )
+    .unwrap_or_else(|e| panic!("LspStreamStarted 2: {e}"));
+    let init_msgs_2 = decode_client_lsp_messages(&host.drain_system_requests());
+    let init_id_2 = init_msgs_2
+        .iter()
+        .find(|(_, v)| v.get("method").and_then(|m| m.as_str()) == Some("initialize"))
+        .and_then(|(_, v)| v.get("id"))
+        .cloned()
+        .unwrap_or_else(|| panic!("missing initialize 2 id"));
+
+    host.handle_system_response(
+        encode_server_chunk(
+            stream_id_2,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": init_id_2,
+                "result": { "capabilities": {} }
+            }),
+        ),
+        22,
+    )
+    .unwrap_or_else(|e| panic!("init resp 2: {e}"));
+
+    let after_reinit = decode_client_lsp_messages(&host.drain_system_requests());
+    assert!(
+        after_reinit.iter().any(|(sid, v)| {
+            *sid == stream_id_2
+                && v.get("method").and_then(|m| m.as_str()) == Some("textDocument/didOpen")
+                && v.pointer("/params/textDocument/uri") == Some(&json!(uri2.as_str()))
+        }),
+        "expected didOpen on restarted server after LspStreamCanceled, got {after_reinit:?}"
+    );
+}
+
+#[test]
+fn lsp_client_ignores_stale_error_for_canceled_pending_stream_start() {
+    let mut ws = Workspace::new();
+    ws.open_buffer_with_language_id(file_uri("/repo/main.rs"), "fn main() {}\n", None, Some("rust"))
+        .unwrap_or_else(|e| panic!("open_buffer: {e}"));
+
+    let mut host = HostBootstrap::new(ws);
+    host.register_plugin(Box::new(LspClientPlugin::new()), 1)
+        .unwrap_or_else(|e| panic!("register: {e}"));
+    host.apply_config(lsp_config_for_rust(), 2)
+        .unwrap_or_else(|e| panic!("apply_config 1: {e}"));
+    let reqs1 = host.drain_system_requests();
+    let start_env1 = reqs1
+        .iter()
+        .find(|r| matches!(r.request, SystemRequest::LspStreamStart(_)))
+        .unwrap_or_else(|| panic!("expected start 1"));
+    let stream1 = match &start_env1.request {
+        SystemRequest::LspStreamStart(s) => s.stream_id,
+        _ => unreachable!(),
+    };
+
+    // Change config before stream1 finishes starting.
+    let mut cfg2 = lsp_config_for_rust();
+    cfg2.plugin_settings.insert(
+        "lsp_client".to_owned(),
+        json!({
+            "servers": {
+                "rust": { "command": "rust-analyzer", "args": ["--stdio", "-v"] }
+            }
+        }),
+    );
+    host.apply_config(cfg2, 3)
+        .unwrap_or_else(|e| panic!("apply_config 2: {e}"));
+    let reqs2 = host.drain_system_requests();
+    assert!(reqs2.iter().any(
+        |r| matches!(&r.request, SystemRequest::LspStreamCancel(c) if c.stream_id == stream1)
+    ));
+    let start_env2 = reqs2
+        .iter()
+        .find(|r| matches!(r.request, SystemRequest::LspStreamStart(_)))
+        .unwrap_or_else(|| panic!("expected start 2"));
+    let stream2 = match &start_env2.request {
+        SystemRequest::LspStreamStart(s) => s.stream_id,
+        _ => unreachable!(),
+    };
+
+    // Late Error for start_env1 must be ignored cleanly and not disturb stream2.
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(start_env1.id.clone()),
+            SystemResponse::Error(ProtocolError {
+                code: slimvim_protocol::ErrorCode::NotFound,
+                message: "stale start failed".to_owned(),
+                retryable: false,
+            }),
+        ),
+        4,
+    )
+    .unwrap_or_else(|e| panic!("late error 1: {e}"));
+    assert!(host.status_message().is_none());
+
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(start_env2.id.clone()),
+            SystemResponse::LspStreamStarted { stream_id: stream2 },
+        ),
+        5,
+    )
+    .unwrap_or_else(|e| panic!("start 2: {e}"));
+    let init2 = decode_client_lsp_messages(&host.drain_system_requests());
+    assert!(
+        init2
+            .iter()
+            .any(|(sid, v)| *sid == stream2
+                && v.get("method").and_then(|m| m.as_str()) == Some("initialize")),
+        "expected stream2 to initialize cleanly, got {init2:?}"
     );
 }
