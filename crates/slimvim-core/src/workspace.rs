@@ -1,0 +1,511 @@
+use crate::{
+    Buffer, BufferId, CoreError, FoldRange, MappingBias, SelectionSet, Transaction,
+    TransactionReceipt, ViewId, ViewState, Viewport,
+};
+use serde::{Deserialize, Serialize};
+use slimvim_protocol::{BaseRevision, Uri};
+use slimvim_syntax::SyntaxLanguage;
+use std::collections::{BTreeMap, HashMap};
+
+/// Split direction in the workspace layout tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitDirection {
+    Horizontal,
+    Vertical,
+}
+
+/// Binary split tree node referencing open `ViewId` leaves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitNode {
+    Leaf {
+        view_id: ViewId,
+    },
+    Split {
+        direction: SplitDirection,
+        ratio_milli: u16,
+        first: Box<SplitNode>,
+        second: Box<SplitNode>,
+    },
+}
+
+impl SplitNode {
+    pub fn collect_leaves(&self, out: &mut Vec<ViewId>) {
+        match self {
+            Self::Leaf { view_id } => out.push(*view_id),
+            Self::Split { first, second, .. } => {
+                first.collect_leaves(out);
+                second.collect_leaves(out);
+            }
+        }
+    }
+
+    fn split_leaf(
+        &mut self,
+        target: ViewId,
+        new_view: ViewId,
+        direction: SplitDirection,
+    ) -> bool {
+        match self {
+            Self::Leaf { view_id } if *view_id == target => {
+                let existing = Self::Leaf { view_id: *view_id };
+                let created = Self::Leaf { view_id: new_view };
+                *self = Self::Split {
+                    direction,
+                    ratio_milli: 500,
+                    first: Box::new(existing),
+                    second: Box::new(created),
+                };
+                true
+            }
+            Self::Leaf { .. } => false,
+            Self::Split { first, second, .. } => {
+                first.split_leaf(target, new_view, direction)
+                    || second.split_leaf(target, new_view, direction)
+            }
+        }
+    }
+
+    fn remove_leaf(&mut self, target: ViewId) -> RemoveLeafResult {
+        match self {
+            Self::Leaf { view_id } => {
+                if *view_id == target {
+                    RemoveLeafResult::RemovedThisLeaf
+                } else {
+                    RemoveLeafResult::NotFound
+                }
+            }
+            Self::Split { first, second, .. } => {
+                match first.remove_leaf(target) {
+                    RemoveLeafResult::RemovedThisLeaf => {
+                        *self = second.as_ref().clone();
+                        return RemoveLeafResult::Collapsed;
+                    }
+                    RemoveLeafResult::Collapsed => return RemoveLeafResult::Collapsed,
+                    RemoveLeafResult::NotFound => {}
+                }
+                match second.remove_leaf(target) {
+                    RemoveLeafResult::RemovedThisLeaf => {
+                        *self = first.as_ref().clone();
+                        RemoveLeafResult::Collapsed
+                    }
+                    RemoveLeafResult::Collapsed => RemoveLeafResult::Collapsed,
+                    RemoveLeafResult::NotFound => RemoveLeafResult::NotFound,
+                }
+            }
+        }
+    }
+}
+
+enum RemoveLeafResult {
+    NotFound,
+    RemovedThisLeaf,
+    Collapsed,
+}
+
+/// Serializable snapshot of buffer registry metadata for session persistence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BufferSessionState {
+    pub id: BufferId,
+    pub uri: Uri,
+    pub base_revision: Option<BaseRevision>,
+    pub dirty: bool,
+    pub language_id: Option<String>,
+}
+
+/// Serializable snapshot of a `ViewState` for session persistence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewSessionState {
+    pub id: ViewId,
+    pub buffer_id: BufferId,
+    pub selections: SelectionSet,
+    pub viewport: Viewport,
+    pub folds: Vec<FoldRange>,
+}
+
+/// Complete serializable workspace layout and session restore metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSession {
+    pub buffers: Vec<BufferSessionState>,
+    pub views: Vec<ViewSessionState>,
+    pub root_split: Option<SplitNode>,
+    pub active_view: Option<ViewId>,
+}
+
+/// Owns all open `Buffer`s, `ViewState` splits, active focus, and URI registry.
+pub struct Workspace {
+    buffers: BTreeMap<BufferId, Buffer>,
+    uri_index: HashMap<Uri, BufferId>,
+    views: BTreeMap<ViewId, ViewState>,
+    root_split: Option<SplitNode>,
+    active_view: Option<ViewId>,
+    next_buffer_id: u64,
+    next_view_id: u64,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Workspace {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            buffers: BTreeMap::new(),
+            uri_index: HashMap::new(),
+            views: BTreeMap::new(),
+            root_split: None,
+            active_view: None,
+            next_buffer_id: 1,
+            next_view_id: 1,
+        }
+    }
+
+    #[must_use]
+    pub const fn active_view_id(&self) -> Option<ViewId> {
+        self.active_view
+    }
+
+    #[must_use]
+    pub const fn root_split(&self) -> Option<&SplitNode> {
+        self.root_split.as_ref()
+    }
+
+    #[must_use]
+    pub fn buffer(&self, id: BufferId) -> Option<&Buffer> {
+        self.buffers.get(&id)
+    }
+
+    #[must_use]
+    pub fn buffer_mut(&mut self, id: BufferId) -> Option<&mut Buffer> {
+        self.buffers.get_mut(&id)
+    }
+
+    #[must_use]
+    pub fn buffer_id_for_uri(&self, uri: &Uri) -> Option<BufferId> {
+        self.uri_index.get(uri).copied()
+    }
+
+    #[must_use]
+    pub fn view(&self, id: ViewId) -> Option<&ViewState> {
+        self.views.get(&id)
+    }
+
+    #[must_use]
+    pub fn view_mut(&mut self, id: ViewId) -> Option<&mut ViewState> {
+        self.views.get_mut(&id)
+    }
+
+    #[must_use]
+    pub fn active_view(&self) -> Option<&ViewState> {
+        self.active_view.and_then(|id| self.views.get(&id))
+    }
+
+    /// Open a buffer by `Uri` (reusing any already-open buffer for that `Uri`)
+    /// and ensure an active view exists pointing to it.
+    pub fn open_buffer(
+        &mut self,
+        uri: Uri,
+        text: &str,
+        base_revision: Option<BaseRevision>,
+        language: Option<SyntaxLanguage>,
+    ) -> Result<(BufferId, ViewId), CoreError> {
+        let buffer_id = if let Some(&existing_id) = self.uri_index.get(&uri) {
+            existing_id
+        } else {
+            let id = BufferId(self.next_buffer_id);
+            self.next_buffer_id = self.next_buffer_id.saturating_add(1);
+            let buf = Buffer::new(id, uri.clone(), text)
+                .with_base_revision(base_revision)
+                .with_language(language)?;
+            self.buffers.insert(id, buf);
+            self.uri_index.insert(uri, id);
+            id
+        };
+
+        if let Some(active_id) = self.active_view
+            && let Some(active) = self.views.get_mut(&active_id)
+        {
+            if active.buffer_id == buffer_id {
+                return Ok((buffer_id, active_id));
+            }
+            if let Some(buf) = self.buffers.get(&buffer_id) {
+                active.buffer_id = buffer_id;
+                active.set_selections(SelectionSet::default(), buf);
+                active.clear_folds();
+                active.clear_virtual_lines();
+                return Ok((buffer_id, active_id));
+            }
+        }
+
+        let view_id = self.alloc_view(buffer_id);
+        self.root_split = Some(SplitNode::Leaf { view_id });
+        self.active_view = Some(view_id);
+        Ok((buffer_id, view_id))
+    }
+
+    /// Split `target_view` into two panes. When `buffer_id` is `None`, the new split
+    /// presents the same `BufferId` with its own independent `ViewState`.
+    pub fn split_view(
+        &mut self,
+        target_view: ViewId,
+        direction: SplitDirection,
+        buffer_id: Option<BufferId>,
+    ) -> Result<ViewId, CoreError> {
+        let existing_buffer_id = self
+            .views
+            .get(&target_view)
+            .ok_or(CoreError::ViewNotFound(target_view))?
+            .buffer_id;
+        let resolved_buffer = buffer_id.unwrap_or(existing_buffer_id);
+        if !self.buffers.contains_key(&resolved_buffer) {
+            return Err(CoreError::BufferNotFound(resolved_buffer));
+        }
+
+        let new_view_id = self.alloc_view(resolved_buffer);
+        if let Some(root) = self.root_split.as_mut() {
+            root.split_leaf(target_view, new_view_id, direction);
+        } else {
+            self.root_split = Some(SplitNode::Leaf {
+                view_id: new_view_id,
+            });
+        }
+        self.active_view = Some(new_view_id);
+        Ok(new_view_id)
+    }
+
+    pub fn focus_view(&mut self, view_id: ViewId) -> Result<(), CoreError> {
+        if !self.views.contains_key(&view_id) {
+            return Err(CoreError::ViewNotFound(view_id));
+        }
+        self.active_view = Some(view_id);
+        Ok(())
+    }
+
+    pub fn close_view(&mut self, view_id: ViewId) -> Result<(), CoreError> {
+        if !self.views.contains_key(&view_id) {
+            return Err(CoreError::ViewNotFound(view_id));
+        }
+        if self.views.len() <= 1 {
+            return Err(CoreError::CannotCloseLastView);
+        }
+        self.views.remove(&view_id);
+        if let Some(root) = self.root_split.as_mut() {
+            root.remove_leaf(view_id);
+        }
+        if self.active_view == Some(view_id) {
+            let mut leaves = Vec::new();
+            if let Some(root) = self.root_split.as_ref() {
+                root.collect_leaves(&mut leaves);
+            }
+            self.active_view = leaves.first().copied().or_else(|| self.views.keys().next().copied());
+        }
+        Ok(())
+    }
+
+    /// Commit an atomic `Transaction` across the target `Buffer`, target `ViewState`,
+    /// and forward-map selections in all sibling splits sharing that `BufferId`.
+    pub fn apply_transaction(
+        &mut self,
+        tx: Transaction,
+    ) -> Result<TransactionReceipt, CoreError> {
+        let selections_before = tx
+            .target_view
+            .and_then(|vid| self.views.get(&vid))
+            .map(|v| v.selections().clone());
+
+        let buf = self
+            .buffers
+            .get_mut(&tx.target_buffer)
+            .ok_or(CoreError::BufferNotFound(tx.target_buffer))?;
+
+        let receipt = buf.apply_transaction_with_selections(&tx, selections_before)?;
+
+        if let Some(target_view_id) = tx.target_view {
+            let view = self
+                .views
+                .get_mut(&target_view_id)
+                .ok_or(CoreError::ViewNotFound(target_view_id))?;
+            if let Some(sel) = &tx.selection_update {
+                view.set_selections(sel.clone(), buf);
+            } else if receipt.text_changed {
+                view.map_selections_forward(&receipt.delta, MappingBias::Right, buf);
+            }
+            if let Some(vp) = tx.viewport_update {
+                view.viewport = vp;
+            }
+        }
+
+        if receipt.text_changed {
+            for (vid, view) in &mut self.views {
+                if view.buffer_id == tx.target_buffer && Some(*vid) != tx.target_view {
+                    view.map_selections_forward(&receipt.delta, MappingBias::Right, buf);
+                }
+            }
+        }
+
+        Ok(receipt)
+    }
+
+    pub fn undo(&mut self, view_id: ViewId) -> Result<Option<TransactionReceipt>, CoreError> {
+        let view = self
+            .views
+            .get(&view_id)
+            .ok_or(CoreError::ViewNotFound(view_id))?;
+        let buffer_id = view.buffer_id;
+        let selections_before = Some(view.selections().clone());
+
+        let buf = self
+            .buffers
+            .get_mut(&buffer_id)
+            .ok_or(CoreError::BufferNotFound(buffer_id))?;
+        let Some(receipt) = buf.undo(selections_before)? else {
+            return Ok(None);
+        };
+
+        self.sync_views_after_undo_redo(buffer_id, view_id, &receipt);
+        Ok(Some(receipt))
+    }
+
+    pub fn redo(&mut self, view_id: ViewId) -> Result<Option<TransactionReceipt>, CoreError> {
+        let view = self
+            .views
+            .get(&view_id)
+            .ok_or(CoreError::ViewNotFound(view_id))?;
+        let buffer_id = view.buffer_id;
+        let selections_before = Some(view.selections().clone());
+
+        let buf = self
+            .buffers
+            .get_mut(&buffer_id)
+            .ok_or(CoreError::BufferNotFound(buffer_id))?;
+        let Some(receipt) = buf.redo(selections_before)? else {
+            return Ok(None);
+        };
+
+        self.sync_views_after_undo_redo(buffer_id, view_id, &receipt);
+        Ok(Some(receipt))
+    }
+
+    fn sync_views_after_undo_redo(
+        &mut self,
+        buffer_id: BufferId,
+        origin_view: ViewId,
+        receipt: &TransactionReceipt,
+    ) {
+        let Some(buf) = self.buffers.get(&buffer_id) else {
+            return;
+        };
+        for (vid, view) in &mut self.views {
+            if view.buffer_id != buffer_id {
+                continue;
+            }
+            if *vid == origin_view {
+                if let Some(sel) = &receipt.selections_after {
+                    view.set_selections(sel.clone(), buf);
+                } else {
+                    view.map_selections_forward(&receipt.delta, MappingBias::Right, buf);
+                }
+            } else {
+                view.map_selections_forward(&receipt.delta, MappingBias::Right, buf);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn session_snapshot(&self) -> WorkspaceSession {
+        let buffers = self
+            .buffers
+            .values()
+            .map(|b| BufferSessionState {
+                id: b.id(),
+                uri: b.uri().clone(),
+                base_revision: b.base_revision().cloned(),
+                dirty: b.is_dirty(),
+                language_id: b.syntax().map(|s| s.language().id().to_owned()),
+            })
+            .collect();
+
+        let views = self
+            .views
+            .values()
+            .map(|v| ViewSessionState {
+                id: v.id,
+                buffer_id: v.buffer_id,
+                selections: v.selections().clone(),
+                viewport: v.viewport,
+                folds: v.folds().to_vec(),
+            })
+            .collect();
+
+        WorkspaceSession {
+            buffers,
+            views,
+            root_split: self.root_split.clone(),
+            active_view: self.active_view,
+        }
+    }
+
+    /// Reconstruct a `Workspace` from a persisted `WorkspaceSession` using a
+    /// caller-provided content loader for each buffer `Uri`.
+    pub fn restore_session<F>(
+        session: &WorkspaceSession,
+        mut load_text: F,
+    ) -> Result<Self, CoreError>
+    where
+        F: FnMut(&BufferSessionState) -> String,
+    {
+        let mut ws = Self::new();
+        let mut max_buf_id = 0u64;
+        for b in &session.buffers {
+            max_buf_id = max_buf_id.max(b.id.0);
+            let text = load_text(b);
+            let lang = b
+                .language_id
+                .as_deref()
+                .and_then(SyntaxLanguage::from_id);
+            let mut buf = Buffer::new(b.id, b.uri.clone(), &text)
+                .with_base_revision(b.base_revision.clone())
+                .with_language(lang)?;
+            if b.dirty {
+                let mark = Transaction::builder(b.id)
+                    .record_undo(false)
+                    .mark_dirty(true)
+                    .build();
+                buf.apply_transaction(&mark)?;
+            }
+            ws.uri_index.insert(b.uri.clone(), b.id);
+            ws.buffers.insert(b.id, buf);
+        }
+        ws.next_buffer_id = max_buf_id.saturating_add(1);
+
+        let mut max_view_id = 0u64;
+        for v in &session.views {
+            max_view_id = max_view_id.max(v.id.0);
+            if let Some(buf) = ws.buffers.get(&v.buffer_id) {
+                let mut view = ViewState::new(v.id, v.buffer_id);
+                view.viewport = v.viewport;
+                view.set_selections(v.selections.clone(), buf);
+                for fold in &v.folds {
+                    view.add_fold(fold.clone());
+                }
+                ws.views.insert(v.id, view);
+            }
+        }
+        ws.next_view_id = max_view_id.saturating_add(1);
+        ws.root_split = session.root_split.clone();
+        ws.active_view = session
+            .active_view
+            .filter(|id| ws.views.contains_key(id))
+            .or_else(|| ws.views.keys().next().copied());
+        Ok(ws)
+    }
+
+    fn alloc_view(&mut self, buffer_id: BufferId) -> ViewId {
+        let id = ViewId(self.next_view_id);
+        self.next_view_id = self.next_view_id.saturating_add(1);
+        self.views.insert(id, ViewState::new(id, buffer_id));
+        id
+    }
+}

@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/slimvim-syntax",
+    "crates/slimvim-protocol",
+    "crates/slimvim-core",
     "crates/slimvim-wasm",
 ]
 
@@ -20,3 +22,4 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"
+strip = false
