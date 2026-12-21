@@ -843,6 +843,8 @@ impl RenderFrame {
                     vrow,
                     gutter_cols,
                     line_digits,
+                    view.viewport.relativenumber,
+                    cursor_line,
                     theme.gutter_fg,
                     theme.gutter_bg,
                 );
@@ -1826,17 +1828,25 @@ fn flush_strikethrough_span(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_gutter_cells(
     out: &mut Vec<RenderCell>,
     vrow: &VisualRow,
     gutter_cols: usize,
     line_digits: usize,
+    relativenumber: bool,
+    cursor_line: usize,
     fg: RgbaColor,
     bg: RgbaColor,
 ) {
     let label = if vrow.virtual_line.is_none() && vrow.wrap_index == 0 {
+        let display_num = if relativenumber && vrow.logical_line != cursor_line {
+            vrow.logical_line.abs_diff(cursor_line)
+        } else {
+            vrow.logical_line + 1
+        };
         let marker = if vrow.is_folded_summary { '+' } else { ' ' };
-        format!("{:>width$}{marker}", vrow.logical_line + 1, width = line_digits + 1)
+        format!("{:>width$}{marker}", display_num, width = line_digits + 1)
     } else {
         " ".repeat(gutter_cols)
     };
@@ -2141,32 +2151,54 @@ pub fn ensure_view_cursor_visible(workspace: &mut Workspace, view_id: ViewId) {
     let (_, cursor_col_byte) = buf.utf8_byte_to_line_col_utf8(head);
     let height = view.viewport.height_rows.max(1);
     let width = view.viewport.width_cols.max(1);
+    let total_lines = buf.len_lines().max(1);
+    let eff_so = view.viewport.scrolloff.min((height.saturating_sub(1)) / 2);
+    let max_scroll = total_lines.saturating_sub(height);
     let mut scroll_line = view.viewport.scroll_line;
     let mut scroll_col = view.viewport.scroll_col;
 
     if view.viewport.soft_wrap {
         scroll_col = 0;
-        if cursor_line < scroll_line {
-            scroll_line = cursor_line;
+        if cursor_line < scroll_line.saturating_add(eff_so) {
+            scroll_line = cursor_line.saturating_sub(eff_so);
         } else {
+            let max_vis_row = height.saturating_sub(eff_so);
             let mut probe = view.clone();
             while scroll_line < cursor_line {
                 probe.viewport.scroll_line = scroll_line;
-                if probe
+                let vis_row = probe
                     .project_viewport(buf)
                     .logical_to_visual(buf, cursor_line, cursor_col_byte)
-                    .is_some()
-                {
+                    .map(|(row, _)| row);
+                if vis_row.is_some_and(|r| r < max_vis_row) {
+                    break;
+                }
+                if scroll_line >= max_scroll && vis_row.is_some() {
                     break;
                 }
                 scroll_line = scroll_line.saturating_add(1);
             }
         }
     } else {
-        if cursor_line < scroll_line {
-            scroll_line = cursor_line;
+        if cursor_line < scroll_line.saturating_add(eff_so) {
+            scroll_line = cursor_line.saturating_sub(eff_so);
         } else if cursor_line >= scroll_line.saturating_add(height) {
-            scroll_line = cursor_line.saturating_add(1).saturating_sub(height);
+            scroll_line = cursor_line
+                .saturating_add(1)
+                .saturating_add(eff_so)
+                .saturating_sub(height)
+                .min(max_scroll);
+        } else if eff_so > 0
+            && cursor_line >= scroll_line.saturating_add(height).saturating_sub(eff_so)
+        {
+            let desired = cursor_line
+                .saturating_add(1)
+                .saturating_add(eff_so)
+                .saturating_sub(height)
+                .min(max_scroll);
+            if desired > scroll_line {
+                scroll_line = desired;
+            }
         }
 
         if cursor_col < scroll_col {

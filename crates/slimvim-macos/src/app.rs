@@ -45,10 +45,14 @@ impl NativeApp {
         u64::try_from(self.start_instant.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn sync_window_metadata(&self) {
-        let Some(gpu) = &self.gpu else {
+    fn sync_window_metadata(&mut self) {
+        let Some(gpu) = &mut self.gpu else {
             return;
         };
+        gpu.renderer
+            .set_floating_opacity(self.session.floating_opacity());
+        gpu.renderer
+            .set_backdrop_blur(self.session.backdrop_blur());
         gpu.window.set_title(&self.session.window_title());
         let (x, y, w, h) = self.session.ime_cursor_pixel_rect();
         gpu.window.set_ime_cursor_area(

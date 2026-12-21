@@ -75,6 +75,7 @@ export class TouchOverlayController {
 
     const isFileBrowser = spec.id === 'file_browser.overlay';
     const isPicker = spec.id === 'picker.overlay';
+    const isSettings = spec.id === 'settings.overlay';
     const isCmdLine = spec.kind === 'command_line';
     const fbSubMode = isFileBrowser ? detectFileBrowserSubMode(spec) : 'browse';
     const modeKey = isFileBrowser
@@ -84,7 +85,7 @@ export class TouchOverlayController {
         : `${spec.id}:${spec.kind}`;
 
     if (modeKey !== this.activeModeKey) {
-      this.rebuildStructure(modeKey, spec, isFileBrowser, isPicker, isCmdLine, fbSubMode);
+      this.rebuildStructure(modeKey, spec, isFileBrowser, isPicker, isSettings, isCmdLine, fbSubMode);
     }
 
     if (this.titleEl) {
@@ -106,10 +107,13 @@ export class TouchOverlayController {
 
     if (isFileBrowser) {
       this.updateFileBrowserButtonStates(spec, fbSubMode, isReadOnly);
+    } else if (isSettings) {
+      const saveBtn = this.actionButtons.get('save');
+      if (saveBtn) saveBtn.disabled = isReadOnly;
     }
 
     if (this.listEl) {
-      this.renderListItems(spec, isFileBrowser, isPicker, fbSubMode, isReadOnly);
+      this.renderListItems(spec, isFileBrowser, isPicker, isSettings, fbSubMode, isReadOnly);
     }
   }
 
@@ -131,6 +135,8 @@ export class TouchOverlayController {
       this.callbacks.onCommand('file_browser.close');
     } else if (this.activeSpec.id === 'picker.overlay') {
       this.callbacks.onCommand('picker.close');
+    } else if (this.activeSpec.id === 'settings.overlay') {
+      this.callbacks.onCommand('settings.close');
     } else {
       this.callbacks.onKeyChord('Escape');
     }
@@ -142,6 +148,7 @@ export class TouchOverlayController {
     spec: OverlaySpecDto,
     isFileBrowser: boolean,
     isPicker: boolean,
+    isSettings: boolean,
     isCmdLine: boolean,
     fbSubMode: FileBrowserSubMode,
   ): void {
@@ -175,6 +182,8 @@ export class TouchOverlayController {
 
     if (isFileBrowser) {
       this.buildFileBrowserControls(panel, fbSubMode);
+    } else if (isSettings) {
+      this.buildSettingsControls(panel);
     } else if (isPicker || isCmdLine) {
       this.buildGenericInputControls(panel, spec, isPicker, isCmdLine);
     }
@@ -326,6 +335,33 @@ export class TouchOverlayController {
     }
   }
 
+  private buildSettingsControls(panel: HTMLElement): void {
+    const actions = document.createElement('div');
+    actions.className = 'touch-overlay-actions';
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'touch-overlay-btn touch-overlay-btn--accent';
+    saveBtn.dataset.settingsAction = 'save';
+    saveBtn.textContent = 'Save .slimvim.toml';
+    saveBtn.addEventListener('click', () => {
+      this.callbacks.onCommand('settings.save');
+    });
+    this.actionButtons.set('save', saveBtn);
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'touch-overlay-btn';
+    closeBtn.dataset.settingsAction = 'close';
+    closeBtn.textContent = 'Close';
+    closeBtn.addEventListener('click', () => {
+      this.dismissCurrentOverlay();
+    });
+
+    actions.append(saveBtn, closeBtn);
+    panel.appendChild(actions);
+  }
+
   private buildGenericInputControls(
     panel: HTMLElement,
     spec: OverlaySpecDto,
@@ -421,6 +457,7 @@ export class TouchOverlayController {
     spec: OverlaySpecDto,
     isFileBrowser: boolean,
     isPicker: boolean,
+    isSettings: boolean,
     fbSubMode: FileBrowserSubMode,
     isReadOnly: boolean,
   ): void {
@@ -465,11 +502,74 @@ export class TouchOverlayController {
         } else if (isPicker) {
           this.callbacks.onCommand('picker.select_index', [String(idx)]);
           this.callbacks.onCommand('picker.confirm');
+        } else if (isSettings) {
+          this.callbacks.onCommand('settings.select_index', [String(idx)]);
+          if (item.id === 'save') {
+            if (!isReadOnly) {
+              this.callbacks.onCommand('settings.save');
+            }
+          } else {
+            this.callbacks.onCommand('settings.activate');
+          }
         }
       });
       li.appendChild(mainBtn);
 
-      if (isFileBrowser && fbSubMode === 'browse' && item.label !== '../' && !isReadOnly) {
+      if (isSettings) {
+        const isToggle =
+          item.id === 'backdrop_blur' ||
+          item.id === 'soft_wrap' ||
+          item.id === 'relativenumber' ||
+          item.id.startsWith('plugin.');
+        const isSave = item.id === 'save';
+
+        if (isToggle) {
+          const rowActions = document.createElement('div');
+          rowActions.className = 'touch-overlay-item-actions';
+          const toggleBtn = document.createElement('button');
+          toggleBtn.type = 'button';
+          toggleBtn.className = 'touch-overlay-row-btn';
+          toggleBtn.dataset.settingsToggle = item.id;
+          toggleBtn.textContent = 'Toggle';
+          toggleBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            this.callbacks.onCommand('settings.select_index', [String(idx)]);
+            this.callbacks.onCommand('settings.activate');
+          });
+          rowActions.appendChild(toggleBtn);
+          li.appendChild(rowActions);
+        } else if (!isSave) {
+          const rowActions = document.createElement('div');
+          rowActions.className = 'touch-overlay-item-actions';
+
+          const decBtn = document.createElement('button');
+          decBtn.type = 'button';
+          decBtn.className = 'touch-overlay-row-btn';
+          decBtn.dataset.settingsStep = 'dec';
+          decBtn.dataset.settingId = item.id;
+          decBtn.textContent = '-';
+          decBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            this.callbacks.onCommand('settings.select_index', [String(idx)]);
+            this.callbacks.onCommand('settings.adjust', ['-1']);
+          });
+
+          const incBtn = document.createElement('button');
+          incBtn.type = 'button';
+          incBtn.className = 'touch-overlay-row-btn';
+          incBtn.dataset.settingsStep = 'inc';
+          incBtn.dataset.settingId = item.id;
+          incBtn.textContent = '+';
+          incBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            this.callbacks.onCommand('settings.select_index', [String(idx)]);
+            this.callbacks.onCommand('settings.adjust', ['1']);
+          });
+
+          rowActions.append(decBtn, incBtn);
+          li.appendChild(rowActions);
+        }
+      } else if (isFileBrowser && fbSubMode === 'browse' && item.label !== '../' && !isReadOnly) {
         const rowActions = document.createElement('div');
         rowActions.className = 'touch-overlay-item-actions';
 

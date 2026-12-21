@@ -13,14 +13,14 @@ use slimvim_plugins::{
     ClipboardPlugin, CommittedWalTx, ConflictHandle, ConflictPlugin, DispatchReport, ExCommand,
     FILE_BROWSER_OVERLAY_ID, FileBrowserPlugin, FocusTarget, HostBootstrap, HostError,
     LspClientPlugin, ModeTouchPlugin, ModeVimPlugin, OverlayKind, OverlaySpec, PICKER_OVERLAY_ID,
-    PickerPlugin, PluginDispatch, ResolvedTheme,
+    PickerPlugin, PluginDispatch, ResolvedTheme, SETTINGS_OVERLAY_ID, SettingsPlugin, UiSettings,
 };
 use slimvim_protocol::{
     BaseRevision, ConfigFile, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope,
-    ThemeTokens, Uri, UriError,
+    ThemeTokens, Uri, UriError, builtin_colorscheme,
 };
 use slimvim_render::RenderError;
-use slimvim_render::atlas::GlyphAtlas;
+use slimvim_render::atlas::{GlyphAtlas, clamp_dpr};
 use slimvim_render::frame::{
     FrameContext, GLYPH_STRIDE_FLOATS, HitTarget, LayerKind, QUAD_STRIDE_FLOATS, RenderFrame,
     RenderLayer, ensure_view_cursor_visible, format_display_path, sync_workspace_viewports,
@@ -115,6 +115,7 @@ pub struct EditorEngine {
     conflict: ConflictHandle,
     atlas: GlyphAtlas,
     frame: RenderFrame,
+    dpr: f32,
     width_px: u32,
     height_px: u32,
     touch_viewport_rows: Option<usize>,
@@ -150,11 +151,13 @@ impl EditorEngine {
         let _ = host.set_plugin_enabled("mode_touch", false, 0);
         host.register_plugin(Box::new(ModeVimPlugin::new()), 20)?;
         host.register_plugin(Box::new(ClipboardPlugin::new()), 30)?;
+        host.register_plugin(Box::new(SettingsPlugin::new()), 35)?;
         let mut engine = Self {
             host,
             conflict,
             atlas,
             frame: RenderFrame::default(),
+            dpr: clamp_dpr(dpr),
             width_px: 800,
             height_px: 600,
             touch_viewport_rows: None,
@@ -217,14 +220,20 @@ impl EditorEngine {
             "file_browser".to_owned(),
             serde_json::json!({ "workspace_root": root_uri, "root_uri": root_uri }),
         );
+        cfg.plugin_settings.insert(
+            "settings".to_owned(),
+            serde_json::json!({ "workspace_root": root_uri, "root_uri": root_uri }),
+        );
         let now_ms = self.next_clock_ms();
         self.host.apply_config(cfg, now_ms)?;
+        self.sync_ui_settings_from_config();
         self.rebuild_frame();
         Ok(())
     }
 
     pub fn set_metrics(&mut self, font_size_css: f32, line_height: f32, dpr: f32) -> bool {
-        let changed = self.atlas.set_metrics(font_size_css, line_height, dpr);
+        self.dpr = clamp_dpr(dpr);
+        let changed = self.atlas.set_metrics(font_size_css, line_height, self.dpr);
         if changed {
             self.sync_all_viewport_dimensions();
             if let Some(view_id) = self.host.workspace().active_view_id() {
@@ -429,8 +438,70 @@ impl EditorEngine {
         let cfg: ConfigFile = serde_json::from_str(config_json)?;
         let now_ms = self.next_clock_ms();
         self.host.apply_config(cfg, now_ms)?;
+        self.sync_ui_settings_from_config();
+        self.sync_all_viewport_dimensions();
         self.rebuild_frame();
         Ok(())
+    }
+
+    pub fn apply_local_ui_prefs_json(&mut self, prefs_json: &str) -> Result<(), EngineError> {
+        let raw: serde_json::Value = serde_json::from_str(prefs_json)?;
+        let Some(obj) = raw.as_object() else {
+            return Ok(());
+        };
+        let mut cfg = self.host.config().clone();
+        if let Some(theme_name) = obj.get("theme").and_then(serde_json::Value::as_str)
+            && let Some(tokens) = builtin_colorscheme(theme_name)
+        {
+            cfg.theme = tokens;
+        }
+        let mut ui = UiSettings::from_config(&cfg);
+        ui.merge_json_value(&raw);
+        ui.apply_to_config(&mut cfg);
+        let now_ms = self.next_clock_ms();
+        self.host.apply_config(cfg, now_ms)?;
+        self.sync_ui_settings_from_config();
+        self.sync_all_viewport_dimensions();
+        self.rebuild_frame();
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn ui_settings(&self) -> UiSettings {
+        let mut ui = UiSettings::from_config(self.host.config());
+        if let Some(view) = self.host.workspace().active_view() {
+            ui.soft_wrap = view.viewport.soft_wrap;
+            ui.scrolloff = view.viewport.scrolloff;
+            ui.relativenumber = view.viewport.relativenumber;
+        }
+        ui.clamped()
+    }
+
+    #[must_use]
+    pub fn ui_settings_json(&self) -> String {
+        #[derive(Serialize)]
+        struct UiSettingsDto {
+            theme: String,
+            font_size: i32,
+            line_height: f64,
+            floating_opacity: f64,
+            backdrop_blur: bool,
+            soft_wrap: bool,
+            scrolloff: usize,
+            relativenumber: bool,
+        }
+        let ui = self.ui_settings();
+        let dto = UiSettingsDto {
+            theme: self.host.theme().name.clone(),
+            font_size: ui.font_size_px(),
+            line_height: f64::from(ui.line_height_hundredths()) / 100.0,
+            floating_opacity: f64::from(ui.floating_opacity_hundredths()) / 100.0,
+            backdrop_blur: ui.backdrop_blur,
+            soft_wrap: ui.soft_wrap,
+            scrolloff: ui.scrolloff,
+            relativenumber: ui.relativenumber,
+        };
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_owned())
     }
 
     pub fn set_decorations_json(
@@ -482,6 +553,7 @@ impl EditorEngine {
             || prev_view != self.host.workspace().active_view_id()
             || prev_view_count != self.view_count();
         if workspace_changed || theme_updated || overlay_changed || status_changed {
+            self.sync_ui_settings_from_config();
             self.sync_all_viewport_dimensions();
             if workspace_changed && let Some(view_id) = self.host.workspace().active_view_id() {
                 self.ensure_cursor_visible(view_id);
@@ -741,6 +813,7 @@ impl EditorEngine {
         scroll_to_cursor: bool,
     ) -> Result<bool, EngineError> {
         self.drain_host_clipboard_outbox();
+        self.sync_ui_settings_from_config();
         self.sync_all_viewport_dimensions();
         if !report.transactions.is_empty() || !report.wal_txs.is_empty() {
             if scroll_to_cursor && let Some(view_id) = self.host.workspace().active_view_id() {
@@ -1259,6 +1332,8 @@ impl EditorEngine {
                 Some("file_browser.close")
             } else if overlay.id == PICKER_OVERLAY_ID {
                 Some("picker.close")
+            } else if overlay.id == SETTINGS_OVERLAY_ID {
+                Some("settings.close")
             } else if overlay.id.starts_with("lsp.") || overlay.id.starts_with("lsp_client.") {
                 Some("lsp.dismiss")
             } else {
@@ -1322,6 +1397,10 @@ impl EditorEngine {
             let _ = self.dispatch_command_internal("picker.select_index", &idx_arg, now_ms, false);
             let confirm_ms = self.next_clock_ms();
             let _ = self.dispatch_command_internal("picker.confirm", &[], confirm_ms, false);
+        } else if overlay.id == SETTINGS_OVERLAY_ID {
+            let _ = self.dispatch_command_internal("settings.select_index", &idx_arg, now_ms, false);
+            let activate_ms = self.next_clock_ms();
+            let _ = self.dispatch_command_internal("settings.activate", &[], activate_ms, false);
         } else if overlay.id.starts_with("lsp.") || overlay.id.starts_with("lsp_client.") {
             let _ = self.dispatch_command_internal(
                 "lsp.completion_select",
@@ -1354,6 +1433,11 @@ impl EditorEngine {
         if overlay.id == PICKER_OVERLAY_ID {
             return self
                 .dispatch_command_internal("picker.scroll", &delta_arg, now_ms, false)
+                .unwrap_or(false);
+        }
+        if overlay.id == SETTINGS_OVERLAY_ID {
+            return self
+                .dispatch_command_internal("settings.scroll", &delta_arg, now_ms, false)
                 .unwrap_or(false);
         }
         if overlay.id.starts_with("lsp.") || overlay.id.starts_with("lsp_client.") {
@@ -1935,6 +2019,19 @@ impl EditorEngine {
         Ok(())
     }
 
+    fn sync_ui_settings_from_config(&mut self) {
+        let ui = UiSettings::from_config(self.host.config());
+        let metrics_changed = self
+            .atlas
+            .set_metrics(ui.font_size, ui.line_height, self.dpr);
+        if metrics_changed {
+            self.sync_all_viewport_dimensions();
+            if let Some(view_id) = self.host.workspace().active_view_id() {
+                self.ensure_cursor_visible(view_id);
+            }
+        }
+    }
+
     fn sync_all_viewport_dimensions(&mut self) {
         sync_workspace_viewports(
             self.host.workspace_mut(),
@@ -1994,6 +2091,7 @@ fn is_command_mutating(name: &str, args: &[String]) -> bool {
             | "clipboard.paste"
             | "lsp.completion_accept"
             | "lsp.confirm"
+            | "settings.save"
     )
 }
 

@@ -7,7 +7,7 @@ use slimvim_core::{
     ViewState, VirtualLine, Workspace,
 };
 use slimvim_protocol::{
-    BaseRevision, RequestId, SystemRequest, SystemRequestEnvelope, ThemeTokens, Uri,
+    BaseRevision, ConfigFile, RequestId, SystemRequest, SystemRequestEnvelope, ThemeTokens, Uri,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +68,12 @@ pub enum ViewAction {
         target_view: Option<ViewId>,
     },
     SetClipboard(String),
+    UpdateViewportOptions {
+        target_view: Option<ViewId>,
+        soft_wrap: Option<bool>,
+        scrolloff: Option<usize>,
+        relativenumber: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -113,6 +119,7 @@ pub(crate) struct PluginEffects {
     pub pending_operator_update: Option<Option<PendingOperatorSpec>>,
     pub status_message_update: Option<Option<String>>,
     pub theme_update: Option<ThemeTokens>,
+    pub config_update: Option<ConfigFile>,
     pub system_requests: Vec<SystemRequestEnvelope>,
     pub replay_intents: Vec<EditIntent>,
 }
@@ -123,6 +130,8 @@ pub struct PluginContext<'a> {
     active_mode: &'a str,
     clipboard_text: &'a str,
     theme: &'a ResolvedTheme,
+    config: &'a ConfigFile,
+    plugin_states: &'a [(String, bool)],
     focus_target: &'a FocusTarget,
     pending_operator: Option<&'a PendingOperator>,
     active_overlay: Option<&'a OverlaySpec>,
@@ -139,6 +148,8 @@ impl<'a> PluginContext<'a> {
         active_mode: &'a str,
         clipboard_text: &'a str,
         theme: &'a ResolvedTheme,
+        config: &'a ConfigFile,
+        plugin_states: &'a [(String, bool)],
         focus_target: &'a FocusTarget,
         pending_operator: Option<&'a PendingOperator>,
         active_overlay: Option<&'a OverlaySpec>,
@@ -151,6 +162,8 @@ impl<'a> PluginContext<'a> {
             active_mode,
             clipboard_text,
             theme,
+            config,
+            plugin_states,
             focus_target,
             pending_operator,
             active_overlay,
@@ -194,6 +207,19 @@ impl<'a> PluginContext<'a> {
     #[must_use]
     pub const fn theme(&self) -> &ResolvedTheme {
         self.theme
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &ConfigFile {
+        self.config
+    }
+
+    #[must_use]
+    pub fn is_plugin_enabled(&self, id: &str) -> Option<bool> {
+        self.plugin_states
+            .iter()
+            .find(|(plugin_id, _)| plugin_id == id)
+            .map(|(_, enabled)| *enabled)
     }
 
     #[must_use]
@@ -251,6 +277,10 @@ impl<'a> PluginContext<'a> {
 
     pub fn set_theme(&mut self, tokens: ThemeTokens) {
         self.effects.theme_update = Some(tokens);
+    }
+
+    pub fn set_config(&mut self, config: ConfigFile) {
+        self.effects.config_update = Some(config);
     }
 
     pub fn send_system_request(&mut self, request: SystemRequest) -> RequestId {

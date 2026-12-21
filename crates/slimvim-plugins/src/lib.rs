@@ -17,6 +17,7 @@ pub mod mode_touch;
 pub mod mode_vim;
 pub mod picker;
 pub mod plugin;
+pub mod settings;
 pub mod theme;
 
 pub use baseline::BaselineOutcome;
@@ -53,4 +54,5 @@ pub use picker::{DEFAULT_MAX_SEARCH_RESULTS, PICKER_OVERLAY_ID, PickerMode, Pick
 pub use plugin::{
     Plugin, PluginDescriptor, PluginDispatch, PluginState, TimeoutEvent, infer_language_id,
 };
+pub use settings::{SETTINGS_OVERLAY_ID, SettingsPlugin, UiSettings};
 pub use theme::{ResolvedTheme, RgbaColor, ThemeError};

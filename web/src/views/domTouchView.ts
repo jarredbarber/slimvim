@@ -214,9 +214,9 @@ export class DomTouchView {
   readonly surface: HTMLElement;
 
   private readonly options: DomTouchViewOptions;
-  private readonly fontSizeCss: number;
-  private readonly lineHeight: number;
-  private readonly rowHeightPx: number;
+  private fontSizeCss: number;
+  private lineHeight: number;
+  private rowHeightPx: number;
   private readonly observer: MutationObserver;
 
   private editor: SlimVimEditor | null = null;
@@ -305,6 +305,28 @@ export class DomTouchView {
 
   getRowHeightPx(): number {
     return this.rowHeightPx;
+  }
+
+  setTypography(fontSizeCss: number, lineHeight: number): void {
+    const nextFont = Number.isFinite(fontSizeCss) && fontSizeCss > 0 ? fontSizeCss : 14;
+    const nextLine = Number.isFinite(lineHeight) && lineHeight > 0 ? lineHeight : 1.25;
+    const nextRowH = Math.max(16, Math.ceil(nextFont * nextLine));
+    if (
+      this.fontSizeCss === nextFont &&
+      this.lineHeight === nextLine &&
+      this.rowHeightPx === nextRowH
+    ) {
+      return;
+    }
+    this.fontSizeCss = nextFont;
+    this.lineHeight = nextLine;
+    this.rowHeightPx = nextRowH;
+    this.surface.style.fontSize = `${this.fontSizeCss}px`;
+    this.surface.style.lineHeight = `${this.rowHeightPx}px`;
+    this.surface.style.setProperty('--slimvim-row-height', `${this.rowHeightPx}px`);
+    if (this.attached && this.editor) {
+      this.syncLayout(this.editor, false);
+    }
   }
 
   attach(editor: SlimVimEditor): void {

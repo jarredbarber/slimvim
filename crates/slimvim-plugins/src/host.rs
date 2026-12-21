@@ -5,6 +5,7 @@ use crate::keymap::{
     parse_key_sequence,
 };
 use crate::plugin::{Plugin, PluginDispatch, PluginState, TimeoutEvent};
+use crate::settings::UiSettings;
 use crate::theme::{ResolvedTheme, ThemeError};
 use slimvim_core::wal::WalTxKind;
 use slimvim_core::{
@@ -176,6 +177,7 @@ struct HostState {
     active_mode: String,
     theme: ResolvedTheme,
     config: ConfigFile,
+    plugin_states: Vec<(String, bool)>,
     focus_router: FocusRouter,
     keymap_resolver: KeymapResolver,
     active_overlay: Option<OverlaySpec>,
@@ -206,6 +208,7 @@ impl HostBootstrap {
                 active_mode: "normal".to_owned(),
                 theme: ResolvedTheme::default(),
                 config: ConfigFile::default(),
+                plugin_states: Vec::new(),
                 focus_router,
                 keymap_resolver: KeymapResolver::default(),
                 active_overlay: None,
@@ -239,12 +242,16 @@ impl HostBootstrap {
         language_id: Option<&str>,
         now_ms: u64,
     ) -> Result<(BufferId, ViewId), HostError> {
+        let had_view = !self.state.workspace.view_ids().is_empty();
         let (buffer_id, view_id) = self.state.workspace.open_buffer_with_language_id(
             uri,
             text,
             base_revision,
             language_id,
         )?;
+        if !had_view {
+            self.apply_config_viewport_options_to_view(view_id);
+        }
         self.state
             .focus_router
             .sync_active_view(self.state.workspace.active_view_id());
@@ -263,6 +270,7 @@ impl HostBootstrap {
         now_ms: u64,
     ) -> Result<(BufferId, ViewId), HostError> {
         let existing = self.state.workspace.buffer_id_for_uri(&uri);
+        let had_view = !self.state.workspace.view_ids().is_empty();
         let (buffer_id, view_id) = self.state.workspace.replace_or_open_buffer(
             uri.clone(),
             text,
@@ -270,6 +278,9 @@ impl HostBootstrap {
             buffer_revision,
             language_id,
         )?;
+        if !had_view {
+            self.apply_config_viewport_options_to_view(view_id);
+        }
         self.state
             .focus_router
             .sync_active_view(self.state.workspace.active_view_id());
@@ -455,6 +466,7 @@ impl HostBootstrap {
         }
         let enabled = self.resolve_enabled_for(&id, plugin.default_enabled());
         self.plugins.push(PluginSlot { plugin, enabled });
+        self.sync_plugin_states();
         let idx = self.plugins.len().saturating_sub(1);
 
         let mut report = DispatchReport::default();
@@ -520,6 +532,7 @@ impl HostBootstrap {
         if let Some(slot) = self.plugins.get_mut(idx) {
             slot.enabled = enabled;
         }
+        self.sync_plugin_states();
 
         let mut report = DispatchReport::default();
         if enabled {
@@ -564,16 +577,37 @@ impl HostBootstrap {
         config: ConfigFile,
         now_ms: u64,
     ) -> Result<DispatchReport, HostError> {
+        let mut report = DispatchReport::default();
+        self.apply_config_internal(config, None, true, now_ms, &mut report, 0)?;
+        Ok(report)
+    }
+
+    fn apply_config_internal(
+        &mut self,
+        config: ConfigFile,
+        skip_on_config_plugin_id: Option<&str>,
+        sync_viewports_from_ui: bool,
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+    ) -> Result<(), HostError> {
         let resolved_theme = ResolvedTheme::from_tokens(&config.theme)?;
         // Validate config keymaps before mutating host state.
         for kb in &config.keymaps {
             parse_key_sequence(&kb.sequence)?;
         }
 
+        let prev_config = std::mem::replace(&mut self.state.config, config);
         self.state.theme = resolved_theme;
-        self.state.config = config;
 
-        let mut report = DispatchReport::default();
+        if sync_viewports_from_ui
+            || prev_config.plugin_settings.get("ui") != self.state.config.plugin_settings.get("ui")
+        {
+            for view_id in self.state.workspace.view_ids() {
+                self.apply_config_viewport_options_to_view(view_id);
+            }
+        }
+
         let count = self.plugins.len();
         for idx in 0..count {
             let (id, default_enabled, was_enabled) = match self.plugins.get(idx) {
@@ -584,29 +618,36 @@ impl HostBootstrap {
                 ),
                 None => continue,
             };
-            let should_enable = self.resolve_enabled_for(&id, default_enabled);
+            let should_enable = Self::resolve_enabled_for_transition(
+                &id,
+                &prev_config,
+                &self.state.config,
+                was_enabled,
+                default_enabled,
+            );
             if let Some(slot) = self.plugins.get_mut(idx) {
                 slot.enabled = should_enable;
             }
+            self.sync_plugin_states();
             if !was_enabled && should_enable {
-                self.invoke_slot(idx, |p, ctx| p.on_enable(ctx), now_ms, &mut report, 0)?;
+                self.invoke_slot(idx, |p, ctx| p.on_enable(ctx), now_ms, report, depth)?;
             } else if was_enabled && !should_enable {
-                self.invoke_slot(idx, |p, ctx| p.on_disable(ctx), now_ms, &mut report, 0)?;
-                self.clear_overlay_if_owned_by(&id, now_ms, &mut report, 0)?;
+                self.invoke_slot(idx, |p, ctx| p.on_disable(ctx), now_ms, report, depth)?;
+                self.clear_overlay_if_owned_by(&id, now_ms, report, depth)?;
             }
-            if should_enable {
+            if should_enable && skip_on_config_plugin_id != Some(id.as_str()) {
                 self.invoke_slot_with_settings(
                     idx,
                     |p, settings, ctx| p.on_config_change(settings, ctx),
                     now_ms,
-                    &mut report,
-                    0,
+                    report,
+                    depth,
                 )?;
             }
         }
 
         self.rebuild_keymaps()?;
-        Ok(report)
+        Ok(())
     }
 
     pub fn dispatch_intent(
@@ -949,6 +990,8 @@ impl HostBootstrap {
                 &self.state.active_mode,
                 &self.state.clipboard_text,
                 &self.state.theme,
+                &self.state.config,
+                &self.state.plugin_states,
                 self.state.focus_router.current(),
                 self.state.keymap_resolver.pending_operator(),
                 self.state.active_overlay.as_ref(),
@@ -1008,9 +1051,11 @@ impl HostBootstrap {
                     let target = target_view
                         .or_else(|| self.state.workspace.active_view_id())
                         .ok_or(HostError::NoActiveView)?;
-                    self.state
-                        .workspace
-                        .split_view(target, direction, buffer_id)?;
+                    let new_view_id =
+                        self.state
+                            .workspace
+                            .split_view(target, direction, buffer_id)?;
+                    self.apply_config_viewport_options_to_view(new_view_id);
                 }
                 ViewAction::Close(view_id) => {
                     self.state.workspace.close_view(view_id)?;
@@ -1021,12 +1066,16 @@ impl HostBootstrap {
                     base_revision,
                     language_id,
                 } => {
-                    let (buffer_id, _view_id) = self.state.workspace.open_buffer_with_language_id(
+                    let had_view = !self.state.workspace.view_ids().is_empty();
+                    let (buffer_id, view_id) = self.state.workspace.open_buffer_with_language_id(
                         uri,
                         &text,
                         base_revision,
                         language_id.as_deref(),
                     )?;
+                    if !had_view {
+                        self.apply_config_viewport_options_to_view(view_id);
+                    }
                     opened_buffers.push(buffer_id);
                 }
                 ViewAction::JumpTo {
@@ -1127,6 +1176,7 @@ impl HostBootstrap {
                 ViewAction::TabNew { buffer_id } => {
                     let had_buffers = !self.state.workspace.buffer_ids().is_empty();
                     let (_tab_id, view_id) = self.state.workspace.tab_new(buffer_id)?;
+                    self.apply_config_viewport_options_to_view(view_id);
                     if !had_buffers && let Some(buf_id) = self.state.workspace.view(view_id).map(|v| v.buffer_id) {
                         opened_buffers.push(buf_id);
                     }
@@ -1172,6 +1222,30 @@ impl HostBootstrap {
                         self.sync_clipboard_plugin_silent(&text);
                     }
                 }
+                ViewAction::UpdateViewportOptions {
+                    target_view,
+                    soft_wrap,
+                    scrolloff,
+                    relativenumber,
+                } => {
+                    let ids = match target_view {
+                        Some(id) => vec![id],
+                        None => self.state.workspace.view_ids(),
+                    };
+                    for id in ids {
+                        if let Some(view) = self.state.workspace.view_mut(id) {
+                            if let Some(val) = soft_wrap {
+                                view.viewport.soft_wrap = val;
+                            }
+                            if let Some(val) = scrolloff {
+                                view.viewport.scrolloff = val;
+                            }
+                            if let Some(val) = relativenumber {
+                                view.viewport.relativenumber = val;
+                            }
+                        }
+                    }
+                }
             }
         }
         if had_view_actions {
@@ -1203,6 +1277,17 @@ impl HostBootstrap {
 
         if let Some(status) = effects.status_message_update {
             self.state.status_message = status;
+        }
+
+        if let Some(next_cfg) = effects.config_update {
+            self.apply_config_internal(
+                next_cfg,
+                Some(source_plugin_id),
+                false,
+                now_ms,
+                report,
+                next_depth,
+            )?;
         }
 
         if let Some((resolved, tokens)) = next_theme {
@@ -1381,6 +1466,46 @@ impl HostBootstrap {
         depth: usize,
     ) -> Result<(), HostError> {
         self.notify_enabled_plugins(now_ms, report, depth, |p, ctx| p.on_timeout(event, ctx))
+    }
+
+    fn sync_plugin_states(&mut self) {
+        self.state.plugin_states.clear();
+        self.state.plugin_states.extend(
+            self.plugins
+                .iter()
+                .map(|slot| (slot.plugin.id().to_owned(), slot.enabled)),
+        );
+    }
+
+    fn apply_config_viewport_options_to_view(&mut self, view_id: ViewId) {
+        let ui = UiSettings::from_config(&self.state.config);
+        if let Some(view) = self.state.workspace.view_mut(view_id) {
+            view.viewport.soft_wrap = ui.soft_wrap;
+            view.viewport.scrolloff = ui.scrolloff;
+            view.viewport.relativenumber = ui.relativenumber;
+        }
+    }
+
+    fn resolve_enabled_for_transition(
+        id: &str,
+        prev_config: &ConfigFile,
+        next_config: &ConfigFile,
+        was_enabled: bool,
+        default_enabled: bool,
+    ) -> bool {
+        if next_config.disabled_plugins.iter().any(|p| p == id) {
+            return false;
+        }
+        if next_config.enabled_plugins.iter().any(|p| p == id) {
+            return true;
+        }
+        let was_explicit = prev_config.disabled_plugins.iter().any(|p| p == id)
+            || prev_config.enabled_plugins.iter().any(|p| p == id);
+        if was_explicit {
+            default_enabled
+        } else {
+            was_enabled
+        }
     }
 
     fn resolve_enabled_for(&self, id: &str, default_enabled: bool) -> bool {

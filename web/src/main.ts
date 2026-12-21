@@ -29,6 +29,7 @@ import type {
 
 const DEFAULT_FONT_SIZE_CSS = 14;
 const DEFAULT_LINE_HEIGHT = 1.25;
+const UI_PREFS_STORAGE_KEY = 'slimvim.ui_prefs.v1';
 const PRIMARY_FONT_URL = '/fonts/JetBrainsMono-Regular.ttf';
 const BOLD_FONT_URL = '/fonts/JetBrainsMono-Bold.ttf';
 const ITALIC_FONT_URL = '/fonts/JetBrainsMono-Italic.ttf';
@@ -50,6 +51,17 @@ export interface DecorationDto {
   end_byte: number;
   label: string | null;
   style_token: string | null;
+}
+
+export interface UiSettingsDto {
+  theme: string;
+  font_size: number;
+  line_height: number;
+  floating_opacity: number;
+  backdrop_blur: boolean;
+  soft_wrap: boolean;
+  scrolloff: number;
+  relativenumber: boolean;
 }
 
 export interface SlimVimDebugHandle {
@@ -93,6 +105,7 @@ export interface SlimVimDebugHandle {
   viewKind: () => 'webgl2' | 'dom-touch';
   setViewKind: (kind: 'webgl2' | 'dom-touch') => void;
   setThemeJson: (themeJson: string) => void;
+  uiSettings: () => UiSettingsDto;
   domTouchSnapshot: () => DomTouchSnapshot | null;
   undoNodeCount: () => number;
   fontUrlsFetched: () => string[];
@@ -260,6 +273,38 @@ async function bootstrap(): Promise<void> {
   let pumpPromise: Promise<void> | null = null;
   let pumpPending = false;
   let lastKeyCommitMs = 0;
+  let currentUiSettings: UiSettingsDto = JSON.parse(editor.ui_settings_json()) as UiSettingsDto;
+
+  const applyUiSettingsToViews = (persistLocal: boolean): void => {
+    const next = JSON.parse(editor.ui_settings_json()) as UiSettingsDto;
+    const metricsChanged =
+      next.font_size !== currentUiSettings.font_size ||
+      next.line_height !== currentUiSettings.line_height;
+    const themeChanged = next.theme !== currentUiSettings.theme;
+    currentUiSettings = next;
+
+    view.setFloatingOpacity(next.floating_opacity);
+    view.setBackdropBlur(next.backdrop_blur);
+    if (lspOverlayEl) {
+      lspOverlayEl.style.opacity = String(next.floating_opacity);
+      lspOverlayEl.style.backdropFilter = next.backdrop_blur ? 'blur(10px)' : 'none';
+    }
+    if (themeChanged) {
+      domTouchView.applyThemeVars(editor);
+    }
+    domTouchView.setTypography(next.font_size, next.line_height);
+    if (metricsChanged && activeViewKind === 'webgl2') {
+      view.measureAndResizeCanvas(editor, next.font_size, next.line_height);
+      metricsCache.refresh();
+    }
+    if (persistLocal) {
+      try {
+        window.localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  };
 
   const updateToolbar = (): void => {
     const uri = editor.active_uri() ?? 'mem://scratch';
@@ -445,7 +490,7 @@ async function bootstrap(): Promise<void> {
       renderOverlay();
       return;
     }
-    view.measureAndResizeCanvas(editor, DEFAULT_FONT_SIZE_CSS, DEFAULT_LINE_HEIGHT);
+    view.measureAndResizeCanvas(editor, currentUiSettings.font_size, currentUiSettings.line_height);
     metricsCache.refresh();
     renderNow();
   };
@@ -458,7 +503,7 @@ async function bootstrap(): Promise<void> {
     } else {
       domTouchView.detach();
       canvas.hidden = false;
-      view.measureAndResizeCanvas(editor, DEFAULT_FONT_SIZE_CSS, DEFAULT_LINE_HEIGHT);
+      view.measureAndResizeCanvas(editor, currentUiSettings.font_size, currentUiSettings.line_height);
       metricsCache.refresh();
       view.render(editor);
     }
@@ -593,6 +638,7 @@ async function bootstrap(): Promise<void> {
     if (!editor.is_read_only()) {
       void drainWalOps(false);
     }
+    applyUiSettingsToViews(true);
     void pumpOutboundRequests();
     renderOverlay();
     scheduleIdleSyntax();
@@ -624,6 +670,9 @@ async function bootstrap(): Promise<void> {
     const changed = editor.handle_system_response_json(JSON.stringify(resp));
     if (resp.kind === 'config') {
       domTouchView.applyThemeVars(editor);
+      applyUiSettingsToViews(true);
+    } else if (changed) {
+      applyUiSettingsToViews(false);
     }
     if (requestMethod === 'write_cas') {
       if (resp.kind === 'write_cas_ok') {
@@ -890,6 +939,16 @@ async function bootstrap(): Promise<void> {
   // Initial scratch buffer so canvas is immediately usable
   editor.open_document('mem://scratch', '', undefined, undefined);
 
+  let storedLocalPrefsRaw: string | null = null;
+  try {
+    storedLocalPrefsRaw = window.localStorage.getItem(UI_PREFS_STORAGE_KEY);
+    if (storedLocalPrefsRaw) {
+      editor.apply_local_ui_prefs_json(storedLocalPrefsRaw);
+    }
+  } catch {
+    storedLocalPrefsRaw = null;
+  }
+
   // Restore WAL before connecting to daemon
   let initialWalBytes = await walClient.loadSession();
   if (initialWalBytes.byteLength === 0 && !isOwner) {
@@ -903,6 +962,7 @@ async function bootstrap(): Promise<void> {
     showRecoveryBanner(report);
   }
   domTouchView.applyThemeVars(editor);
+  applyUiSettingsToViews(false);
   setActiveViewKind(activeViewKind);
 
   // Expose synchronous inspection & test hooks before async WS connect
@@ -960,8 +1020,10 @@ async function bootstrap(): Promise<void> {
     setThemeJson: (themeJson: string) => {
       editor.set_theme_json(themeJson);
       domTouchView.applyThemeVars(editor);
+      applyUiSettingsToViews(true);
       renderNow();
     },
+    uiSettings: () => JSON.parse(editor.ui_settings_json()) as UiSettingsDto,
     domTouchSnapshot: () =>
       activeViewKind === 'dom-touch'
         ? (JSON.parse(editor.dom_touch_snapshot_json()) as DomTouchSnapshot | null)
@@ -1046,14 +1108,14 @@ async function bootstrap(): Promise<void> {
   };
 
   settingsBtn?.addEventListener('click', () => {
-    const opened = editor.apply_edit_intent(
-      JSON.stringify({ Command: { name: 'settings.open', args: [] } }),
+    editor.apply_edit_intent(
+      JSON.stringify({ Command: { name: 'settings.toggle', args: [] } }),
     );
     flushPostDispatch();
-    if (opened) {
-      scheduleRender();
+    scheduleRender();
+    if (activeViewKind === 'webgl2' || !editor.active_overlay_json()) {
+      focusActiveView();
     }
-    focusActiveView();
   });
   saveBtn?.addEventListener('click', () => {
     void saveActiveDocument();
@@ -1177,7 +1239,28 @@ async function bootstrap(): Promise<void> {
       await client.connect();
       const cfgResp = await client.request('get_config');
       if (cfgResp.kind === 'config') {
+        const cfgObj = cfgResp.result as {
+          theme?: { name?: string };
+          plugin_settings?: Record<string, unknown>;
+          enabled_plugins?: string[];
+          disabled_plugins?: string[];
+        };
+        const hasDaemonOverrides =
+          (cfgObj.theme?.name !== undefined && cfgObj.theme.name !== 'slimvim-default') ||
+          Boolean(cfgObj.plugin_settings && 'ui' in cfgObj.plugin_settings) ||
+          (cfgObj.enabled_plugins?.length ?? 0) > 0 ||
+          (cfgObj.disabled_plugins?.length ?? 0) > 0;
         await handleIncomingEnvelope({ ...cfgResp, id: null });
+        if (!hasDaemonOverrides && storedLocalPrefsRaw) {
+          try {
+            editor.apply_local_ui_prefs_json(storedLocalPrefsRaw);
+            domTouchView.applyThemeVars(editor);
+            applyUiSettingsToViews(false);
+            syncLayout();
+          } catch {
+            // Ignore malformed stored prefs
+          }
+        }
       }
       let rootUri: string | null = null;
       const healthResp = await fetch('/health');
