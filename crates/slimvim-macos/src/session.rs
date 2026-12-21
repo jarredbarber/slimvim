@@ -7,7 +7,8 @@ use slimvim_core::{
     Transaction, ViewId, Workspace,
 };
 use slimvim_plugins::{
-    ClipboardPlugin, HostBootstrap, HostError, ModeVimPlugin, PickerPlugin, PluginDispatch,
+    ClipboardPlugin, FileBrowserPlugin, HostBootstrap, HostError, ModeVimPlugin, PickerPlugin,
+    PluginDispatch,
 };
 use slimvim_protocol::{
     BaseRevision, ConflictInfo, ErrorCode, RequestId, SystemRequest, SystemRequestEnvelope,
@@ -128,12 +129,15 @@ impl EditorSession {
         let mut host = HostBootstrap::new(Workspace::new());
         host.register_plugin(Box::new(ModeVimPlugin::new()), 0)?;
         let mut picker = PickerPlugin::new();
+        let mut file_browser = FileBrowserPlugin::new();
         if let Some(root) = workspace_root
             && let Ok(root_uri) = Uri::file(&root.to_string_lossy())
         {
-            picker = picker.with_root_uri(root_uri);
+            picker = picker.with_root_uri(root_uri.clone());
+            file_browser = file_browser.with_root_uri(root_uri);
         }
         host.register_plugin(Box::new(picker), 0)?;
+        host.register_plugin(Box::new(file_browser), 0)?;
         host.register_plugin(Box::new(ClipboardPlugin::new()), 0)?;
 
         let bridge = match (&runtime, &provider) {
@@ -488,7 +492,10 @@ impl EditorSession {
                 env.response,
                 SystemResponse::Config(_)
                     | SystemResponse::Read { .. }
+                    | SystemResponse::List { .. }
                     | SystemResponse::WriteCasOk { .. }
+                    | SystemResponse::RenameOk { .. }
+                    | SystemResponse::RemoveOk { .. }
             );
             let report = self.host.handle_system_response(env, now_ms)?;
             self.forward_host_system_requests();
