@@ -107,11 +107,14 @@ export class ConflictModalController {
   private readonly noticeDismissBtn: HTMLButtonElement | null;
 
   private currentConflictUri: string | null = null;
+  private currentConflictExistsOnDisk = true;
+  private currentConflictLoadingRemote = false;
   private currentExternalUri: string | null = null;
   private currentNoticeId: number | null = null;
   private diffVisible = true;
   private wasOpen = false;
   private busy = false;
+  private readOnly = false;
 
   constructor(options: {
     appRoot: HTMLElement;
@@ -247,18 +250,18 @@ export class ConflictModalController {
     });
 
     this.keepLocalBtn.addEventListener('click', () => {
-      if (!this.currentConflictUri || this.busy) return;
+      if (!this.currentConflictUri || this.busy || this.readOnly) return;
       this.callbacks.onKeepLocal(this.currentConflictUri);
     });
 
     this.adoptRemoteBtn.addEventListener('click', () => {
-      if (!this.currentConflictUri || this.busy) return;
+      if (!this.currentConflictUri || this.busy || this.readOnly) return;
       this.callbacks.onAdoptRemote(this.currentConflictUri);
     });
 
     this.saveAsForm.addEventListener('submit', (ev) => {
       ev.preventDefault();
-      if (!this.currentConflictUri || this.busy) return;
+      if (!this.currentConflictUri || this.busy || this.readOnly) return;
       const dest = this.saveAsInput.value.trim();
       if (!dest) {
         this.errorEl.textContent = 'Enter a destination file:// URI or path.';
@@ -287,12 +290,12 @@ export class ConflictModalController {
       }
     });
     this.externalAdoptBtn?.addEventListener('click', () => {
-      if (this.currentExternalUri) {
+      if (this.currentExternalUri && !this.busy && !this.readOnly) {
         this.callbacks.onAdoptRemote(this.currentExternalUri);
       }
     });
     this.externalKeepBtn?.addEventListener('click', () => {
-      if (this.currentExternalUri) {
+      if (this.currentExternalUri && !this.busy && !this.readOnly) {
         this.callbacks.onKeepLocal(this.currentExternalUri);
       }
     });
@@ -308,16 +311,36 @@ export class ConflictModalController {
     });
   }
 
-  setBusy(busy: boolean): void {
-    this.busy = busy;
-    this.keepLocalBtn.disabled = busy;
-    this.saveAsBtn.disabled = busy;
+  private syncActionButtons(): void {
+    const mutatingDisabled = this.busy || this.readOnly;
+    this.keepLocalBtn.disabled = mutatingDisabled;
+    this.saveAsBtn.disabled = mutatingDisabled;
+    this.adoptRemoteBtn.disabled =
+      mutatingDisabled || !this.currentConflictExistsOnDisk || this.currentConflictLoadingRemote;
+    if (this.externalAdoptBtn) {
+      this.externalAdoptBtn.disabled = mutatingDisabled;
+    }
+    if (this.externalKeepBtn) {
+      this.externalKeepBtn.disabled = mutatingDisabled;
+    }
   }
 
-  render(snapshot: ConflictSnapshot, activeUri: string | null): void {
+  setBusy(busy: boolean): void {
+    this.busy = busy;
+    this.syncActionButtons();
+  }
+
+  setReadOnly(readOnly: boolean): void {
+    this.readOnly = readOnly;
+    this.syncActionButtons();
+  }
+
+  render(snapshot: ConflictSnapshot, activeUri: string | null, readOnly = this.readOnly): void {
+    this.readOnly = readOnly;
     this.renderNotices(snapshot.notices);
     this.renderExternalBanner(snapshot.external_changes, activeUri);
     this.renderModal(snapshot.active_conflict);
+    this.syncActionButtons();
   }
 
   private renderNotices(notices: ErrorNotice[]): void {
@@ -359,6 +382,8 @@ export class ConflictModalController {
   private renderModal(conflict: ConflictModalState | null): void {
     if (!conflict) {
       this.currentConflictUri = null;
+      this.currentConflictExistsOnDisk = true;
+      this.currentConflictLoadingRemote = false;
       this.backdrop.hidden = true;
       this.appRoot.inert = false;
       if (this.wasOpen) {
@@ -399,10 +424,8 @@ export class ConflictModalController {
       this.errorEl.hidden = true;
     }
 
-    this.adoptRemoteBtn.disabled =
-      this.busy || !conflict.exists_on_disk || conflict.loading_remote;
-    this.keepLocalBtn.disabled = this.busy;
-    this.saveAsBtn.disabled = this.busy;
+    this.currentConflictExistsOnDisk = conflict.exists_on_disk;
+    this.currentConflictLoadingRemote = conflict.loading_remote;
 
     this.diffSectionEl.hidden = !this.diffVisible;
     this.diffBtn.setAttribute('aria-expanded', String(this.diffVisible));

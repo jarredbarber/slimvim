@@ -1035,7 +1035,7 @@ fn editor_engine_host_bootstrap_vim_splits_pointer_wheel_syntax_and_overlays() {
     }))
     .unwrap();
     engine.apply_key_chord_json(&ctrl_p, 50.0).unwrap();
-    assert!(engine.overlay_json().is_some());
+    assert!(engine.active_overlay_json().unwrap().is_some());
     let reqs = engine.drain_system_requests();
     assert_eq!(reqs.len(), 1);
     let list_req_id = reqs[0].id.clone();
@@ -1061,12 +1061,12 @@ fn editor_engine_host_bootstrap_vim_splits_pointer_wheel_syntax_and_overlays() {
             .apply_key_chord_json(&key_intent_json(KeyCode::Char(ch)), 56.0)
             .unwrap();
     }
-    let ov_json = engine.overlay_json().unwrap();
+    let ov_json = engine.active_overlay_json().unwrap().unwrap();
     assert!(ov_json.contains("helper.rs"));
     engine
         .apply_key_chord_json(&key_intent_json(KeyCode::Enter), 60.0)
         .unwrap();
-    assert!(engine.overlay_json().is_none());
+    assert!(engine.active_overlay_json().unwrap().is_none());
     let read_reqs = engine.drain_system_requests();
     assert_eq!(read_reqs.len(), 1);
     let read_resp = serde_json::json!({
@@ -1164,4 +1164,251 @@ fn editor_engine_baseline_page_up_page_down_and_modeless_chords() {
             .unwrap()
     );
     assert!(engine.active_text().starts_with("row-00!\n"));
+}
+
+#[test]
+fn editor_engine_wheel_scroll_ignored_while_overlay_active() {
+    let primary = load_primary_font();
+    let mut engine = EditorEngine::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let many_lines = (0..60)
+        .map(|i| format!("line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    engine
+        .open_document("file:///tmp/scroll.txt", &many_lines, None, None)
+        .unwrap();
+    engine.resize(800, 220);
+
+    let view_id = engine.active_view_id().unwrap();
+    assert_eq!(engine.view_scroll_line(view_id), Some(0));
+
+    // Open command-line overlay via ':'
+    engine
+        .apply_key_chord_json(&key_intent_json(KeyCode::Char(':')), 10.0)
+        .unwrap();
+    assert!(engine.active_overlay_json().unwrap().is_some());
+
+    // Wheel scroll while overlay is open must be ignored and keep scroll_line unchanged
+    assert!(!engine.wheel_scroll(100.0, 40.0, 5, 0));
+    assert_eq!(engine.view_scroll_line(view_id), Some(0));
+
+    // Dismiss overlay -> wheel scroll works again
+    engine
+        .apply_key_chord_json(&key_intent_json(KeyCode::Escape), 20.0)
+        .unwrap();
+    assert!(engine.active_overlay_json().unwrap().is_none());
+    assert!(engine.wheel_scroll(100.0, 40.0, 5, 0));
+    assert_eq!(engine.view_scroll_line(view_id), Some(5));
+}
+
+#[test]
+fn editor_engine_readonly_rejects_mutating_commands_and_conflict_commands() {
+    let primary = load_primary_font();
+    let mut engine = EditorEngine::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let rev0 = BaseRevision::new(6, "sha0");
+    engine
+        .open_document("file:///tmp/ro.txt", "before", Some(rev0), None)
+        .unwrap();
+    engine.resize(800, 400);
+
+    // Trigger a write_cas_conflict so active_conflict is populated
+    let conflict_env = SystemResponseEnvelope {
+        jsonrpc: "2.0".to_owned(),
+        id: None,
+        response: SystemResponse::WriteCasConflict(ConflictInfo {
+            uri: Uri::parse("file:///tmp/ro.txt").unwrap(),
+            expected_base: Some(BaseRevision::new(6, "sha0")),
+            current_base: Some(BaseRevision::new(6, "sha1")),
+            exists: true,
+            message: "conflict on disk".to_owned(),
+        }),
+    };
+    engine
+        .handle_system_response_json(&serde_json::to_string(&conflict_env).unwrap())
+        .unwrap();
+    let _ = engine.drain_system_requests();
+
+    engine.set_read_only(true);
+
+    // Mutating conflict commands must be rejected in read-only mode
+    for (cmd, args) in [
+        ("conflict.keep_local", vec!["file:///tmp/ro.txt".to_owned()]),
+        (
+            "conflict.adopt_remote",
+            vec!["file:///tmp/ro.txt".to_owned()],
+        ),
+        (
+            "conflict.save_as",
+            vec![
+                "file:///tmp/ro.txt".to_owned(),
+                "file:///tmp/ro-copy.txt".to_owned(),
+            ],
+        ),
+    ] {
+        assert!(
+            !engine.dispatch_conflict_command(cmd, &args).unwrap(),
+            "{cmd} must be rejected via dispatch_conflict_command in read-only mode"
+        );
+        assert!(
+            !engine.dispatch_command(cmd, &args, 100.0).unwrap(),
+            "{cmd} must be rejected via dispatch_command in read-only mode"
+        );
+        assert!(
+            engine.drain_system_requests().is_empty(),
+            "{cmd} must not emit outbound system requests when read-only"
+        );
+    }
+
+    // Mutating clipboard commands must also be rejected in read-only mode
+    assert!(
+        engine
+            .dispatch_command("clipboard.set", &["CLIP".to_owned()], 110.0)
+            .unwrap()
+    );
+    assert!(!engine.dispatch_command("clipboard.cut", &[], 120.0).unwrap());
+    assert!(
+        !engine
+            .dispatch_command("clipboard.paste", &[], 130.0)
+            .unwrap()
+    );
+    assert_eq!(engine.active_text(), "before");
+
+    // Non-mutating conflict commands (diff, dismiss) remain permitted
+    assert!(
+        engine
+            .dispatch_conflict_command("conflict.diff", &["file:///tmp/ro.txt".to_owned()])
+            .unwrap()
+    );
+    assert!(
+        engine
+            .dispatch_conflict_command("conflict.dismiss", &[])
+            .unwrap()
+    );
+}
+
+#[test]
+fn editor_engine_pointer_and_decoration_commits_fire_on_transaction() {
+    use std::sync::{Arc, Mutex};
+    use slimvim_core::TransactionReceipt;
+    use slimvim_plugins::{Plugin, PluginContext};
+
+    type TxLog = Arc<Mutex<Vec<(Option<usize>, usize, bool)>>>;
+
+    struct TxSpyPlugin {
+        receipts: TxLog,
+    }
+
+    impl Plugin for TxSpyPlugin {
+        fn id(&self) -> &'static str {
+            "tx_spy"
+        }
+
+        fn on_transaction(&mut self, receipt: &TransactionReceipt, ctx: &mut PluginContext<'_>) {
+            let decos_len = ctx
+                .workspace()
+                .buffer(receipt.buffer_id)
+                .map_or(0, |b| b.decorations().len());
+            self.receipts.lock().unwrap().push((
+                receipt.selections_after.as_ref().map(|s| s.primary().head),
+                decos_len,
+                receipt.text_changed,
+            ));
+        }
+    }
+
+    let primary = load_primary_font();
+    let mut engine = EditorEngine::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let receipts = Arc::new(Mutex::new(Vec::new()));
+    engine
+        .register_plugin(Box::new(TxSpyPlugin {
+            receipts: Arc::clone(&receipts),
+        }))
+        .unwrap();
+
+    engine
+        .open_document("file:///tmp/pointer_tx.txt", "hello world\nsecond line", None, None)
+        .unwrap();
+    engine.resize(800, 400);
+    receipts.lock().unwrap().clear();
+
+    let cw = engine.cell_width();
+    let ch = engine.cell_height();
+    let gutter_px = engine.gutter_cols() as f32 * cw;
+
+    // pointer_down fires Plugin::on_transaction
+    assert!(engine.pointer_down(gutter_px + 2.5 * cw, ch * 0.5, 0, false, false, false));
+    // pointer_move fires Plugin::on_transaction
+    assert!(engine.pointer_move(gutter_px + 6.5 * cw, ch * 0.5));
+    assert!(engine.pointer_up(gutter_px + 6.5 * cw, ch * 0.5));
+
+    // set_decorations_json fires Plugin::on_transaction with decorations updated
+    let decos_json = serde_json::json!([{
+        "id": 1,
+        "namespace": "lsp",
+        "kind": "Diagnostic",
+        "start_byte": 0,
+        "end_byte": 5,
+        "start_bias": "Left",
+        "end_bias": "Right",
+        "label": "hint",
+        "style_token": "info"
+    }]);
+    engine
+        .set_decorations_json("file:///tmp/pointer_tx.txt", &decos_json.to_string())
+        .unwrap();
+
+    let log = receipts.lock().unwrap().clone();
+    assert_eq!(log.len(), 3, "expected on_transaction for pointer_down, pointer_move, and set_decorations_json");
+    assert_eq!(log[0].0, Some(2));
+    assert_eq!(log[0].1, 0);
+    assert_eq!(log[1].0, Some(6));
+    assert_eq!(log[1].1, 0);
+    assert_eq!(log[2].1, 1, "set_decorations_json should commit 1 decoration");
+}
+
+#[test]
+fn editor_engine_infers_language_id_on_open_and_reload() {
+    let primary = load_primary_font();
+    let mut engine = EditorEngine::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+
+    engine
+        .open_document(
+            "file:///app/Component.tsx",
+            "export const App = () => <div />;",
+            None,
+            None,
+        )
+        .unwrap();
+    let active_buf = engine
+        .host()
+        .workspace()
+        .active_view()
+        .and_then(|v| engine.host().workspace().buffer(v.buffer_id))
+        .unwrap();
+    assert_eq!(active_buf.syntax().map(|s| s.language().id()), Some("tsx"));
+
+    engine
+        .reload_document("file:///app/mod.mjs", "export const x = 1;", None, None)
+        .unwrap();
+    let reloaded_buf = engine
+        .host()
+        .workspace()
+        .active_view()
+        .and_then(|v| engine.host().workspace().buffer(v.buffer_id))
+        .unwrap();
+    assert_eq!(
+        reloaded_buf.syntax().map(|s| s.language().id()),
+        Some("javascript")
+    );
+
+    engine
+        .open_document("file:///dir.rs/Makefile", "all:\n\techo hi\n", None, None)
+        .unwrap();
+    let makefile_buf = engine
+        .host()
+        .workspace()
+        .active_view()
+        .and_then(|v| engine.host().workspace().buffer(v.buffer_id))
+        .unwrap();
+    assert_eq!(makefile_buf.syntax().map(|s| s.language().id()), None);
 }

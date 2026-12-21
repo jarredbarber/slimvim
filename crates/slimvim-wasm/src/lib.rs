@@ -288,12 +288,6 @@ impl SlimVimEditor {
             .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
-    pub fn toggle_soft_wrap(&mut self) -> Result<bool, JsValue> {
-        self.inner
-            .toggle_soft_wrap()
-            .map_err(|err| JsValue::from_str(&err.to_string()))
-    }
-
     pub fn mark_saved(&mut self, base_revision_json: Option<String>) -> Result<(), JsValue> {
         let base_rev = parse_optional_base_revision(base_revision_json)?;
         self.inner
@@ -346,17 +340,6 @@ impl SlimVimEditor {
             .layers()
             .get(idx)
             .map_or(0, |l| l.kind as u8)
-    }
-
-    pub fn layer_is_active(&self, idx: usize) -> bool {
-        self.inner
-            .layers()
-            .get(idx)
-            .is_some_and(|l| l.is_active)
-    }
-
-    pub fn layer_view_id(&self, idx: usize) -> Option<u64> {
-        self.inner.layers().get(idx).and_then(|l| l.view_id)
     }
 
     pub fn layer_clip_x(&self, idx: usize) -> f32 {

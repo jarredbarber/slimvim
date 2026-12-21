@@ -961,3 +961,78 @@ fn render_frame_packs_command_line_picker_overlay_and_status_bar() {
     assert!(picker_layer.glyph.count > 10, "expected title + prompt + candidate glyphs");
     assert!(picker_layer.overlay.count > 0, "expected input cursor");
 }
+
+#[test]
+fn folded_summary_end_of_line_cursor_placed_before_fold_badge() {
+    let primary = load_primary_font();
+    let mut atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let theme = ResolvedTheme::default();
+
+    let mut ws = Workspace::new();
+    let uri = Uri::parse("file:///tmp/folded_eol.rs").unwrap();
+    let (buf_id, view_id) = ws.open_buffer(uri, "abc\ndef\nghi\n", None, None).unwrap();
+
+    // Fold lines 0..=2 (line 0 is summary row with 2 folded lines) and place cursor at byte 3 (end of "abc").
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .set_selections(SelectionSet::single(Selection::cursor(3)))
+            .build(),
+    )
+    .unwrap();
+    ws.view_mut(view_id).unwrap().add_fold(FoldRange {
+        start_line: 0,
+        end_line: 2,
+        placeholder: None,
+    });
+
+    let mut frame = RenderFrame::default();
+    let ctx = FrameContext {
+        active_mode: "insert",
+        pending_operator: None,
+        status_message: None,
+        active_overlay: None,
+        read_only: false,
+    };
+    frame.rebuild_with_context(&ws, &theme, &ctx, &mut atlas, 800, 600);
+
+    assert!(frame.row_texts[0].starts_with("abc … [2 folded]"));
+    assert_eq!(frame.cursor_visual_row, Some(0));
+    assert_eq!(frame.cursor_visual_col, Some(frame.gutter_cols + 3));
+}
+
+#[test]
+fn rebuild_with_context_clears_frame_when_all_retries_exhausted() {
+    let primary = load_primary_font();
+    // Large font size so each glyph consumes ~200x280 px in the 2048x2048 max atlas.
+    let mut atlas = GlyphAtlas::new(&primary, None, 220.0, 1.25, 1.0).unwrap();
+    let theme = ResolvedTheme::default();
+
+    // Populate enough distinct non-ASCII glyphs in the visible viewport so every rebuild pass
+    // overflows the 2048x2048 atlas and triggers reset_atlas on all 3 attempts.
+    let distinct_chars: String = (0x00C0_u32..=0x01FF_u32)
+        .filter_map(char::from_u32)
+        .collect();
+    let text = distinct_chars
+        .chars()
+        .collect::<Vec<_>>()
+        .chunks(32)
+        .map(|chunk| chunk.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut ws = Workspace::new();
+    let uri = Uri::parse("file:///tmp/overflow_atlas.txt").unwrap();
+    ws.open_buffer(uri, &text, None, None).unwrap();
+
+    let mut frame = RenderFrame::default();
+    let ctx = FrameContext::default();
+    frame.rebuild_with_context(&ws, &theme, &ctx, &mut atlas, 12_000, 6_000);
+
+    assert!(frame.layers.is_empty());
+    assert!(frame.bg_instances.is_empty());
+    assert!(frame.glyph_instances.is_empty());
+    assert!(frame.primitive_instances.is_empty());
+    assert!(frame.overlay_instances.is_empty());
+    assert!(frame.row_texts.is_empty());
+}
