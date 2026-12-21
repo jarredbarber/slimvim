@@ -4,17 +4,17 @@ Per [PHILOSOPHY.md](PHILOSOPHY.md) Tenet 8 (*Latency and size budgets beat featu
 
 ## 1. Payload Size Baselines & Ceilings
 
-Measured from commit `b19c6b2` (built with `./scripts/build-wasm.sh` and `npm run build` in `web/`). Deterministic compression sizes use `gzip -9 -n` (`zlib.gzipSync(..., { level: 9 })`).
+Measured from commit `aae8e28` (built with `./scripts/build-wasm.sh` and `npm run build` in `web/`, after #95 Vim parity, colorschemes, file browser, compositor, and settings landed). Deterministic compression sizes use `gzip -9 -n` (`zlib.gzipSync(..., { level: 9 })`).
 
 | Artifact / Bundle | Baseline Raw (B) | Baseline `gzip -9` (B) | CI Raw Ceiling (B) | CI `gzip -9` Ceiling (B) |
 | --- | ---: | ---: | ---: | ---: |
-| `web/src/wasm-pkg/slimvim_wasm_bg.wasm` | 11,118,276 | 2,113,094 | 12,000,000 | 2,300,000 |
-| External-font-free `web/dist/` (excludes `web/dist/fonts/**`) | 11,270,079 | 2,181,109 | 12,200,000 | 2,380,000 |
+| `web/src/wasm-pkg/slimvim_wasm_bg.wasm` | 11,709,986 | 2,331,866 | 12,700,000 | 2,520,000 |
+| External-font-free `web/dist/` (excludes `web/dist/fonts/**`) | 11,892,942 | 2,405,989 | 12,900,000 | 2,600,000 |
 
-Notes on `b19c6b2` measurements:
-- Prior to adding `web/src/main.ts` / `web/src/renderer/webgl2.ts` timing hooks, `b19c6b2` external-font-free `web/dist/` measured 11,269,409 B raw and 2,180,908 B `gzip -9` (`index.html`, `manifest.webmanifest`, `icons/*`, `assets/index-*.js`, `assets/walWorker-*.js`, and `assets/slimvim_wasm_bg-*.wasm`).
-- External fonts stay separate in `web/dist/fonts/` (`JetBrainsMono-Regular.ttf`: 270,224 B raw / 127,650 B `gzip -9`; `SymbolsNerdFontMono-Regular.ttf`: 2,610,012 B raw / 1,611,853 B `gzip -9`) and are never embedded inside WASM or JS bundles.
-- Ceilings provide ~8–9% headroom over the local macOS LLVM baseline to absorb minor `rustc` / Linux `clang` codegen differences while still failing immediately on accidental font embedding (`include_bytes!`) or large dependency growth.
+Notes on `aae8e28` measurements:
+- External-font-free `web/dist/` comprises 10 files (`index.html`, `manifest.webmanifest`, `icons/*`, `assets/index-*.js`, `assets/walWorker-*.js`, and `assets/slimvim_wasm_bg-*.wasm`), recalibrated from the earlier `b19c6b2` MVP baseline (11,118,276 B WASM raw / 2,113,094 B `gzip -9`; 11,270,079 B `web/dist/` raw / 2,181,109 B `gzip -9`).
+- External fonts stay separate in `web/dist/fonts/` (`JetBrainsMono-Regular.ttf`: 270,224 B raw / 127,650 B `gzip -9`; `JetBrainsMono-Bold.ttf`: 274,096 B raw / 129,931 B `gzip -9`; `JetBrainsMono-Italic.ttf`: 276,084 B raw / 133,525 B `gzip -9`; `SymbolsNerdFontMono-Regular.ttf`: 2,610,012 B raw / 1,611,853 B `gzip -9`) and are never embedded inside WASM or JS bundles.
+- Ceilings provide ~8–8.5% headroom over the local macOS LLVM baseline to absorb minor `rustc` / Linux `clang` codegen differences while still failing immediately on accidental font embedding (`include_bytes!`) or large dependency growth.
 
 ## 2. Playwright Headless SwiftShader CPU Baselines & Ceilings
 
@@ -22,10 +22,10 @@ Measured in Chromium headless with `--use-gl=angle --use-angle=swiftshader --ena
 
 | Metric | Scope | Local Baseline p50 (ms) | Local Baseline p95 (ms) | CI p50 Ceiling (ms) | CI p95 Ceiling (ms) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Keystroke-to-commit | `keydown` -> `SlimVimEditor::apply_key_chord` + `flushPostDispatch` + `scheduleRender` | 2.8 | 3.1 | 12.0 | 20.0 |
-| `RenderFrame` prepare | `SlimVimEditor::rebuild_frame` + `WebGL2View::prepareFrameViews` (`Float32Array` view prep) | 0.8 | 0.8 | 5.0 | 10.0 |
+| Keystroke-to-commit | `keydown` -> `SlimVimEditor::apply_key_chord` + `flushPostDispatch` + `scheduleRender` | 3.0 | 3.4 | 12.0 | 20.0 |
+| `RenderFrame` prepare | `SlimVimEditor::rebuild_frame` + `WebGL2View::prepareFrameViews` (`Float32Array` view prep) | 0.9 | 1.1 | 5.0 | 10.0 |
 
-Local Apple Silicon runs measured keystroke-to-commit at 2.7–2.9 ms p50 / 3.0–3.1 ms p95, and `RenderFrame` prepare at 0.7–0.8 ms p50 / 0.8 ms p95. CI ceilings include calibrated headroom (~4–6x on p50, ~6–12x on p95) for shared `ubuntu-latest` VM runners while still catching O(file-size) syntax or layout regressions and blocking async/network I/O in the edit loop.
+Local Apple Silicon runs on `aae8e28` measured keystroke-to-commit at 3.0 ms p50 / 3.4 ms p95, and `RenderFrame` prepare at 0.9 ms p50 / 1.1 ms p95. CI ceilings include calibrated headroom (~4–6x on p50, ~6–12x on p95) for shared `ubuntu-latest` VM runners while still catching O(file-size) syntax or layout regressions and blocking async/network I/O in the edit loop.
 
 ## 3. Enforcement & Commands
 
