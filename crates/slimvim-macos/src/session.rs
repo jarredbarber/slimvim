@@ -3,12 +3,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use slimvim_core::{
-    Buffer, BufferId, CoreError, DeleteDirection, EditIntent, EditOrigin, KeyCode, TextIntent,
-    Transaction, ViewId, Workspace,
+    Buffer, BufferId, CoreError, DeleteDirection, EditIntent, EditOrigin, KeyChord, KeyCode,
+    KeyModifiers, TextIntent, Transaction, ViewId, Workspace,
 };
 use slimvim_plugins::{
-    ClipboardPlugin, FileBrowserPlugin, HostBootstrap, HostError, ModeVimPlugin, PickerPlugin,
-    PluginDispatch, SettingsPlugin, UiSettings,
+    ClipboardPlugin, FILE_BROWSER_OVERLAY_ID, FileBrowserPlugin, HostBootstrap, HostError,
+    ModeVimPlugin, OverlayKind, PICKER_OVERLAY_ID, PickerPlugin, PluginDispatch, QF_OVERLAY_ID,
+    SETTINGS_OVERLAY_ID, SPELL_OVERLAY_ID, SettingsPlugin, UiSettings,
 };
 use slimvim_protocol::{
     BaseRevision, ConflictInfo, ErrorCode, RequestId, SystemRequest, SystemRequestEnvelope,
@@ -16,7 +17,7 @@ use slimvim_protocol::{
 };
 use slimvim_render::atlas::GlyphAtlas;
 use slimvim_render::frame::{
-    FrameContext, RenderFrame, ensure_view_cursor_visible, format_display_path,
+    FrameContext, LayerKind, RenderFrame, ensure_view_cursor_visible, format_display_path,
     sync_workspace_viewports_with_gutter,
 };
 use slimvim_system::{SystemBridge, SystemError, SystemProvider, WriteCasResult};
@@ -270,6 +271,16 @@ impl EditorSession {
     }
 
     #[must_use]
+    pub const fn dpr(&self) -> f32 {
+        self.dpr
+    }
+
+    #[must_use]
+    pub fn has_active_overlay(&self) -> bool {
+        self.host.active_overlay().is_some()
+    }
+
+    #[must_use]
     pub fn is_dirty(&self) -> bool {
         self.host
             .workspace()
@@ -308,12 +319,14 @@ impl EditorSession {
         uri: &Uri,
         language_id: Option<&str>,
     ) -> Result<(), SessionError> {
-        let (Some(rt), Some(provider)) = (&self.runtime, &self.provider) else {
+        let (Some(rt), Some(provider)) = (self.runtime.clone(), self.provider.clone()) else {
             return self.open_document(uri.clone(), "", None, language_id);
         };
 
         if let Ok(cfg) = rt.block_on(provider.get_config()) {
             let _ = self.host.apply_config(cfg, 0);
+            self.sync_ui_settings_from_config();
+            self.sync_active_viewport_dimensions();
         }
 
         if uri.is_mem() {
@@ -386,6 +399,14 @@ impl EditorSession {
         if delta_lines == 0 {
             return;
         }
+        if self
+            .host
+            .active_overlay()
+            .is_some_and(|ov| ov.captures_focus && ov.kind != OverlayKind::CommandLine)
+        {
+            let _ = self.wheel_scroll(delta_lines, 0);
+            return;
+        }
         let Some(view_id) = self.host.workspace().active_view_id() else {
             return;
         };
@@ -406,6 +427,189 @@ impl EditorSession {
             view.viewport.scroll_line = next.min(total_lines.saturating_sub(1));
         }
         self.rebuild_frame();
+    }
+
+    pub fn wheel_scroll(&mut self, delta_lines: isize, now_ms: u64) -> Result<bool, SessionError> {
+        if delta_lines == 0 {
+            return Ok(false);
+        }
+        if let Some(overlay) = self.host.active_overlay().cloned()
+            && overlay.captures_focus
+            && overlay.kind != OverlayKind::CommandLine
+        {
+            if overlay.items.is_empty() {
+                return Ok(false);
+            }
+            let delta_arg = [delta_lines.to_string()];
+            let dispatched = if overlay.id == FILE_BROWSER_OVERLAY_ID {
+                self.dispatch_host_command("file_browser.scroll", &delta_arg, now_ms)?
+            } else if overlay.id == PICKER_OVERLAY_ID {
+                self.dispatch_host_command("picker.scroll", &delta_arg, now_ms)?
+            } else if overlay.id == SETTINGS_OVERLAY_ID {
+                self.dispatch_host_command("settings.scroll", &delta_arg, now_ms)?
+            } else if overlay.id == QF_OVERLAY_ID {
+                self.dispatch_host_command("mode_vim.quickfix.scroll", &delta_arg, now_ms)?
+            } else if overlay.id == SPELL_OVERLAY_ID {
+                self.dispatch_host_command("mode_vim.spell_suggest.scroll", &delta_arg, now_ms)?
+            } else if overlay.id.starts_with("lsp.") || overlay.id.starts_with("lsp_client.") {
+                let len = overlay.items.len();
+                let cur = overlay.selected_index.min(len.saturating_sub(1));
+                let next = if delta_lines >= 0 {
+                    cur.saturating_add(delta_lines.unsigned_abs())
+                        .min(len.saturating_sub(1))
+                } else {
+                    cur.saturating_sub(delta_lines.unsigned_abs())
+                };
+                self.dispatch_host_command("lsp.completion_select", &[next.to_string()], now_ms)?
+            } else {
+                false
+            };
+            return Ok(dispatched);
+        }
+
+        let Some(view_id) = self.host.workspace().active_view_id() else {
+            return Ok(false);
+        };
+        let total_lines = self
+            .host
+            .workspace()
+            .view(view_id)
+            .and_then(|v| self.host.workspace().buffer(v.buffer_id))
+            .map_or(1, Buffer::len_lines)
+            .max(1);
+        let mut moved = false;
+        if let Some(view) = self.host.workspace_mut().view_mut(view_id) {
+            let cur = view.viewport.scroll_line;
+            let next = if delta_lines > 0 {
+                cur.saturating_add(delta_lines as usize)
+            } else {
+                cur.saturating_sub(delta_lines.unsigned_abs())
+            }
+            .min(total_lines.saturating_sub(1));
+            if next != cur {
+                view.viewport.scroll_line = next;
+                moved = true;
+            }
+        }
+        if moved {
+            self.rebuild_frame();
+        }
+        Ok(moved)
+    }
+
+    pub fn handle_overlay_pointer_down(
+        &mut self,
+        x_px: f32,
+        y_px: f32,
+        now_ms: u64,
+    ) -> Result<bool, SessionError> {
+        let Some(overlay) = self.host.active_overlay().cloned() else {
+            return Ok(false);
+        };
+        if !overlay.captures_focus || overlay.kind == OverlayKind::CommandLine {
+            return Ok(false);
+        }
+        if !self.frame.layers.iter().any(|l| l.kind == LayerKind::Overlay) {
+            return Ok(true);
+        }
+        let cw = self.atlas.cell_width.max(1.0);
+        let ch = self.atlas.cell_height.max(1.0);
+        let geom = RenderFrame::overlay_box_geometry(
+            self.frame.cols,
+            self.frame.rows,
+            cw,
+            ch,
+            self.width_px,
+            self.height_px,
+            overlay.items.len(),
+            overlay.selected_index,
+        );
+        let inside = x_px >= geom.box_x
+            && x_px < geom.box_x + geom.box_w
+            && y_px >= geom.box_y
+            && y_px < geom.box_y + geom.box_h;
+        if !inside {
+            let close_cmd = if overlay.id == FILE_BROWSER_OVERLAY_ID {
+                Some("file_browser.close")
+            } else if overlay.id == PICKER_OVERLAY_ID {
+                Some("picker.close")
+            } else if overlay.id == SETTINGS_OVERLAY_ID {
+                Some("settings.close")
+            } else if overlay.id.starts_with("lsp.") || overlay.id.starts_with("lsp_client.") {
+                Some("lsp.dismiss")
+            } else {
+                None
+            };
+            if let Some(cmd) = close_cmd {
+                let _ = self.dispatch_host_command(cmd, &[], now_ms)?;
+            } else {
+                let _ = self.dispatch_intent(
+                    EditIntent::KeyChord(KeyChord {
+                        key: KeyCode::Escape,
+                        modifiers: KeyModifiers::default(),
+                    }),
+                    now_ms,
+                )?;
+            }
+            return Ok(true);
+        }
+
+        let row_rel = ((y_px - geom.box_y) / ch).floor() as isize;
+        if row_rel < 2 || overlay.items.is_empty() {
+            return Ok(true);
+        }
+        let row_offset = (row_rel - 2) as usize;
+        if row_offset >= geom.max_items {
+            return Ok(true);
+        }
+        let item_idx = geom.window_start + row_offset;
+        if item_idx >= overlay.items.len() {
+            return Ok(true);
+        }
+
+        let idx_arg = [item_idx.to_string()];
+        if overlay.id == FILE_BROWSER_OVERLAY_ID {
+            let _ = self.dispatch_host_command("file_browser.select_index", &idx_arg, now_ms)?;
+            let _ = self.dispatch_host_command("file_browser.activate", &[], now_ms)?;
+        } else if overlay.id == PICKER_OVERLAY_ID {
+            let _ = self.dispatch_host_command("picker.select_index", &idx_arg, now_ms)?;
+            let _ = self.dispatch_host_command("picker.confirm", &[], now_ms)?;
+        } else if overlay.id == SETTINGS_OVERLAY_ID {
+            let _ = self.dispatch_host_command("settings.select_index", &idx_arg, now_ms)?;
+            let _ = self.dispatch_host_command("settings.activate", &[], now_ms)?;
+        } else if overlay.id == QF_OVERLAY_ID {
+            let _ = self.dispatch_host_command("mode_vim.quickfix.select_index", &idx_arg, now_ms)?;
+            let _ = self.dispatch_host_command("mode_vim.quickfix.confirm", &[], now_ms)?;
+        } else if overlay.id == SPELL_OVERLAY_ID {
+            let _ = self.dispatch_host_command(
+                "mode_vim.spell_suggest.select_index",
+                &idx_arg,
+                now_ms,
+            )?;
+            let _ = self.dispatch_host_command("mode_vim.spell_suggest.confirm", &[], now_ms)?;
+        } else if overlay.id.starts_with("lsp.") || overlay.id.starts_with("lsp_client.") {
+            let _ = self.dispatch_host_command("lsp.completion_select", &idx_arg, now_ms)?;
+            let _ = self.dispatch_host_command("lsp.completion_accept", &[], now_ms)?;
+        }
+        Ok(true)
+    }
+
+    fn dispatch_host_command(
+        &mut self,
+        name: &str,
+        args: &[String],
+        now_ms: u64,
+    ) -> Result<bool, SessionError> {
+        let report = self.host.dispatch_command(name, args, now_ms)?;
+        self.forward_host_system_requests();
+        self.flush_clipboard_outbox()?;
+        let changed = report.dispatch != PluginDispatch::Pass || !report.transactions.is_empty();
+        if changed {
+            self.sync_ui_settings_from_config();
+            self.sync_active_viewport_dimensions();
+            self.rebuild_frame();
+        }
+        Ok(changed)
     }
 
     #[must_use]

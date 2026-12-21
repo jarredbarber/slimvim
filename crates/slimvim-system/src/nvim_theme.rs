@@ -530,40 +530,7 @@ fn fallback_diag(fallback: &ThemeTokens, key: &str, default: &str) -> String {
 }
 
 fn light_fallback_tokens() -> ThemeTokens {
-    let mut syntax = BTreeMap::new();
-    for (capture, hex) in [
-        ("string", "#40a02b"),
-        ("keyword", "#8839ef"),
-        ("function", "#1e66f5"),
-        ("type", "#df8e1d"),
-        ("number", "#fe640b"),
-    ] {
-        syntax.insert(capture.to_owned(), hex.to_owned());
-    }
-    let mut diagnostics = BTreeMap::new();
-    for (sev, hex) in [
-        ("error", "#d20f39"),
-        ("warning", "#df8e1d"),
-        ("info", "#04a5e5"),
-        ("hint", "#179299"),
-    ] {
-        diagnostics.insert(sev.to_owned(), hex.to_owned());
-    }
-    ThemeTokens {
-        name: "light-fallback".to_owned(),
-        appearance: ThemeAppearance::Light,
-        background: "#eff1f5".to_owned(),
-        foreground: "#4c4f69".to_owned(),
-        selection: "#bcc0cc".to_owned(),
-        cursor: "#dc8a78".to_owned(),
-        gutter_fg: "#9ca0b0".to_owned(),
-        gutter_bg: "#eff1f5".to_owned(),
-        line_highlight: "#ccd0da".to_owned(),
-        status_bg: "#e6e9ef".to_owned(),
-        status_fg: "#5c5f77".to_owned(),
-        syntax,
-        diagnostics,
-    }
+    slimvim_protocol::builtin_colorscheme("catppuccin-latte").unwrap_or_default()
 }
 
 #[cfg(test)]

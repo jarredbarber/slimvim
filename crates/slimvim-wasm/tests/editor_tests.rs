@@ -2199,3 +2199,280 @@ fn editor_engine_set_number_relativenumber_and_cursorline_update_rendered_frame(
     assert_eq!(engine.gutter_cols(), default_gutter);
     assert_eq!(engine.cursor_visual_col(), Some(default_gutter));
 }
+
+#[test]
+fn editor_engine_readonly_blocks_file_browser_and_settings_mutating_intents() {
+    let primary = load_primary_font();
+    let mut engine = EditorEngine::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(900, 600);
+    engine.set_workspace_root("file:///workspace").unwrap();
+    engine
+        .open_document("file:///workspace/a.txt", "alpha\n", None, None)
+        .unwrap();
+
+    // 1. Open file browser and populate entries while writable
+    assert!(engine.dispatch_command("file_browser.open", &[], 10.0).unwrap());
+    let list_id = engine.drain_system_requests().remove(0).id;
+    let list_resp = SystemResponseEnvelope {
+        jsonrpc: "2.0".to_owned(),
+        id: Some(list_id),
+        response: SystemResponse::List {
+            uri: Uri::parse("file:///workspace").unwrap(),
+            entries: vec![FileMetadata {
+                uri: Uri::parse("file:///workspace/a.txt").unwrap(),
+                byte_len: 6,
+                modified_unix_ms: None,
+                base_revision: None,
+                is_dir: false,
+                readonly: false,
+            }],
+        },
+    };
+    engine
+        .handle_system_response_json(&serde_json::to_string(&list_resp).unwrap())
+        .unwrap();
+
+    // Enter read-only mode while file_browser.overlay is active
+    engine.set_read_only(true);
+    assert!(engine.is_read_only());
+
+    // Browse mode: `a`, `r`, `d` keys must be blocked
+    for ch in ['a', 'r', 'd'] {
+        assert!(
+            !engine
+                .apply_key_chord_json(&key_intent_json(KeyCode::Char(ch)), 20.0)
+                .unwrap(),
+            "key {ch} in file_browser browse mode must be blocked in read_only"
+        );
+        assert_eq!(engine.active_overlay().unwrap().prompt, "browse> ");
+    }
+
+    // Mutating file_browser.action commands must be blocked via dispatch_command and EditIntent::Command
+    for args in [
+        vec!["create".to_owned()],
+        vec!["create".to_owned(), "evil.txt".to_owned()],
+        vec!["rename".to_owned()],
+        vec!["rename".to_owned(), "evil.txt".to_owned()],
+        vec!["delete".to_owned()],
+        vec!["delete".to_owned(), "confirm".to_owned()],
+        vec!["confirm".to_owned()],
+    ] {
+        assert!(
+            !engine
+                .dispatch_command("file_browser.action", &args, 30.0)
+                .unwrap(),
+            "file_browser.action({args:?}) must be blocked in read_only"
+        );
+        let cmd_json = serde_json::to_string(&EditIntent::Command {
+            name: "file_browser.action".to_owned(),
+            args: args.clone(),
+        })
+        .unwrap();
+        assert!(
+            !engine.apply_edit_intent_json(&cmd_json).unwrap(),
+            "EditIntent::Command file_browser.action({args:?}) must be blocked in read_only"
+        );
+    }
+    assert!(engine.drain_system_requests().is_empty());
+
+    // Non-mutating file_browser actions & filter typing remain allowed
+    assert!(
+        engine
+            .dispatch_command("file_browser.action", &["refresh".to_owned()], 35.0)
+            .unwrap()
+    );
+    assert_eq!(engine.drain_system_requests().len(), 1);
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('/')), 36.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('a')), 37.0)
+            .unwrap()
+    );
+    assert_eq!(engine.active_overlay().unwrap().input, "a");
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Escape), 38.0)
+            .unwrap()
+    );
+
+    // If a confirmation prompt was already open before switching to read_only, `y`/`Enter` are blocked
+    engine.set_read_only(false);
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('d')), 40.0)
+            .unwrap()
+    );
+    assert!(engine.active_overlay().unwrap().prompt.starts_with("delete "));
+    engine.set_read_only(true);
+    assert!(
+        !engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('y')), 41.0)
+            .unwrap()
+    );
+    assert!(
+        !engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Enter), 42.0)
+            .unwrap()
+    );
+    assert!(engine.drain_system_requests().is_empty());
+    // Cancel still works
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Escape), 43.0)
+            .unwrap()
+    );
+
+    // Create prompt entered before read_only also blocks Enter
+    engine.set_read_only(false);
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('a')), 44.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('x')), 45.0)
+            .unwrap()
+    );
+    engine.set_read_only(true);
+    assert!(
+        !engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Enter), 46.0)
+            .unwrap()
+    );
+    assert!(engine.drain_system_requests().is_empty());
+    assert!(
+        engine
+            .dispatch_command("file_browser.close", &[], 47.0)
+            .unwrap()
+    );
+    // Closing cancels the unresponded `refresh` List request from above.
+    let close_reqs = engine.drain_system_requests();
+    assert!(close_reqs.iter().all(|r| matches!(
+        r.request,
+        slimvim_protocol::SystemRequest::Cancel { .. }
+    )));
+
+    // 2. Settings overlay in read_only: blocks `s`, `settings.save`, and activating the `save` row
+    assert!(engine.dispatch_command("settings.open", &[], 50.0).unwrap());
+    assert!(
+        !engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('s')), 51.0)
+            .unwrap()
+    );
+    assert!(!engine.dispatch_command("settings.save", &[], 52.0).unwrap());
+    let save_cmd_json = serde_json::to_string(&EditIntent::Command {
+        name: "settings.save".to_owned(),
+        args: Vec::new(),
+    })
+    .unwrap();
+    assert!(!engine.apply_edit_intent_json(&save_cmd_json).unwrap());
+
+    let save_idx = engine
+        .active_overlay()
+        .unwrap()
+        .items
+        .iter()
+        .position(|i| i.id == "save")
+        .expect("save row");
+    assert!(
+        engine
+            .dispatch_command("settings.select_index", &[save_idx.to_string()], 53.0)
+            .unwrap()
+    );
+    assert!(
+        !engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Enter), 54.0)
+            .unwrap()
+    );
+    assert!(
+        !engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char(' ')), 55.0)
+            .unwrap()
+    );
+    assert!(!engine.dispatch_command("settings.activate", &[], 56.0).unwrap());
+    assert!(engine.drain_system_requests().is_empty());
+
+    // Live session preview (non-save rows) remains permitted in read-only mode
+    assert!(
+        engine
+            .dispatch_command("settings.select_index", &["0".to_owned()], 57.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('l')), 58.0)
+            .unwrap()
+    );
+    assert_ne!(engine.resolved_theme().name, "slimvim-default");
+    assert!(engine.drain_system_requests().is_empty());
+}
+
+#[test]
+fn editor_engine_workspace_root_does_not_leak_into_saved_slimvim_toml() {
+    let primary = load_primary_font();
+    let mut engine = EditorEngine::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(900, 600);
+    engine
+        .set_workspace_root("file:///Users/alice/myproj")
+        .unwrap();
+    engine
+        .open_document("file:///Users/alice/myproj/main.rs", "fn main() {}\n", None, None)
+        .unwrap();
+    let _ = engine.drain_system_requests();
+
+    assert!(engine.dispatch_command("settings.open", &[], 10.0).unwrap());
+    assert!(
+        engine
+            .dispatch_command("settings.adjust", &["1".to_owned()], 11.0)
+            .unwrap()
+    );
+    assert!(engine.dispatch_command("settings.save", &[], 12.0).unwrap());
+
+    let reqs = engine.drain_system_requests();
+    assert_eq!(reqs.len(), 1);
+    let read_id = reqs[0].id.clone();
+    assert!(matches!(
+        &reqs[0].request,
+        slimvim_protocol::SystemRequest::Read { uri }
+            if uri.as_str() == "file:///Users/alice/myproj/.slimvim.toml"
+    ));
+
+    let not_found = SystemResponseEnvelope {
+        jsonrpc: "2.0".to_owned(),
+        id: Some(read_id),
+        response: SystemResponse::Error(ProtocolError {
+            code: ErrorCode::NotFound,
+            message: "not found".to_owned(),
+            retryable: false,
+        }),
+    };
+    engine
+        .handle_system_response_json(&serde_json::to_string(&not_found).unwrap())
+        .unwrap();
+
+    let write_reqs = engine.drain_system_requests();
+    assert_eq!(write_reqs.len(), 1);
+    let slimvim_protocol::SystemRequest::WriteCas { uri, content, .. } = &write_reqs[0].request
+    else {
+        panic!("expected WriteCas");
+    };
+    assert_eq!(uri.as_str(), "file:///Users/alice/myproj/.slimvim.toml");
+    assert!(
+        !content.contains("workspace_root"),
+        "saved .slimvim.toml must not contain workspace_root:\n{content}"
+    );
+    assert!(
+        !content.contains("root_uri"),
+        "saved .slimvim.toml must not contain root_uri:\n{content}"
+    );
+    assert!(
+        !content.contains("file:///Users/alice/myproj"),
+        "saved .slimvim.toml must not contain local workspace path:\n{content}"
+    );
+    assert!(content.contains("[plugin_settings.ui]"));
+}

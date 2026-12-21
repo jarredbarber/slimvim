@@ -53,6 +53,7 @@ impl NativeApp {
             .set_floating_opacity(self.session.floating_opacity());
         gpu.renderer
             .set_backdrop_blur(self.session.backdrop_blur());
+        gpu.renderer.set_scale_factor(self.session.dpr());
         gpu.window.set_title(&self.session.window_title());
         let (x, y, w, h) = self.session.ime_cursor_pixel_rect();
         gpu.window.set_ime_cursor_area(
@@ -204,35 +205,56 @@ impl ApplicationHandler for NativeApp {
                 button: MouseButton::Left,
                 ..
             } => {
-                if let Some(pos) = self.cursor_pos
-                    && let Some(intent) = mouse_to_intent(
-                        pos.x,
-                        pos.y,
-                        self.session.atlas(),
-                        self.session.frame(),
-                        self.session.workspace(),
-                    )
-                {
-                    match self.session.dispatch_intent(intent, now) {
-                        Ok(changed) => {
-                            if changed {
-                                self.sync_window_metadata();
-                                self.request_redraw();
+                if let Some(pos) = self.cursor_pos {
+                    match self
+                        .session
+                        .handle_overlay_pointer_down(pos.x as f32, pos.y as f32, now)
+                    {
+                        Ok(true) => {
+                            self.sync_window_metadata();
+                            self.request_redraw();
+                        }
+                        Ok(false) if !self.session.has_active_overlay() => {
+                            if let Some(intent) = mouse_to_intent(
+                                pos.x,
+                                pos.y,
+                                self.session.atlas(),
+                                self.session.frame(),
+                                self.session.workspace(),
+                            ) {
+                                match self.session.dispatch_intent(intent, now) {
+                                    Ok(changed) => {
+                                        if changed {
+                                            self.sync_window_metadata();
+                                            self.request_redraw();
+                                        }
+                                    }
+                                    Err(err) => tracing::warn!("mouse dispatch error: {err}"),
+                                }
                             }
                         }
-                        Err(err) => tracing::warn!("mouse dispatch error: {err}"),
+                        Ok(false) => {}
+                        Err(err) => tracing::warn!("overlay pointer dispatch error: {err}"),
                     }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let lines = mouse_wheel_to_lines(delta, self.session.atlas().cell_height);
-                self.session.scroll_lines(lines);
-                self.sync_window_metadata();
-                self.request_redraw();
+                match self.session.wheel_scroll(lines, now) {
+                    Ok(true) => {
+                        self.sync_window_metadata();
+                        self.request_redraw();
+                    }
+                    Ok(false) => {}
+                    Err(err) => tracing::warn!("wheel scroll error: {err}"),
+                }
             }
             WindowEvent::RedrawRequested => {
-                let _ = self.session.poll_system(now);
-                let _ = self.session.tick_timeouts(now);
+                let polled = self.session.poll_system(now).unwrap_or(false);
+                let ticked = self.session.tick_timeouts(now).unwrap_or(false);
+                if polled || ticked {
+                    self.sync_window_metadata();
+                }
                 let (width, height, render_res) = {
                     let Some(gpu) = &mut self.gpu else {
                         return;

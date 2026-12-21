@@ -210,22 +210,7 @@ impl EditorEngine {
         let trimmed = root_uri.trim();
         self.workspace_root = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         let mut cfg = self.host.config().clone();
-        cfg.plugin_settings.insert(
-            "mode_vim".to_owned(),
-            serde_json::json!({ "workspace_root": root_uri }),
-        );
-        cfg.plugin_settings.insert(
-            "picker".to_owned(),
-            serde_json::json!({ "root_uri": root_uri }),
-        );
-        cfg.plugin_settings.insert(
-            "file_browser".to_owned(),
-            serde_json::json!({ "workspace_root": root_uri, "root_uri": root_uri }),
-        );
-        cfg.plugin_settings.insert(
-            "settings".to_owned(),
-            serde_json::json!({ "workspace_root": root_uri, "root_uri": root_uri }),
-        );
+        inject_workspace_root_settings(&mut cfg, root_uri);
         let now_ms = self.next_clock_ms();
         self.host.apply_config(cfg, now_ms)?;
         self.sync_ui_settings_from_config();
@@ -437,7 +422,10 @@ impl EditorEngine {
     }
 
     pub fn set_config_json(&mut self, config_json: &str) -> Result<(), EngineError> {
-        let cfg: ConfigFile = serde_json::from_str(config_json)?;
+        let mut cfg: ConfigFile = serde_json::from_str(config_json)?;
+        if let Some(root_uri) = self.workspace_root.as_deref() {
+            inject_workspace_root_settings(&mut cfg, root_uri);
+        }
         let now_ms = self.next_clock_ms();
         self.host.apply_config(cfg, now_ms)?;
         self.sync_ui_settings_from_config();
@@ -660,7 +648,7 @@ impl EditorEngine {
         ts: u64,
         track_conflict_snapshot: bool,
     ) -> Result<bool, EngineError> {
-        if self.read_only && is_command_mutating(name, args) {
+        if self.read_only && self.is_command_mutating(name, args) {
             return Ok(false);
         }
         let pre_states = self.capture_pre_wal_states();
@@ -1314,19 +1302,25 @@ impl EditorEngine {
         x_px: f32,
         y_px: f32,
     ) -> bool {
-        let Some(layer) = self
-            .frame
-            .layers
-            .iter()
-            .find(|l| l.kind == LayerKind::Overlay)
-        else {
+        if !self.frame.layers.iter().any(|l| l.kind == LayerKind::Overlay) {
             return false;
-        };
-        let clip = layer.clip_rect;
-        let inside = x_px >= clip.x
-            && x_px < clip.x + clip.w
-            && y_px >= clip.y
-            && y_px < clip.y + clip.h;
+        }
+        let cw = self.atlas.cell_width.max(1.0);
+        let ch = self.atlas.cell_height.max(1.0);
+        let geom = RenderFrame::overlay_box_geometry(
+            self.frame.cols,
+            self.frame.rows,
+            cw,
+            ch,
+            self.width_px,
+            self.height_px,
+            overlay.items.len(),
+            overlay.selected_index,
+        );
+        let inside = x_px >= geom.box_x
+            && x_px < geom.box_x + geom.box_w
+            && y_px >= geom.box_y
+            && y_px < geom.box_y + geom.box_h;
         let now_ms = self.next_clock_ms();
 
         if !inside {
@@ -1357,25 +1351,15 @@ impl EditorEngine {
                 .unwrap_or(false);
         }
 
-        let ch = self.atlas.cell_height.max(1.0);
-        let row_rel = ((y_px - clip.y) / ch).floor() as isize;
+        let row_rel = ((y_px - geom.box_y) / ch).floor() as isize;
         if row_rel < 2 || overlay.items.is_empty() {
             return true;
         }
         let row_offset = (row_rel - 2) as usize;
-        let max_items = self.frame.rows.saturating_sub(5).clamp(1, 10);
-        if row_offset >= max_items {
+        if row_offset >= geom.max_items {
             return true;
         }
-        let selected = overlay
-            .selected_index
-            .min(overlay.items.len().saturating_sub(1));
-        let window_start = if selected >= max_items {
-            selected + 1 - max_items
-        } else {
-            0
-        };
-        let item_idx = window_start + row_offset;
+        let item_idx = geom.window_start + row_offset;
         if item_idx >= overlay.items.len() {
             return true;
         }
@@ -1854,25 +1838,54 @@ impl EditorEngine {
     fn intent_blocked_in_readonly(&self, intent: &EditIntent) -> bool {
         if !matches!(self.host.focus_target(), FocusTarget::BufferView(_)) {
             return match intent {
-                EditIntent::Command { name, args } => is_command_mutating(name, args),
-                EditIntent::KeyChord(chord)
-                    if chord.key == KeyCode::Enter
-                        && matches!(self.host.focus_target(), FocusTarget::CommandLine) =>
-                {
-                    self.host.active_overlay().is_some_and(|overlay| {
-                        overlay.kind == OverlayKind::CommandLine
-                            && overlay.prompt == ":"
-                            && is_ex_command_mutating(&overlay.input)
-                    })
-                }
-                EditIntent::KeyChord(chord)
-                    if matches!(self.host.focus_target(), FocusTarget::Overlay(id) if id == SPELL_OVERLAY_ID) =>
-                {
-                    chord.key == KeyCode::Enter
-                        || (matches!(chord.key, KeyCode::Char('1'..='9'))
-                            && !chord.modifiers.ctrl
-                            && !chord.modifiers.alt
-                            && !chord.modifiers.meta)
+                EditIntent::Command { name, args } => self.is_command_mutating(name, args),
+                EditIntent::KeyChord(chord) => {
+                    if matches!(self.host.focus_target(), FocusTarget::CommandLine) {
+                        return chord.key == KeyCode::Enter
+                            && self.host.active_overlay().is_some_and(|overlay| {
+                                overlay.kind == OverlayKind::CommandLine
+                                    && overlay.prompt == ":"
+                                    && is_ex_command_mutating(&overlay.input)
+                            });
+                    }
+                    let Some(overlay) = self.host.active_overlay() else {
+                        return false;
+                    };
+                    let no_mods =
+                        !chord.modifiers.ctrl && !chord.modifiers.alt && !chord.modifiers.meta;
+                    if overlay.id == FILE_BROWSER_OVERLAY_ID {
+                        let is_browse = overlay.prompt == "browse> "
+                            || overlay.prompt.starts_with("filter: ");
+                        let is_create_or_rename =
+                            overlay.prompt == "create> " || overlay.prompt == "rename> ";
+                        let is_delete_confirm = overlay.prompt.starts_with("delete ");
+                        return (is_browse
+                            && no_mods
+                            && matches!(chord.key, KeyCode::Char('a' | 'r' | 'd')))
+                            || (is_create_or_rename && chord.key == KeyCode::Enter)
+                            || (is_delete_confirm
+                                && (chord.key == KeyCode::Enter
+                                    || (no_mods && matches!(chord.key, KeyCode::Char('y' | 'Y')))));
+                    }
+                    if overlay.id == SETTINGS_OVERLAY_ID {
+                        if no_mods && chord.key == KeyCode::Char('s') {
+                            return true;
+                        }
+                        if no_mods
+                            && matches!(chord.key, KeyCode::Enter | KeyCode::Char(' '))
+                            && overlay
+                                .items
+                                .get(overlay.selected_index)
+                                .is_some_and(|item| item.id == "save" || item.id == "action.save")
+                        {
+                            return true;
+                        }
+                    }
+                    if overlay.id == SPELL_OVERLAY_ID {
+                        return chord.key == KeyCode::Enter
+                            || (no_mods && matches!(chord.key, KeyCode::Char('1'..='9')));
+                    }
+                    false
                 }
                 _ => false,
             };
@@ -1888,7 +1901,7 @@ impl EditorEngine {
                 | TextIntent::Redo,
             ) => true,
             EditIntent::Text(TextIntent::SetSelections { .. }) => false,
-            EditIntent::Command { name, args } => is_command_mutating(name, args),
+            EditIntent::Command { name, args } => self.is_command_mutating(name, args),
             EditIntent::KeyChord(chord) => {
                 if self.host.active_mode() == "insert" {
                     return chord.key != KeyCode::Escape;
@@ -2106,6 +2119,48 @@ impl EditorEngine {
     fn ensure_cursor_visible(&mut self, view_id: ViewId) {
         ensure_view_cursor_visible(self.host.workspace_mut(), view_id);
     }
+
+    fn is_command_mutating(&self, name: &str, args: &[String]) -> bool {
+        if name == "vim.ex" {
+            return args.first().is_some_and(|raw| is_ex_command_mutating(raw));
+        }
+        if name == "file_browser.action" {
+            return args.first().is_some_and(|kind| {
+                matches!(
+                    kind.trim().to_ascii_lowercase().as_str(),
+                    "create" | "rename" | "delete" | "confirm"
+                )
+            });
+        }
+        if name == "settings.activate" {
+            return self.host.active_overlay().is_some_and(|ov| {
+                ov.id == SETTINGS_OVERLAY_ID
+                    && ov
+                        .items
+                        .get(ov.selected_index)
+                        .is_some_and(|item| item.id == "save" || item.id == "action.save")
+            });
+        }
+        matches!(
+            name,
+            "vim.write"
+                | "w"
+                | "vim.write_quit"
+                | "wq"
+                | "vim.undo"
+                | "vim.redo"
+                | "conflict.save"
+                | "conflict.keep_local"
+                | "conflict.adopt_remote"
+                | "conflict.save_as"
+                | "clipboard.cut"
+                | "clipboard.paste"
+                | "lsp.completion_accept"
+                | "lsp.confirm"
+                | "settings.save"
+                | "mode_vim.spell_suggest.confirm"
+        )
+    }
 }
 
 fn clamp_now_ms(raw: f64) -> u64 {
@@ -2124,37 +2179,30 @@ fn apply_signed_delta(base: usize, delta: i32) -> usize {
     }
 }
 
-fn is_command_mutating(name: &str, args: &[String]) -> bool {
-    if name == "vim.ex" {
-        return args.first().is_some_and(|raw| is_ex_command_mutating(raw));
+fn inject_workspace_root_settings(cfg: &mut ConfigFile, root_uri: &str) {
+    let entries: &[(&str, &[&str])] = &[
+        ("mode_vim", &["workspace_root"]),
+        ("picker", &["root_uri"]),
+        ("file_browser", &["workspace_root", "root_uri"]),
+        ("settings", &["workspace_root", "root_uri"]),
+    ];
+    for &(plugin_id, keys) in entries {
+        let entry = cfg
+            .plugin_settings
+            .entry(plugin_id.to_owned())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let Some(map) = entry.as_object_mut() {
+            for &key in keys {
+                map.insert(
+                    key.to_owned(),
+                    serde_json::Value::String(root_uri.to_owned()),
+                );
+            }
+        }
     }
-    if name == "file_browser.action" {
-        return args.first().is_some_and(|kind| {
-            matches!(
-                kind.trim().to_ascii_lowercase().as_str(),
-                "create" | "rename" | "delete"
-            )
-        });
-    }
-    matches!(
-        name,
-        "vim.write"
-            | "w"
-            | "vim.write_quit"
-            | "wq"
-            | "vim.undo"
-            | "vim.redo"
-            | "conflict.save"
-            | "conflict.keep_local"
-            | "conflict.adopt_remote"
-            | "conflict.save_as"
-            | "clipboard.cut"
-            | "clipboard.paste"
-            | "lsp.completion_accept"
-            | "lsp.confirm"
-            | "settings.save"
-            | "mode_vim.spell_suggest.confirm"
-    )
 }
 
 fn is_ex_command_mutating(raw: &str) -> bool {

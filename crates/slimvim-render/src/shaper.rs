@@ -82,12 +82,6 @@ impl<'a> ShapeFaces<'a> {
 
     #[inline]
     #[must_use]
-    pub fn face(&self, font_id: u8) -> Option<&rustybuzz::Face<'a>> {
-        self.face_for_style(font_id, false, false)
-    }
-
-    #[inline]
-    #[must_use]
     pub fn face_for_style(
         &self,
         font_id: u8,

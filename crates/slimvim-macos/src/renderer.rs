@@ -415,6 +415,7 @@ pub struct WgpuRenderer {
     blur_targets: Option<BlurTargets>,
     floating_opacity: f32,
     backdrop_blur: bool,
+    scale_factor: f32,
 }
 
 impl WgpuRenderer {
@@ -718,7 +719,17 @@ impl WgpuRenderer {
             blur_targets: None,
             floating_opacity: DEFAULT_FLOATING_OPACITY,
             backdrop_blur: true,
+            scale_factor: 1.0,
         }
+    }
+
+    pub fn set_scale_factor(&mut self, dpr: f32) {
+        self.scale_factor = slimvim_render::atlas::clamp_dpr(dpr);
+    }
+
+    #[must_use]
+    pub const fn scale_factor(&self) -> f32 {
+        self.scale_factor
     }
 
     pub fn set_floating_opacity(&mut self, opacity: f32) {
@@ -1146,7 +1157,7 @@ impl WgpuRenderer {
         for layer in &frame.layers {
             if layer.kind == LayerKind::Overlay && layer.has_blend {
                 let start = (shadow_floats.len() / QUAD_STRIDE_FLOATS) as u32;
-                append_elevation_shadow_quads(&mut shadow_floats, &layer.clip_rect);
+                append_elevation_shadow_quads(&mut shadow_floats, &layer.clip_rect, self.scale_factor);
                 let end = (shadow_floats.len() / QUAD_STRIDE_FLOATS) as u32;
                 layer_shadows.push((start, end.saturating_sub(start)));
             } else {
@@ -1575,11 +1586,12 @@ fn select_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::Textur
     formats.first().copied()
 }
 
-fn append_elevation_shadow_quads(out: &mut Vec<f32>, rect: &RenderClipRect) {
+fn append_elevation_shadow_quads(out: &mut Vec<f32>, rect: &RenderClipRect, dpr: f32) {
+    let dpr = slimvim_render::atlas::clamp_dpr(dpr);
     let steps = [
-        (-8.0_f32, -3.0_f32, 16.0_f32, 18.0_f32, 0.12_f32),
-        (-4.0_f32, -1.0_f32, 8.0_f32, 10.0_f32, 0.18_f32),
-        (-1.0_f32, 1.0_f32, 2.0_f32, 4.0_f32, 0.24_f32),
+        (-8.0_f32 * dpr, -3.0_f32 * dpr, 16.0_f32 * dpr, 18.0_f32 * dpr, 0.12_f32),
+        (-4.0_f32 * dpr, -dpr, 8.0_f32 * dpr, 10.0_f32 * dpr, 0.18_f32),
+        (-dpr, dpr, 2.0_f32 * dpr, 4.0_f32 * dpr, 0.24_f32),
     ];
     for (dx, dy, dw, dh, alpha) in steps {
         let w = (rect.w + dw).max(0.0);

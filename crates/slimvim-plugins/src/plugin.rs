@@ -180,6 +180,87 @@ pub(crate) fn clamp_index_delta(current: usize, len: usize, delta: isize) -> usi
     }
 }
 
+/// Parse an absolute directory path or `file://` URI into a directory `Uri`.
+#[must_use]
+pub(crate) fn parse_dir_uri(raw: &str) -> Option<Uri> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("file://") {
+        Uri::parse(trimmed).ok().filter(Uri::is_file)
+    } else if trimmed.starts_with('/') {
+        Uri::file(trimmed).ok()
+    } else {
+        None
+    }
+}
+
+/// Resolve the effective workspace directory from an explicit root, plugin settings, or open buffers.
+#[must_use]
+pub(crate) fn resolve_workspace_dir(
+    root_uri: Option<&Uri>,
+    ctx: &PluginContext<'_>,
+) -> Option<Uri> {
+    if let Some(root) = root_uri {
+        return Some(root.clone());
+    }
+    for key in ["settings", "file_browser", "picker", "mode_vim"] {
+        if let Some(obj) = ctx
+            .config()
+            .plugin_settings
+            .get(key)
+            .and_then(|v| v.as_object())
+            && let Some(raw) = obj
+                .get("workspace_root")
+                .or_else(|| obj.get("root_uri"))
+                .and_then(|v| v.as_str())
+            && let Some(uri) = parse_dir_uri(raw)
+        {
+            return Some(uri);
+        }
+    }
+    if let Some(buf) = ctx.active_buffer()
+        && buf.uri().is_file()
+    {
+        return parent_dir_uri(buf.uri());
+    }
+    for buf_id in ctx.workspace().buffer_ids() {
+        if let Some(buf) = ctx.workspace().buffer(buf_id)
+            && buf.uri().is_file()
+        {
+            return parent_dir_uri(buf.uri());
+        }
+    }
+    None
+}
+
+/// Return the normalized path component of a `file://` URI with trailing slashes trimmed.
+#[must_use]
+pub(crate) fn normalized_dir_path(uri: &Uri) -> &str {
+    let trimmed = uri.path().trim_end_matches('/');
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
+/// Return the relative path of `uri` under `root` when both are `file://` URIs and `uri` is inside `root`.
+#[must_use]
+pub(crate) fn relative_path_from_root<'a>(uri: &'a Uri, root: &Uri) -> Option<&'a str> {
+    if !uri.is_file() || !root.is_file() {
+        return None;
+    }
+    let root_norm = normalized_dir_path(root);
+    let uri_norm = normalized_dir_path(uri);
+    if uri_norm == root_norm {
+        return Some("");
+    }
+    if root_norm == "/" {
+        return Some(uri_norm.trim_start_matches('/'));
+    }
+    uri_norm
+        .strip_prefix(root_norm)
+        .and_then(|rest| rest.strip_prefix('/'))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PickerNavAction {
     Close,

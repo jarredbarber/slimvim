@@ -336,6 +336,13 @@ async function bootstrap(): Promise<void> {
           flushPostDispatch();
           scheduleRender();
         },
+        onCommands: (commands) => {
+          for (const [name, args = []] of commands) {
+            editor.apply_edit_intent(JSON.stringify({ Command: { name, args } }));
+          }
+          flushPostDispatch();
+          scheduleRender();
+        },
         onKeyChord: (key) => {
           const keyCode =
             key === 'Enter' ? 'Enter' : key === 'Escape' ? 'Escape' : { Char: key };

@@ -38,6 +38,18 @@ pub struct InstanceRange {
     pub count: usize,
 }
 
+/// Layout and windowing geometry for a centered floating overlay box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverlayBoxGeometry {
+    pub box_cols: usize,
+    pub box_x: f32,
+    pub box_y: f32,
+    pub box_w: f32,
+    pub box_h: f32,
+    pub max_items: usize,
+    pub window_start: usize,
+}
+
 /// Scissor / layout rectangle in top-left physical canvas pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RenderClipRect {
@@ -256,6 +268,49 @@ pub struct RenderFrame {
 }
 
 impl RenderFrame {
+    /// Compute centered floating overlay box geometry and item windowing.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn overlay_box_geometry(
+        total_cols: usize,
+        total_rows: usize,
+        cw: f32,
+        ch: f32,
+        width_px: u32,
+        height_px: u32,
+        item_count: usize,
+        selected_index: usize,
+    ) -> OverlayBoxGeometry {
+        let max_cols = total_cols.saturating_sub(2).max(12);
+        let box_cols = (total_cols * 7 / 10).clamp(24.min(max_cols), max_cols);
+        let max_items = total_rows.saturating_sub(5).clamp(1, 10);
+        let visible_items = item_count.clamp(1, max_items);
+        let box_rows = 2 + visible_items;
+        let box_w = (box_cols as f32 * cw).min(width_px as f32);
+        let box_h = (box_rows as f32 * ch).min(height_px as f32);
+        let box_x = ((width_px as f32 - box_w) * 0.5).max(0.0).floor();
+        let box_y = ((height_px as f32 - box_h) * 0.35).max(0.0).floor();
+        let window_start = if item_count == 0 {
+            0
+        } else {
+            let selected = selected_index.min(item_count.saturating_sub(1));
+            if selected >= max_items {
+                selected + 1 - max_items
+            } else {
+                0
+            }
+        };
+        OverlayBoxGeometry {
+            box_cols,
+            box_x,
+            box_y,
+            box_w,
+            box_h,
+            max_items,
+            window_start,
+        }
+    }
+
     /// Compute total grid `(cols, rows)` for pixel dimensions and glyph cell metrics.
     #[must_use]
     pub fn grid_dimensions(
@@ -1066,15 +1121,22 @@ impl RenderFrame {
         }
 
         // Picker / Modal / Popup centered floating box
-        let max_cols = total_cols.saturating_sub(2).max(12);
-        let box_cols = (total_cols * 7 / 10).clamp(24.min(max_cols), max_cols);
-        let max_items = total_rows.saturating_sub(5).clamp(1, 10);
-        let visible_items = overlay.items.len().clamp(1, max_items);
-        let box_rows = 2 + visible_items;
-        let box_w = (box_cols as f32 * cw).min(width_px as f32);
-        let box_h = (box_rows as f32 * ch).min(height_px as f32);
-        let box_x = ((width_px as f32 - box_w) * 0.5).max(0.0).floor();
-        let box_y = ((height_px as f32 - box_h) * 0.35).max(0.0).floor();
+        let geom = Self::overlay_box_geometry(
+            total_cols,
+            total_rows,
+            cw,
+            ch,
+            width_px,
+            height_px,
+            overlay.items.len(),
+            overlay.selected_index,
+        );
+        let box_cols = geom.box_cols;
+        let max_items = geom.max_items;
+        let box_w = geom.box_w;
+        let box_h = geom.box_h;
+        let box_x = geom.box_x;
+        let box_y = geom.box_y;
         let clip = RenderClipRect {
             x: box_x,
             y: box_y,
@@ -1242,11 +1304,7 @@ impl RenderFrame {
             let selected = overlay
                 .selected_index
                 .min(overlay.items.len().saturating_sub(1));
-            let window_start = if selected >= max_items {
-                selected + 1 - max_items
-            } else {
-                0
-            };
+            let window_start = geom.window_start;
             let query_chars: Vec<char> = overlay
                 .input
                 .chars()
