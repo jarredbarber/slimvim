@@ -1,6 +1,5 @@
 type ChannelMessage =
   | { type: 'takeover-request'; senderId: string; requestId: string }
-  | { type: 'takeover-released'; senderId: string; requestId: string }
   | { type: 'sync-wal-request'; senderId: string; requestId: string }
   | {
       type: 'sync-wal-response';
@@ -180,11 +179,6 @@ export class SessionLockManager {
         const resolver = this.releaseResolver;
         this.releaseResolver = null;
         resolver?.();
-        this.channel?.postMessage({
-          type: 'takeover-released',
-          senderId: this.tabId,
-          requestId: msg.requestId,
-        } satisfies ChannelMessage);
       }
       return;
     }

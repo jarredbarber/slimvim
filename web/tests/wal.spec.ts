@@ -431,6 +431,7 @@ test('two-tab navigator.locks opens Tab 2 read-only and Take Over transfers lock
 }) => {
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
+  const unhandledRejections: string[] = [];
 
   const attachListeners = (p: import('@playwright/test').Page) => {
     p.on('console', (msg) => {
@@ -442,6 +443,15 @@ test('two-tab navigator.locks opens Tab 2 read-only and Take Over transfers lock
   const daemon = await startDaemon({ initialContent: 'shared doc\n' });
   const tab1 = await context.newPage();
   const tab2 = await context.newPage();
+  for (const p of [tab1, tab2]) {
+    await p.addInitScript(() => {
+      window.addEventListener('unhandledrejection', (ev) => {
+        const list = ((window as unknown as { __unhandledRejections?: string[] }).__unhandledRejections ??=
+          []);
+        list.push(ev.reason instanceof Error ? ev.reason.message : String(ev.reason));
+      });
+    });
+  }
   attachListeners(tab1);
   attachListeners(tab2);
 
@@ -473,8 +483,17 @@ test('two-tab navigator.locks opens Tab 2 read-only and Take Over transfers lock
     await expect(tab2.locator('#takeover-btn')).toBeVisible();
     expect(await tab2.evaluate(() => window.__slimvim!.activeText())).toContain('tab1');
 
-    // Edits in read-only Tab 2 must be rejected
+    // Cursor navigation on dirty read-only Tab 2 must succeed without WAL errors or unhandled rejections
     await tab2.locator('#editor-canvas').click();
+    await tab2.keyboard.press('Home');
+    await tab2.waitForFunction(() => window.__slimvim?.cursorCol() !== null);
+    const colAtHome = await tab2.evaluate(() => window.__slimvim!.cursorCol()!);
+    await tab2.keyboard.press('ArrowRight');
+    await tab2.waitForFunction((c) => window.__slimvim?.cursorCol() === c + 1, colAtHome);
+    await tab2.keyboard.press('End');
+    await tab2.waitForFunction((c) => (window.__slimvim?.cursorCol() ?? 0) > c + 1, colAtHome);
+
+    // Edits in read-only Tab 2 must be rejected
     await tab2.keyboard.type('BLOCKED', { delay: 5 });
     expect(await tab2.evaluate(() => window.__slimvim!.activeText())).not.toContain('BLOCKED');
 
@@ -486,8 +505,11 @@ test('two-tab navigator.locks opens Tab 2 read-only and Take Over transfers lock
     await expect(tab2.locator('#readonly-banner')).toBeHidden();
     await expect(tab1.locator('#readonly-banner')).toBeVisible();
 
-    // Tab 1 edits must now be rejected
+    // Cursor navigation + edit attempt in demoted dirty Tab 1 must emit zero WAL errors
     await tab1.locator('#editor-canvas').click();
+    const tab1ColBefore = await tab1.evaluate(() => window.__slimvim!.cursorCol()!);
+    await tab1.keyboard.press('Home');
+    await tab1.waitForFunction((c) => (window.__slimvim?.cursorCol() ?? c) < c, tab1ColBefore);
     await tab1.keyboard.type('DEMOTED', { delay: 5 });
     expect(await tab1.evaluate(() => window.__slimvim!.activeText())).not.toContain('DEMOTED');
 
@@ -518,8 +540,16 @@ test('two-tab navigator.locks opens Tab 2 read-only and Take Over transfers lock
       .poll(() => fs.readFileSync(daemon.targetFile, 'utf8'), { timeout: 5000 })
       .toBe('shared doc tab1 + tab2\n');
 
+    for (const p of [tab1, tab2]) {
+      const reasons = await p.evaluate(
+        () => (window as unknown as { __unhandledRejections?: string[] }).__unhandledRejections ?? [],
+      );
+      unhandledRejections.push(...reasons);
+    }
+
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
+    expect(unhandledRejections).toEqual([]);
   } finally {
     await tab2.close();
     await tab1.close();

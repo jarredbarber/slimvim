@@ -186,6 +186,13 @@ async function bootstrap(): Promise<void> {
   };
 
   const drainWalOps = (awaitWrites: boolean): Promise<void> => {
+    if (editor.is_read_only()) {
+      while (editor.pop_wal_op_json()) {
+        editor.take_wal_frame_bytes();
+      }
+      return Promise.resolve();
+    }
+
     const ops: Array<Promise<void>> = [];
     while (true) {
       const metaJson = editor.pop_wal_op_json();
@@ -201,10 +208,19 @@ async function bootstrap(): Promise<void> {
         ops.push(walClient.clearBuffer(meta.uri));
       }
     }
-    if (!awaitWrites || ops.length === 0) {
+    if (ops.length === 0) {
       return Promise.resolve();
     }
-    return Promise.all(ops).then(() => walClient.flush());
+    const batch = Promise.all(ops).then(() => walClient.flush());
+    if (!awaitWrites) {
+      return batch.catch((err) => {
+        if (wsStatusEl) {
+          wsStatusEl.textContent = err instanceof Error ? `wal error: ${err.message}` : 'wal error';
+          wsStatusEl.classList.add('is-error');
+        }
+      });
+    }
+    return batch;
   };
 
   const showRecoveryBanner = (report: WalReplayReport): void => {
@@ -276,29 +292,32 @@ async function bootstrap(): Promise<void> {
         return false;
       }
 
-      await walClient.setReadOnly(false);
-      const walBytes = await walClient.loadSession();
-      if (walBytes.byteLength > 0) {
-        const report = JSON.parse(editor.replay_wal_bytes(walBytes)) as WalReplayReport;
-        showRecoveryBanner(report);
-      } else {
-        const uri = editor.active_uri() ?? resolvedTargetUri;
-        if (uri && uri.startsWith('file://') && client.isConnected()) {
-          const doc = await client.read(uri);
-          const lang = inferLanguageId(doc.uri) ?? undefined;
-          editor.reload_document(
-            doc.uri,
-            doc.content,
-            JSON.stringify(doc.base_revision),
-            lang,
-          );
-          await drainWalOps(true);
-        }
-        recoveryActive = false;
-      }
-
       editor.set_read_only(false);
-      syncLayout();
+      try {
+        await walClient.setReadOnly(false);
+        const walBytes = await walClient.loadSession();
+        if (walBytes.byteLength > 0) {
+          const report = JSON.parse(editor.replay_wal_bytes(walBytes)) as WalReplayReport;
+          showRecoveryBanner(report);
+        } else {
+          const uri = editor.active_uri() ?? resolvedTargetUri;
+          if (uri && uri.startsWith('file://') && client.isConnected()) {
+            const doc = await client.read(uri);
+            const lang = inferLanguageId(doc.uri) ?? undefined;
+            editor.reload_document(
+              doc.uri,
+              doc.content,
+              JSON.stringify(doc.base_revision),
+              lang,
+            );
+            await drainWalOps(true);
+          }
+          recoveryActive = false;
+        }
+      } finally {
+        editor.set_read_only(!sessionLock.isOwner());
+        syncLayout();
+      }
       canvas.focus();
       return true;
     } finally {
@@ -439,7 +458,9 @@ async function bootstrap(): Promise<void> {
     ev.preventDefault();
     const changed = editor.apply_edit_intent(JSON.stringify(intent));
     if (changed) {
-      void drainWalOps(false);
+      if (!editor.is_read_only()) {
+        void drainWalOps(false);
+      }
       scheduleRender();
     }
   });

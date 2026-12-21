@@ -141,13 +141,15 @@ impl EditorEngine {
             BufferRevision(0),
             language_id,
         )?;
-        self.pending_wal_ops.push_back(PendingWalOp {
-            meta: WalOpMeta {
-                kind: "clear",
-                uri: uri.as_str().to_owned(),
-            },
-            frame_bytes: Vec::new(),
-        });
+        if !self.read_only {
+            self.pending_wal_ops.push_back(PendingWalOp {
+                meta: WalOpMeta {
+                    kind: "clear",
+                    uri: uri.as_str().to_owned(),
+                },
+                frame_bytes: Vec::new(),
+            });
+        }
         self.sync_active_viewport_dimensions();
         self.rebuild_frame();
         Ok(())
@@ -322,7 +324,9 @@ impl EditorEngine {
             .base_revision(base_revision)
             .build();
         self.workspace.apply_transaction(tx)?;
-        if let Some(uri) = uri_str {
+        if !self.read_only
+            && let Some(uri) = uri_str
+        {
             self.pending_wal_ops.push_back(PendingWalOp {
                 meta: WalOpMeta { kind: "clear", uri },
                 frame_bytes: Vec::new(),
@@ -784,6 +788,9 @@ impl EditorEngine {
         pre: Option<PreWalState>,
         wal_tx: Option<CapturedWalTx>,
     ) -> Result<(), EngineError> {
+        if self.read_only {
+            return Ok(());
+        }
         let Some(buf) = self.workspace.buffer(buffer_id) else {
             return Ok(());
         };

@@ -141,12 +141,27 @@ fn editor_engine_emits_wal_snapshot_tx_undo_clear_enforces_readonly_and_replays(
     assert_eq!(restored.pending_wal_op_count(), 1);
     assert_eq!(restored.pop_wal_op().unwrap().kind, "tx");
 
-    // Read-only mode blocks mutations cleanly
+    // Read-only mode blocks mutations cleanly, and cursor navigation in a dirty buffer emits zero WAL ops
     restored.set_read_only(true);
     assert!(restored.is_read_only());
     assert!(!restored.apply_edit_intent_json(&ins2).unwrap());
     assert!(!restored.apply_edit_intent_json(&undo).unwrap());
     assert_eq!(restored.active_text(), "hello world!");
+    assert_eq!(restored.pending_wal_op_count(), 0);
+
+    let left_intent = serde_json::to_string(&EditIntent::KeyChord(KeyChord {
+        key: KeyCode::Left,
+        modifiers: KeyModifiers::default(),
+    }))
+    .unwrap();
+    let home_intent = serde_json::to_string(&EditIntent::KeyChord(KeyChord {
+        key: KeyCode::Home,
+        modifiers: KeyModifiers::default(),
+    }))
+    .unwrap();
+    assert!(restored.apply_edit_intent_json(&left_intent).unwrap());
+    assert!(restored.apply_edit_intent_json(&home_intent).unwrap());
+    assert!(restored.apply_edit_intent_json(&end_intent).unwrap());
     assert_eq!(restored.pending_wal_op_count(), 0);
 
     // Leaving read-only and calling mark_saved clears dirty and emits Clear op
