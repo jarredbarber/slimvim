@@ -1,0 +1,650 @@
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use slimvim_core::{
+    Buffer, BufferId, BufferRevision, Decoration, DecorationId, DecorationKind, DecorationOp,
+    DeleteDirection, EditIntent, EditOrigin, FoldRange, KeyChord, KeyCode, KeyModifiers,
+    MappingBias, Selection, SelectionSet, SplitDirection, StaleRevisionError, TextChange,
+    TextIntent, Transaction, Viewport, VirtualLine, Workspace,
+};
+use slimvim_protocol::{BaseRevision, Uri};
+use slimvim_syntax::SyntaxLanguage;
+
+#[test]
+fn transaction_updates_rope_revision_dirty_and_anchored_decorations() {
+    let uri = Uri::mem("doc/1").unwrap_or_else(|e| panic!("uri: {e}"));
+    let base = BaseRevision::new(11, "deadbeef");
+    let mut buf = Buffer::new(BufferId(1), uri, "hello world").with_base_revision(Some(base));
+
+    assert_eq!(buf.revision(), BufferRevision(0));
+    assert!(!buf.is_dirty());
+
+    let dec_expand_id = DecorationId(1);
+    let dec_shift_id = DecorationId(2);
+    let tx_add = Transaction::builder(BufferId(1))
+        .add_decoration(Decoration {
+            id: dec_expand_id,
+            namespace: "lsp".to_owned(),
+            kind: DecorationKind::Diagnostic,
+            start_byte: 6,
+            end_byte: 11,
+            start_bias: MappingBias::Left,
+            end_bias: MappingBias::Right,
+            label: Some("word".to_owned()),
+            style_token: Some("diag.warn".to_owned()),
+        })
+        .add_decoration(Decoration {
+            id: dec_shift_id,
+            namespace: "lsp".to_owned(),
+            kind: DecorationKind::Bookmark,
+            start_byte: 6,
+            end_byte: 11,
+            start_bias: MappingBias::Right,
+            end_bias: MappingBias::Right,
+            label: None,
+            style_token: None,
+        })
+        .record_undo(false)
+        .build();
+    let r1 = buf
+        .apply_transaction(&tx_add)
+        .unwrap_or_else(|e| panic!("apply decoration tx: {e}"));
+    assert_eq!(r1.to_rev, BufferRevision(1));
+    assert!(!buf.is_dirty());
+
+    // Insert "rust " at byte 6 ("hello world" -> "hello rust world")
+    let tx_edit = Transaction::builder(BufferId(1))
+        .origin(EditOrigin::User)
+        .replace(6, 6, "rust ")
+        .build();
+    let r2 = buf
+        .apply_transaction(&tx_edit)
+        .unwrap_or_else(|e| panic!("apply edit tx: {e}"));
+    assert_eq!(r2.to_rev, BufferRevision(2));
+    assert!(buf.is_dirty());
+    assert_eq!(buf.text(), "hello rust world");
+
+    let dec_expand = buf
+        .decorations()
+        .iter()
+        .find(|d| d.id == dec_expand_id)
+        .unwrap_or_else(|| panic!("expanding decoration preserved"));
+    assert_eq!((dec_expand.start_byte, dec_expand.end_byte), (6, 16));
+
+    let dec_shift = buf
+        .decorations()
+        .iter()
+        .find(|d| d.id == dec_shift_id)
+        .unwrap_or_else(|| panic!("right-biased decoration preserved"));
+    assert_eq!((dec_shift.start_byte, dec_shift.end_byte), (11, 16));
+
+    // Clear namespace via transaction
+    let tx_clear = Transaction::builder(BufferId(1))
+        .decoration_op(DecorationOp::ClearNamespace("lsp".to_owned()))
+        .record_undo(false)
+        .build();
+    buf.apply_transaction(&tx_clear)
+        .unwrap_or_else(|e| panic!("clear decoration tx: {e}"));
+    assert!(buf.decorations().is_empty());
+}
+
+#[test]
+fn undo_tree_supports_branching_and_does_not_record_undo_as_edit() {
+    let uri = Uri::mem("undo").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut buf = Buffer::new(BufferId(1), uri, "a");
+
+    let tx1 = Transaction::builder(BufferId(1))
+        .origin(EditOrigin::User)
+        .replace(1, 1, "b")
+        .build();
+    buf.apply_transaction(&tx1)
+        .unwrap_or_else(|e| panic!("tx1: {e}"));
+    assert_eq!(buf.text(), "ab");
+
+    let tx2 = Transaction::builder(BufferId(1))
+        .origin(EditOrigin::Plugin("mode_vim".to_owned()))
+        .replace(2, 2, "c")
+        .build();
+    buf.apply_transaction(&tx2)
+        .unwrap_or_else(|e| panic!("tx2: {e}"));
+    assert_eq!(buf.text(), "abc");
+    assert_eq!(buf.revision(), BufferRevision(2));
+
+    // Undo once -> "ab", revision advances monotonically, no new undo branch created
+    let u1 = buf
+        .undo(None)
+        .unwrap_or_else(|e| panic!("undo 1: {e}"))
+        .unwrap_or_else(|| panic!("expected undo step"));
+    assert_eq!(u1.to_rev, BufferRevision(3));
+    assert_eq!(buf.text(), "ab");
+
+    // Edit at "ab" creates a second branch: "abd"
+    let tx3 = Transaction::builder(BufferId(1))
+        .origin(EditOrigin::User)
+        .replace(2, 2, "d")
+        .build();
+    buf.apply_transaction(&tx3)
+        .unwrap_or_else(|e| panic!("tx3: {e}"));
+    assert_eq!(buf.text(), "abd");
+
+    // Undo back to "ab"
+    buf.undo(None).unwrap_or_else(|e| panic!("undo 2: {e}"));
+    assert_eq!(buf.text(), "ab");
+    assert_eq!(buf.undo_tree().current_children_count(), 2);
+
+    // Default redo goes to last active branch ("abd")
+    buf.redo(None).unwrap_or_else(|e| panic!("redo: {e}"));
+    assert_eq!(buf.text(), "abd");
+
+    // Undo and explicitly redo branch 0 ("abc")
+    buf.undo(None).unwrap_or_else(|e| panic!("undo 3: {e}"));
+    buf.redo_branch(0)
+        .unwrap_or_else(|e| panic!("redo branch 0: {e}"));
+    assert_eq!(buf.text(), "abc");
+}
+
+#[test]
+fn utf16_utf8_conversion_handles_ascii_cjk_emoji_and_invalid_bounds() {
+    // 'a' (1B, 1 UTF-16), 'é' (2B, 1 UTF-16), '中' (3B, 1 UTF-16), '🦀' (4B, 2 UTF-16)
+    let text = "aé中🦀\nline2🦀end";
+    let uri = Uri::mem("utf16").unwrap_or_else(|e| panic!("uri: {e}"));
+    let buf = Buffer::new(BufferId(1), uri, text);
+
+    // Line 0 bytes: a=0..1, é=1..3, 中=3..6, 🦀=6..10, \n=10..11
+    // Line 0 UTF-16: a=0..1, é=1..2, 中=2..3, 🦀=3..5, \n=5..6
+    assert_eq!(buf.utf8_byte_to_utf16(0), 0);
+    assert_eq!(buf.utf8_byte_to_utf16(1), 1);
+    assert_eq!(buf.utf8_byte_to_utf16(3), 2);
+    assert_eq!(buf.utf8_byte_to_utf16(6), 3);
+    assert_eq!(buf.utf8_byte_to_utf16(10), 5);
+    assert_eq!(buf.utf8_byte_to_utf16(11), 6);
+
+    assert_eq!(buf.utf16_to_utf8_byte(0), 0);
+    assert_eq!(buf.utf16_to_utf8_byte(1), 1);
+    assert_eq!(buf.utf16_to_utf8_byte(2), 3);
+    assert_eq!(buf.utf16_to_utf8_byte(3), 6);
+    assert_eq!(buf.utf16_to_utf8_byte(5), 10);
+
+    // Mid-surrogate UTF-16 offset (4 is inside 🦀) clamps safely without panic to valid char boundary
+    let mid_surrogate_byte = buf.utf16_to_utf8_byte(4);
+    assert!(text.is_char_boundary(mid_surrogate_byte));
+    assert_eq!(mid_surrogate_byte, 6);
+
+    // Mid-UTF-8 byte offset (8 is inside 🦀) clamps safely without panic
+    let mid_utf8_u16 = buf.utf8_byte_to_utf16(8);
+    assert_eq!(mid_utf8_u16, 3);
+
+    // Out-of-bounds offsets clamp to end cleanly without panic
+    assert_eq!(buf.utf16_to_utf8_byte(99_999), text.len());
+    assert_eq!(buf.utf8_byte_to_utf16(99_999), text.encode_utf16().count());
+
+    // Line/column UTF-16 roundtrip on line 1 ("line2🦀end")
+    let (line, col16) = buf.utf8_byte_to_line_col_utf16(11 + 5 + 4); // after "line2🦀"
+    assert_eq!((line, col16), (1, 7));
+    assert_eq!(buf.line_col_utf16_to_utf8_byte(1, 7), 11 + 5 + 4);
+    assert_eq!(buf.line_col_utf16_to_utf8_byte(999, 999), text.len());
+}
+
+#[test]
+fn delta_ring_maps_positions_forward_and_rejects_stale_revisions() {
+    let uri = Uri::mem("delta").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut buf = Buffer::new(BufferId(1), uri, "alpha beta gamma").with_delta_capacity(3);
+
+    let rev0 = buf.revision(); // 0
+    // Edit 1: insert "00_" at start -> "00_alpha beta gamma" (rev 1)
+    buf.apply_transaction(&Transaction::builder(BufferId(1)).replace(0, 0, "00_").build())
+        .unwrap_or_else(|e| panic!("e1: {e}"));
+    let rev1 = buf.revision();
+
+    // Edit 2: replace "beta" (now at 9..13) with "BETA_LONG" (+5 bytes) (rev 2)
+    buf.apply_transaction(
+        &Transaction::builder(BufferId(1))
+            .replace(9, 13, "BETA_LONG")
+            .build(),
+    )
+    .unwrap_or_else(|e| panic!("e2: {e}"));
+
+    // Map "gamma" range from rev0 (11..16) forward to rev2 (should be 19..24)
+    let mapped = buf
+        .map_range_from_revision(rev0, 11, 16, MappingBias::Left, MappingBias::Right)
+        .unwrap_or_else(|e| panic!("map rev0: {e}"));
+    assert_eq!(mapped, (19, 24));
+    assert_eq!(buf.text().get(mapped.0..mapped.1), Some("gamma"));
+
+    // Push 2 more edits so rev0 falls outside ring capacity (capacity 3 holds rev2, rev3, rev4; rev1->rev2, rev2->rev3, rev3->rev4)
+    buf.apply_transaction(&Transaction::builder(BufferId(1)).replace(0, 0, "1").build())
+        .unwrap_or_else(|e| panic!("e3: {e}"));
+    buf.apply_transaction(&Transaction::builder(BufferId(1)).replace(0, 0, "2").build())
+        .unwrap_or_else(|e| panic!("e4: {e}"));
+
+    // rev0 is now too stale and must be rejected explicitly
+    let stale_err = buf.map_byte_from_revision(rev0, 11, MappingBias::Left);
+    assert!(matches!(stale_err, Err(StaleRevisionError::Stale { .. })));
+
+    // rev1 is still inside ring capacity=3 (covers rev1 -> rev4)
+    let from_rev1 = buf
+        .map_byte_from_revision(rev1, 14, MappingBias::Left)
+        .unwrap_or_else(|e| panic!("rev1 still mappable: {e}"));
+    assert_eq!(from_rev1, 14 + 5 + 2);
+
+    // Future revision is rejected
+    let future_err = buf.map_byte_from_revision(BufferRevision(999), 0, MappingBias::Left);
+    assert!(matches!(future_err, Err(StaleRevisionError::Future { .. })));
+}
+
+#[test]
+fn workspace_splits_and_view_states_are_independent_and_project_viewport_bounded() {
+    let mut ws = Workspace::new();
+    let mut text = String::new();
+    for i in 0..200 {
+        text.push_str(&format!("line_{i:03}_abcdefghijklmnop\n"));
+    }
+    let uri = Uri::file("/repo/long.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let (buf_id, view1) = ws
+        .open_buffer(uri.clone(), &text, None, None)
+        .unwrap_or_else(|e| panic!("open: {e}"));
+
+    // Opening same URI again returns same BufferId
+    let (buf_id_again, _) = ws
+        .open_buffer(uri, &text, None, None)
+        .unwrap_or_else(|e| panic!("reopen: {e}"));
+    assert_eq!(buf_id, buf_id_again);
+
+    let view2 = ws
+        .split_view(view1, SplitDirection::Vertical, None)
+        .unwrap_or_else(|e| panic!("split: {e}"));
+    assert_ne!(view1, view2);
+    assert_eq!(ws.active_view_id(), Some(view2));
+
+    // Configure independent cursors, folds, and wrap widths per split
+    let tx_v1 = Transaction::builder(buf_id)
+        .target_view(view1)
+        .set_selections(SelectionSet::single(Selection::cursor(0)))
+        .viewport(Viewport {
+            scroll_line: 0,
+            scroll_col: 0,
+            width_cols: 10,
+            height_rows: 5,
+            soft_wrap: true,
+        })
+        .record_undo(false)
+        .build();
+    ws.apply_transaction(tx_v1)
+        .unwrap_or_else(|e| panic!("tx_v1: {e}"));
+
+    let tx_v2 = Transaction::builder(buf_id)
+        .target_view(view2)
+        .set_selections(SelectionSet::single(Selection::cursor(50)))
+        .viewport(Viewport {
+            scroll_line: 10,
+            scroll_col: 0,
+            width_cols: 80,
+            height_rows: 4,
+            soft_wrap: false,
+        })
+        .record_undo(false)
+        .build();
+    ws.apply_transaction(tx_v2)
+        .unwrap_or_else(|e| panic!("tx_v2: {e}"));
+
+    // Add fold to view2 only
+    {
+        let v2 = ws
+            .view_mut(view2)
+            .unwrap_or_else(|| panic!("view2 exists"));
+        v2.add_fold(FoldRange {
+            start_line: 10,
+            end_line: 12,
+            placeholder: Some("...".to_owned()),
+        });
+        v2.add_virtual_line(VirtualLine {
+            after_logical_line: 10,
+            text: "// folded hint".to_owned(),
+            style_token: Some("comment".to_owned()),
+        });
+    }
+
+    let buf = ws.buffer(buf_id).unwrap_or_else(|| panic!("buf exists"));
+    let v1 = ws.view(view1).unwrap_or_else(|| panic!("v1 exists"));
+    let v2 = ws.view(view2).unwrap_or_else(|| panic!("v2 exists"));
+
+    assert_eq!(v1.selections().primary().head, 0);
+    assert_eq!(v2.selections().primary().head, 50);
+
+    // Soft wrap projection for view1 is bounded by height_rows=5
+    let proj1 = v1.project_viewport(buf);
+    assert_eq!(proj1.rows.len(), 5);
+    assert_eq!(proj1.rows.first().map(|r| (r.logical_line, r.wrap_index)), Some((0, 0)));
+    assert_eq!(proj1.rows.get(1).map(|r| (r.logical_line, r.wrap_index)), Some((0, 1)));
+
+    // Folded projection for view2 skips lines 11 and 12, renders virtual line after 10, and stops at height_rows=4
+    let proj2 = v2.project_viewport(buf);
+    assert_eq!(proj2.rows.len(), 4);
+    assert_eq!(proj2.rows.first().map(|r| r.logical_line), Some(10));
+    assert_eq!(proj2.rows.first().map(|r| r.folded_line_count), Some(2));
+    assert!(proj2.rows.get(1).and_then(|r| r.virtual_line.as_ref()).is_some());
+    assert_eq!(proj2.rows.get(2).map(|r| r.logical_line), Some(13));
+    assert_eq!(proj2.rows.get(3).map(|r| r.logical_line), Some(14));
+
+    // Visual <-> logical coordinate mapping on soft-wrapped view1
+    assert_eq!(proj1.logical_to_visual(buf, 0, 12), Some((1, 2)));
+    assert_eq!(proj1.visual_to_logical(buf, 1, 2), Some((0, 12)));
+
+    // Edit in view1 at byte 0 maps view2's selection forward without clobbering view2's distinct cursor
+    let tx_insert = Transaction::builder(buf_id)
+        .target_view(view1)
+        .replace(0, 0, "PREFIX_")
+        .set_selections(SelectionSet::single(Selection::cursor(7)))
+        .build();
+    ws.apply_transaction(tx_insert)
+        .unwrap_or_else(|e| panic!("insert: {e}"));
+
+    let v1_after = ws.view(view1).unwrap_or_else(|| panic!("v1"));
+    let v2_after = ws.view(view2).unwrap_or_else(|| panic!("v2"));
+    assert_eq!(v1_after.selections().primary().head, 7);
+    assert_eq!(v2_after.selections().primary().head, 57);
+
+    // Session snapshot round-trips and restores independent views
+    let session = ws.session_snapshot();
+    let json = serde_json::to_string(&session).unwrap_or_else(|e| panic!("ser session: {e}"));
+    let decoded_session: slimvim_core::WorkspaceSession =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("de session: {e}"));
+    let restored_text = ws.buffer(buf_id).map(Buffer::text).unwrap_or_default();
+    let restored = Workspace::restore_session(&decoded_session, |_| restored_text.clone())
+        .unwrap_or_else(|e| panic!("restore session: {e}"));
+    assert_eq!(restored.active_view_id(), Some(view2));
+    assert_eq!(
+        restored.view(view1).map(|v| v.selections().primary().head),
+        Some(7)
+    );
+    assert_eq!(
+        restored.view(view2).map(|v| v.selections().primary().head),
+        Some(57)
+    );
+
+    // Closing view2 collapses split tree back to view1; closing last view is rejected
+    ws.close_view(view2)
+        .unwrap_or_else(|e| panic!("close view2: {e}"));
+    assert_eq!(ws.active_view_id(), Some(view1));
+    assert!(ws.close_view(view1).is_err());
+}
+
+#[test]
+fn multicursor_atomic_transaction_and_undo_redo_with_workspace_views() {
+    let mut ws = Workspace::new();
+    let uri = Uri::mem("multi").unwrap_or_else(|e| panic!("uri: {e}"));
+    let (buf_id, view_id) = ws
+        .open_buffer(uri, "aa bb cc", None, None)
+        .unwrap_or_else(|e| panic!("open: {e}"));
+
+    let initial_sels = SelectionSet::from_vec(
+        vec![Selection::cursor(0), Selection::cursor(3), Selection::cursor(6)],
+        1,
+    );
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .set_selections(initial_sels)
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap_or_else(|e| panic!("set sels: {e}"));
+
+    let tx_multi = Transaction::builder(buf_id)
+        .target_view(view_id)
+        .changes(vec![
+            TextChange::new(0, 0, "X"),
+            TextChange::new(3, 3, "Y"),
+            TextChange::new(6, 6, "Z"),
+        ])
+        .set_selections(SelectionSet::from_vec(
+            vec![Selection::cursor(1), Selection::cursor(5), Selection::cursor(9)],
+            1,
+        ))
+        .build();
+    ws.apply_transaction(tx_multi)
+        .unwrap_or_else(|e| panic!("multi: {e}"));
+    assert_eq!(
+        ws.buffer(buf_id).map(Buffer::text).as_deref(),
+        Some("Xaa Ybb Zcc")
+    );
+
+    ws.undo(view_id)
+        .unwrap_or_else(|e| panic!("undo: {e}"));
+    assert_eq!(
+        ws.buffer(buf_id).map(Buffer::text).as_deref(),
+        Some("aa bb cc")
+    );
+    assert_eq!(
+        ws.view(view_id).map(|v| v.selections().selections().len()),
+        Some(3)
+    );
+    assert_eq!(
+        ws.view(view_id).map(|v| v.selections().primary().head),
+        Some(3)
+    );
+
+    ws.redo(view_id)
+        .unwrap_or_else(|e| panic!("redo: {e}"));
+    assert_eq!(
+        ws.buffer(buf_id).map(Buffer::text).as_deref(),
+        Some("Xaa Ybb Zcc")
+    );
+    assert_eq!(
+        ws.view(view_id).map(|v| v.selections().primary().head),
+        Some(5)
+    );
+}
+
+#[test]
+fn workspace_apply_transaction_rejects_missing_or_mismatched_target_view_atomically() {
+    let mut ws = Workspace::new();
+    let uri1 = Uri::mem("one").unwrap_or_else(|e| panic!("uri1: {e}"));
+    let uri2 = Uri::mem("two").unwrap_or_else(|e| panic!("uri2: {e}"));
+    let (buf1, view1) = ws
+        .open_buffer(uri1, "alpha", None, None)
+        .unwrap_or_else(|e| panic!("open1: {e}"));
+    let (buf2, _) = ws
+        .open_buffer(uri2, "beta", None, None)
+        .unwrap_or_else(|e| panic!("open2: {e}"));
+    let view2 = ws
+        .split_view(view1, SplitDirection::Horizontal, Some(buf2))
+        .unwrap_or_else(|e| panic!("split2: {e}"));
+
+    let rev_before = ws.buffer(buf1).map(Buffer::revision);
+
+    // Non-existent target_view must fail without modifying buf1 or its undo tree
+    let bad_missing = Transaction::builder(buf1)
+        .target_view(slimvim_core::ViewId(999))
+        .replace(0, 0, "NOPE_")
+        .build();
+    assert!(matches!(
+        ws.apply_transaction(bad_missing),
+        Err(slimvim_core::CoreError::ViewNotFound(slimvim_core::ViewId(999)))
+    ));
+    assert_eq!(ws.buffer(buf1).map(Buffer::text).as_deref(), Some("alpha"));
+    assert_eq!(ws.buffer(buf1).map(Buffer::revision), rev_before);
+    assert!(!ws.buffer(buf1).is_some_and(|b| b.undo_tree().can_undo()));
+
+    // Mismatched target_view (view2 belongs to buf2, not buf1) must fail atomically
+    let bad_mismatch = Transaction::builder(buf1)
+        .target_view(view2)
+        .replace(0, 0, "NOPE_")
+        .build();
+    assert!(matches!(
+        ws.apply_transaction(bad_mismatch),
+        Err(slimvim_core::CoreError::ViewBufferMismatch { .. })
+    ));
+    assert_eq!(ws.buffer(buf1).map(Buffer::text).as_deref(), Some("alpha"));
+    assert_eq!(ws.buffer(buf1).map(Buffer::revision), rev_before);
+    assert!(!ws.buffer(buf1).is_some_and(|b| b.undo_tree().can_undo()));
+}
+
+#[test]
+fn edit_delta_maps_adjacent_spans_correctly_with_left_and_right_bias() {
+    use slimvim_core::EditDelta;
+
+    // Adjacent replacement [0..3] -> "XX" (len 2) followed by pure insertion [3..3] -> "YY" (len 2)
+    let delta = EditDelta::from_sorted_changes(
+        BufferRevision(0),
+        BufferRevision(1),
+        &[
+            TextChange::new(0, 3, "XX"),
+            TextChange::new(3, 3, "YY"),
+        ],
+    );
+    assert_eq!(delta.map_byte(3, MappingBias::Left), 2);
+    assert_eq!(delta.map_byte(3, MappingBias::Right), 4);
+
+    // Adjacent pure insertions at byte 3: "AA" then "BB"
+    let adj_inserts = EditDelta::from_sorted_changes(
+        BufferRevision(1),
+        BufferRevision(2),
+        &[
+            TextChange::new(3, 3, "AA"),
+            TextChange::new(3, 3, "BB"),
+        ],
+    );
+    assert_eq!(adj_inserts.map_byte(3, MappingBias::Left), 3);
+    assert_eq!(adj_inserts.map_byte(3, MappingBias::Right), 7);
+
+    // Adjacent replacement [0..3] -> "XX" followed by replacement [3..5] -> "ZZZ"
+    let adj_replacements = EditDelta::from_sorted_changes(
+        BufferRevision(2),
+        BufferRevision(3),
+        &[
+            TextChange::new(0, 3, "XX"),
+            TextChange::new(3, 5, "ZZZ"),
+        ],
+    );
+    assert_eq!(adj_replacements.map_byte(3, MappingBias::Left), 2);
+    assert_eq!(adj_replacements.map_byte(3, MappingBias::Right), 5);
+}
+
+#[test]
+fn syntax_engine_supports_step_limited_parse_fallback_resume_and_viewport_highlights() {
+    let mut large_rust = String::new();
+    for i in 0..300 {
+        large_rust.push_str(&format!(
+            "pub fn f_{i}(x: i32) -> i32 {{ let val = x + {i}; val }}\n"
+        ));
+    }
+
+    let uri = Uri::file("/repo/big.rs").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut buf = Buffer::new(BufferId(1), uri, &large_rust)
+        .with_language(Some(SyntaxLanguage::Rust))
+        .unwrap_or_else(|e| panic!("with_language: {e}"));
+
+    assert!(buf.syntax().map(|s| s.is_parse_complete()).unwrap_or(false));
+
+    // Insert header with step limit = 1 -> cancels mid-parse, keeps shifted fallback tree
+    let header = "// top\n";
+    let tx = Transaction::builder(BufferId(1))
+        .replace(0, 0, header)
+        .syntax_step_limit(Some(1))
+        .build();
+    let receipt = buf
+        .apply_transaction(&tx)
+        .unwrap_or_else(|e| panic!("tx: {e}"));
+    let report = receipt
+        .syntax_report
+        .unwrap_or_else(|| panic!("expected syntax report"));
+    assert!(report.canceled);
+    assert!(report.has_tree);
+
+    let syn = buf.syntax().unwrap_or_else(|| panic!("syntax"));
+    assert!(!syn.is_parse_complete());
+    assert_eq!(syn.tree_start_byte(), Some(header.len()));
+
+    // Resume to completion during idle time
+    let resumed = buf
+        .resume_syntax_parse(None)
+        .unwrap_or_else(|e| panic!("resume: {e}"))
+        .unwrap_or_else(|| panic!("report"));
+    assert!(resumed.completed);
+    assert_eq!(buf.syntax().and_then(|s| s.tree_start_byte()), Some(0));
+
+    // Viewport-bounded highlight query only spans requested lines
+    let spans = buf
+        .highlight_viewport(0, 3)
+        .unwrap_or_else(|e| panic!("highlight: {e}"));
+    assert!(!spans.is_empty());
+    let line3_byte = buf.rope().line_to_byte(3);
+    assert!(spans.iter().all(|s| s.start_byte < line3_byte));
+}
+
+#[test]
+fn edit_intents_and_property_fuzz_invariants_hold() {
+    let chord = EditIntent::KeyChord(KeyChord {
+        key: KeyCode::Char('s'),
+        modifiers: KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::default()
+        },
+    });
+    let text_intent = EditIntent::Text(TextIntent::Delete {
+        range: None,
+        direction: DeleteDirection::Backward,
+    });
+    let cmd = EditIntent::Command {
+        name: "write".to_owned(),
+        args: vec![],
+    };
+    assert_ne!(chord, text_intent);
+    assert_ne!(text_intent, cmd);
+
+    // Deterministic property test: random edits + undo/redo preserve rope == reference String and valid UTF-8/UTF-16 offsets
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    let samples = ["", "a", "é", "中", "🦀", "\n", "xyz"];
+    let uri = Uri::mem("fuzz").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut buf = Buffer::new(BufferId(1), uri, "initial 🦀 text\nline two\n");
+    let mut reference = buf.text();
+
+    for step in 0..200u32 {
+        let choice = next_u64() % 10;
+        if choice < 2 && buf.undo_tree().can_undo() {
+            buf.undo(None).unwrap_or_else(|e| panic!("undo at {step}: {e}"));
+            reference = buf.text();
+            continue;
+        }
+        if choice == 2 && buf.undo_tree().can_redo() {
+            buf.redo(None).unwrap_or_else(|e| panic!("redo at {step}: {e}"));
+            reference = buf.text();
+            continue;
+        }
+
+        let len = reference.len();
+        let a = if len == 0 { 0 } else { (next_u64() as usize) % (len + 1) };
+        let b = if len == 0 { 0 } else { (next_u64() as usize) % (len + 1) };
+        let raw_start = a.min(b);
+        let raw_end = a.max(b);
+        let start = buf.clamp_byte_to_char_boundary(raw_start);
+        let end = buf.clamp_byte_to_char_boundary(raw_end).max(start);
+        let piece_idx = (next_u64() as usize) % samples.len();
+        let insert = samples.get(piece_idx).copied().unwrap_or("");
+
+        reference.replace_range(start..end, insert);
+        let tx = Transaction::builder(BufferId(1))
+            .changes(vec![TextChange {
+                start_byte: start,
+                old_end_byte: end,
+                inserted_text: insert.to_owned(),
+            }])
+            .build();
+        buf.apply_transaction(&tx)
+            .unwrap_or_else(|e| panic!("apply at {step}: {e}"));
+        assert_eq!(buf.text(), reference);
+
+        // Check UTF-16 roundtrip on a clamped offset
+        let probe = buf.clamp_byte_to_char_boundary((next_u64() as usize) % (reference.len() + 1));
+        let u16_off = buf.utf8_byte_to_utf16(probe);
+        assert_eq!(buf.utf16_to_utf8_byte(u16_off), probe);
+    }
+}

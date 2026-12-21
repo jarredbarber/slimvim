@@ -212,17 +212,29 @@ impl SyntaxSession {
         self.run_parse(source, None, max_progress_steps)
     }
 
+    pub fn apply_edit(&mut self, edit: &InputEdit) {
+        if let Some(prev) = self.tree.as_mut() {
+            prev.edit(edit);
+        }
+    }
+
+    pub fn reparse_incremental(
+        &mut self,
+        new_source: &str,
+        max_progress_steps: Option<usize>,
+    ) -> Result<ParseReport, SyntaxError> {
+        let prev_clone = self.tree.clone();
+        self.run_parse(new_source, prev_clone.as_ref(), max_progress_steps)
+    }
+
     pub fn edit_and_reparse(
         &mut self,
         edit: &InputEdit,
         new_source: &str,
         max_progress_steps: Option<usize>,
     ) -> Result<ParseReport, SyntaxError> {
-        if let Some(prev) = self.tree.as_mut() {
-            prev.edit(edit);
-        }
-        let prev_clone = self.tree.clone();
-        self.run_parse(new_source, prev_clone.as_ref(), max_progress_steps)
+        self.apply_edit(edit);
+        self.reparse_incremental(new_source, max_progress_steps)
     }
 
     fn run_parse(
