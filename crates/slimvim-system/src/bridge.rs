@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use slimvim_protocol::{
@@ -11,6 +12,50 @@ use crate::provider::{SystemError, SystemProvider, WriteCasResult};
 
 const BRIDGE_CHANNEL_CAP: usize = 512;
 
+struct ActiveBridgeTask {
+    token: u64,
+    abort_handle: tokio::task::AbortHandle,
+}
+
+struct OwnedBridgeTaskCleanupGuard {
+    active_tasks: Arc<Mutex<HashMap<RequestId, ActiveBridgeTask>>>,
+    req_id: RequestId,
+    token: u64,
+}
+
+impl Drop for OwnedBridgeTaskCleanupGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .get(&self.req_id)
+            .is_some_and(|entry| entry.token == self.token)
+        {
+            guard.remove(&self.req_id);
+        }
+    }
+}
+
+struct StreamMapCleanupGuard<'a> {
+    active_streams: &'a Mutex<HashMap<RequestId, RequestId>>,
+    req_id: RequestId,
+    provider_id: RequestId,
+}
+
+impl Drop for StreamMapCleanupGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.get(&self.req_id) == Some(&self.provider_id) {
+            guard.remove(&self.req_id);
+        }
+    }
+}
+
 /// Bridges `HostBootstrap::drain_system_requests` / `handle_system_response` envelopes
 /// to any `Arc<dyn SystemProvider>` implementation.
 pub struct SystemBridge {
@@ -18,7 +63,8 @@ pub struct SystemBridge {
     outbound_tx: mpsc::Sender<SystemResponseEnvelope>,
     outbound_rx: mpsc::Receiver<SystemResponseEnvelope>,
     active_streams: Arc<Mutex<HashMap<RequestId, RequestId>>>,
-    active_tasks: Arc<Mutex<HashMap<RequestId, tokio::task::AbortHandle>>>,
+    active_tasks: Arc<Mutex<HashMap<RequestId, ActiveBridgeTask>>>,
+    next_task_token: AtomicU64,
     event_forwarder: tokio::task::AbortHandle,
 }
 
@@ -51,6 +97,7 @@ impl SystemBridge {
             outbound_rx,
             active_streams: Arc::new(Mutex::new(HashMap::new())),
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            next_task_token: AtomicU64::new(1),
             event_forwarder,
         }
     }
@@ -62,27 +109,39 @@ impl SystemBridge {
         let active_tasks = Arc::clone(&self.active_tasks);
         let host_id = envelope.id.clone();
         let task_key = host_id.clone();
+        let token = self.next_task_token.fetch_add(1, Ordering::Relaxed);
 
-        let join_handle = tokio::spawn(async move {
-            dispatch_envelope_inner(
-                provider.as_ref(),
-                envelope,
-                &active_streams,
-                &outbound_tx,
-            )
-            .await;
-            let mut guard = active_tasks
+        let prev = {
+            let mut guard = self
+                .active_tasks
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.remove(&task_key);
-        });
 
-        let mut guard = self
-            .active_tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(prev) = guard.insert(host_id, join_handle.abort_handle()) {
-            prev.abort();
+            let join_handle = tokio::spawn(async move {
+                let _cleanup = OwnedBridgeTaskCleanupGuard {
+                    active_tasks,
+                    req_id: task_key,
+                    token,
+                };
+                dispatch_envelope_inner(
+                    provider.as_ref(),
+                    envelope,
+                    &active_streams,
+                    &outbound_tx,
+                )
+                .await;
+            });
+
+            guard.insert(
+                host_id,
+                ActiveBridgeTask {
+                    token,
+                    abort_handle: join_handle.abort_handle(),
+                },
+            )
+        };
+        if let Some(prev) = prev {
+            prev.abort_handle.abort();
         }
     }
 
@@ -103,6 +162,14 @@ impl SystemBridge {
     pub async fn recv_response(&mut self) -> Option<SystemResponseEnvelope> {
         self.outbound_rx.recv().await
     }
+
+    #[must_use]
+    pub fn active_task_count(&self) -> usize {
+        self.active_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
 }
 
 impl Drop for SystemBridge {
@@ -112,8 +179,8 @@ impl Drop for SystemBridge {
             .active_tasks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (_, handle) in guard.drain() {
-            handle.abort();
+        for (_, task) in guard.drain() {
+            task.abort_handle.abort();
         }
     }
 }
@@ -207,12 +274,18 @@ async fn forward_stream(
             return;
         }
     };
+    let provider_id = stream.request_id().clone();
     {
         let mut guard = active_streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(req_id.clone(), stream.request_id().clone());
+        guard.insert(req_id.clone(), provider_id.clone());
     }
+    let _stream_cleanup = StreamMapCleanupGuard {
+        active_streams,
+        req_id: req_id.clone(),
+        provider_id,
+    };
     while let Some(item) = stream.recv().await {
         match item {
             Ok(resp) => {
@@ -236,10 +309,6 @@ async fn forward_stream(
             }
         }
     }
-    let mut guard = active_streams
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.remove(&req_id);
 }
 
 async fn dispatch_unary(

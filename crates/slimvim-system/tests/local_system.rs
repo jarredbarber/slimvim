@@ -404,19 +404,43 @@ async fn local_system_lsp_stdio_streams_and_reaps_on_cancel_and_drop() {
         .await
         .unwrap_or_else(|e| panic!("lsp_stream_chunk: {e}"));
 
-    let out_chunk = recv_matching_event(&mut events, Duration::from_secs(5), |ev| match ev {
-        SystemEvent::LspStreamChunk(c) if c.stream_id == 7 && !c.is_stderr => Some(c.payload.clone()),
-        _ => None,
-    })
-    .await;
-    assert_eq!(out_chunk.as_deref(), Some("OUT:hello 🦀\n"));
-
-    let err_chunk = recv_matching_event(&mut events, Duration::from_secs(5), |ev| match ev {
-        SystemEvent::LspStreamChunk(c) if c.stream_id == 7 && c.is_stderr => Some(c.payload.clone()),
-        _ => None,
-    })
-    .await;
-    assert_eq!(err_chunk.as_deref(), Some("ERR:hello 🦀\n"));
+    let expected_out = "OUT:hello 🦀\n";
+    let expected_err = "ERR:hello 🦀\n";
+    let mut out_buf = String::new();
+    let mut err_buf = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while out_buf != expected_out || err_buf != expected_err {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for stdout/stderr chunks: out={out_buf:?}, err={err_buf:?}"
+        );
+        match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Ok(SystemEvent::LspStreamChunk(c))) if c.stream_id == 7 => {
+                if c.is_stderr {
+                    err_buf.push_str(&c.payload);
+                } else {
+                    out_buf.push_str(&c.payload);
+                }
+                assert!(
+                    expected_out.starts_with(&out_buf),
+                    "unexpected stdout chunk: {out_buf:?}"
+                );
+                assert!(
+                    expected_err.starts_with(&err_buf),
+                    "unexpected stderr chunk: {err_buf:?}"
+                );
+            }
+            Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => {
+                panic!(
+                    "failed waiting for stdout/stderr chunks: out={out_buf:?}, err={err_buf:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(out_buf, expected_out);
+    assert_eq!(err_buf, expected_err);
 
     local
         .lsp_stream_chunk(LspStreamChunk {
@@ -569,6 +593,84 @@ async fn local_system_get_config_loads_toml_json_defaults_and_rejects_malformed(
         .err()
         .unwrap_or_else(|| panic!("expected invalid config error"));
     assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_system_fast_exiting_lsp_and_exec_tasks_leave_no_stale_entries() {
+    let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let local = LocalSystem::new(dir.path(), 1024 * 1024)
+        .unwrap_or_else(|e| panic!("LocalSystem: {e}"));
+    let mut events = local.subscribe_events();
+
+    // 1. Fast-exiting exec tasks (including immediate validation failure without OS spawn)
+    for _ in 0..200 {
+        let stream = local
+            .exec(String::new(), Vec::new(), None)
+            .await
+            .unwrap_or_else(|e| panic!("exec invalid: {e}"));
+        let res = stream.collect_exec().await;
+        assert!(res.is_err(), "empty command should fail");
+    }
+    for _ in 0..20 {
+        let stream = local
+            .exec("sh".to_owned(), vec!["-c".to_owned(), "exit 0".to_owned()], None)
+            .await
+            .unwrap_or_else(|e| panic!("exec exit 0: {e}"));
+        let res = stream
+            .collect_exec()
+            .await
+            .unwrap_or_else(|e| panic!("collect exec: {e}"));
+        assert_eq!(res.exit_code, Some(0));
+    }
+
+    // Allow spawned task futures to finish their final cleanup step.
+    for _ in 0..20 {
+        if local.active_task_count() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        local.active_task_count(),
+        0,
+        "fast-exiting exec tasks must not leak entries in active_tasks"
+    );
+
+    // 2. Fast-exiting LSP streams must clean up and allow immediate stream_id reuse
+    for _ in 0..20 {
+        let started_id = local
+            .lsp_stream_start(LspStreamStart {
+                stream_id: 42,
+                language_id: "rust".to_owned(),
+                command: "sh".to_owned(),
+                args: vec!["-c".to_owned(), "exit 0".to_owned()],
+                root_uri: None,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("lsp_stream_start fast exit: {e}"));
+        assert_eq!(started_id, 42);
+
+        let exit = recv_matching_event(&mut events, Duration::from_secs(5), |ev| match ev {
+            SystemEvent::LspStreamExit(exit) if exit.stream_id == 42 => Some(exit.clone()),
+            _ => None,
+        })
+        .await;
+        assert!(exit.is_some(), "expected LspStreamExit for stream 42");
+
+        for _ in 0..20 {
+            if local.lsp_manager().active_count() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            local.lsp_manager().active_count(),
+            0,
+            "fast-exiting LSP stream must not leak active_count"
+        );
+    }
 }
 
 #[tokio::test]

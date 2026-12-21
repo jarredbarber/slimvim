@@ -1,3 +1,81 @@
+use std::io;
+
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+pub(crate) const DEFAULT_STREAM_CHUNK_SIZE: usize = 8 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PipeRead {
+    /// Read `raw_bytes` from the stream; `text` is `Some` when complete UTF-8 scalar(s) decoded.
+    Data {
+        raw_bytes: usize,
+        text: Option<String>,
+    },
+    /// Stream reached EOF or errored; `tail` is `Some` if trailing bytes flushed lossily on EOF.
+    Closed { tail: Option<String> },
+}
+
+/// Incrementally reads and UTF-8 decodes an optional `AsyncRead` stream.
+pub(crate) struct Utf8Pipe<R, const BUF_SIZE: usize = DEFAULT_STREAM_CHUNK_SIZE> {
+    reader: Option<R>,
+    pending: Vec<u8>,
+    buf: [u8; BUF_SIZE],
+}
+
+impl<R, const BUF_SIZE: usize> Utf8Pipe<R, BUF_SIZE> {
+    pub(crate) fn new(reader: Option<R>) -> Self {
+        Self {
+            reader,
+            pending: Vec::new(),
+            buf: [0_u8; BUF_SIZE],
+        }
+    }
+
+    pub(crate) const fn is_open(&self) -> bool {
+        self.reader.is_some()
+    }
+}
+
+impl<R: AsyncRead + Unpin, const BUF_SIZE: usize> Utf8Pipe<R, BUF_SIZE> {
+    /// Reads the next chunk from the underlying stream, decoding incremental UTF-8.
+    ///
+    /// Cancel-safe for use inside `tokio::select!`: the only `.await` is `reader.read(...)`,
+    /// and internal state (`reader`, `pending`) is mutated only after `read` completes.
+    pub(crate) async fn next_chunk(&mut self) -> PipeRead {
+        match read_stream(&mut self.reader, &mut self.buf).await {
+            Ok(0) => {
+                self.reader = None;
+                let tail = flush_pending_lossy(&mut self.pending);
+                PipeRead::Closed {
+                    tail: (!tail.is_empty()).then_some(tail),
+                }
+            }
+            Ok(n) => {
+                let text = self
+                    .buf
+                    .get(..n)
+                    .map(|chunk| decode_utf8_chunk(&mut self.pending, chunk))
+                    .filter(|decoded| !decoded.is_empty());
+                PipeRead::Data { raw_bytes: n, text }
+            }
+            Err(_) => {
+                self.reader = None;
+                PipeRead::Closed { tail: None }
+            }
+        }
+    }
+}
+
+pub(crate) async fn read_stream<R: AsyncRead + Unpin>(
+    stream: &mut Option<R>,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    match stream.as_mut() {
+        Some(reader) => reader.read(buf).await,
+        None => Ok(0),
+    }
+}
+
 /// Incrementally decodes UTF-8 byte chunks, buffering incomplete trailing sequences across reads.
 pub(crate) fn decode_utf8_chunk(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
     pending.extend_from_slice(chunk);
@@ -60,5 +138,64 @@ mod tests {
         assert_eq!(decode_utf8_chunk(&mut pending, part1), "");
         assert_eq!(flush_pending_lossy(&mut pending), "\u{FFFD}");
         assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn utf8_pipe_decodes_split_chunks_and_flushes_on_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut pipe: Utf8Pipe<_> = Utf8Pipe::new(Some(reader));
+        assert!(pipe.is_open());
+
+        let crab = "🦀".as_bytes();
+        let part1 = crab.get(..2).unwrap_or(&[]);
+        let part2 = crab.get(2..).unwrap_or(&[]);
+
+        writer
+            .write_all(part1)
+            .await
+            .unwrap_or_else(|e| panic!("write part1: {e}"));
+        assert_eq!(
+            pipe.next_chunk().await,
+            PipeRead::Data {
+                raw_bytes: 2,
+                text: None
+            }
+        );
+
+        writer
+            .write_all(part2)
+            .await
+            .unwrap_or_else(|e| panic!("write part2: {e}"));
+        assert_eq!(
+            pipe.next_chunk().await,
+            PipeRead::Data {
+                raw_bytes: 2,
+                text: Some("🦀".to_owned())
+            }
+        );
+
+        // Incomplete trailing bytes flush lossily on EOF and mark pipe closed.
+        writer
+            .write_all(part1)
+            .await
+            .unwrap_or_else(|e| panic!("write trailing part1: {e}"));
+        assert_eq!(
+            pipe.next_chunk().await,
+            PipeRead::Data {
+                raw_bytes: 2,
+                text: None
+            }
+        );
+        drop(writer);
+
+        assert_eq!(
+            pipe.next_chunk().await,
+            PipeRead::Closed {
+                tail: Some("\u{FFFD}".to_owned())
+            }
+        );
+        assert!(!pipe.is_open());
     }
 }

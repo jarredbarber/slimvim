@@ -2,25 +2,26 @@ use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use slimvim_protocol::{
     ErrorCode, LspStreamCancel, LspStreamChunk, LspStreamExit, LspStreamStart, ProtocolError, Uri,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot, watch};
 
 use crate::file_service::FileServiceError;
 use crate::path_guard::resolve_candidate_within_canon_root;
 use crate::provider::{SystemError, SystemEvent};
-use crate::utf8_stream::{decode_utf8_chunk, flush_pending_lossy};
+use crate::utf8_stream::{PipeRead, Utf8Pipe};
 
-const READ_CHUNK_SIZE: usize = 8 * 1024;
 const CANCEL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct ActiveLspStream {
+    token: u64,
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
     cancel_tx: watch::Sender<bool>,
     done_rx: watch::Receiver<bool>,
@@ -35,12 +36,34 @@ impl Drop for DoneGuard {
     }
 }
 
+struct StreamCleanupGuard {
+    streams: Arc<Mutex<HashMap<u64, ActiveLspStream>>>,
+    stream_id: u64,
+    token: u64,
+}
+
+impl Drop for StreamCleanupGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .get(&self.stream_id)
+            .is_some_and(|entry| entry.token == self.token)
+        {
+            guard.remove(&self.stream_id);
+        }
+    }
+}
+
 /// Manages local language-server stdio subprocesses within a canonical workspace root.
 #[derive(Clone)]
 pub struct LspStreamManager {
     canon_root: std::path::PathBuf,
     events_tx: broadcast::Sender<SystemEvent>,
     streams: Arc<Mutex<HashMap<u64, ActiveLspStream>>>,
+    next_token: Arc<AtomicU64>,
 }
 
 impl LspStreamManager {
@@ -50,6 +73,7 @@ impl LspStreamManager {
             canon_root,
             events_tx,
             streams: Arc::new(Mutex::new(HashMap::new())),
+            next_token: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -129,11 +153,29 @@ impl LspStreamManager {
         let (ready_tx, ready_rx) = oneshot::channel::<()>();
 
         let stream_id = req.stream_id;
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let events_tx = self.events_tx.clone();
         let streams_ref = Arc::clone(&self.streams);
 
+        let mut guard = self
+            .streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.contains_key(&stream_id) {
+            return Err(SystemError::from_protocol(ProtocolError {
+                code: ErrorCode::InvalidRequest,
+                message: format!("LSP stream {stream_id} is already active"),
+                retryable: false,
+            }));
+        }
+
         let join_handle = tokio::spawn(async move {
             let _done = DoneGuard(done_tx);
+            let _cleanup = StreamCleanupGuard {
+                streams: streams_ref,
+                stream_id,
+                token,
+            };
             let _ = ready_rx.await;
             run_lsp_stdio_loop(
                 stream_id,
@@ -144,35 +186,19 @@ impl LspStreamManager {
                 cancel_rx,
             )
             .await;
-            let mut guard = streams_ref
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.remove(&stream_id);
         });
-
-        let mut guard = self
-            .streams
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.contains_key(&stream_id) {
-            let _ = cancel_tx.send(true);
-            join_handle.abort();
-            return Err(SystemError::from_protocol(ProtocolError {
-                code: ErrorCode::InvalidRequest,
-                message: format!("LSP stream {stream_id} is already active"),
-                retryable: false,
-            }));
-        }
 
         guard.insert(
             stream_id,
             ActiveLspStream {
+                token,
                 stdin,
                 cancel_tx,
                 done_rx,
                 abort_handle: join_handle.abort_handle(),
             },
         );
+        drop(guard);
 
         Ok((stream_id, ready_tx))
     }
@@ -331,83 +357,27 @@ fn resolve_lsp_cwd(
 async fn run_lsp_stdio_loop(
     stream_id: u64,
     mut child: tokio::process::Child,
-    mut stdout_opt: Option<tokio::process::ChildStdout>,
-    mut stderr_opt: Option<tokio::process::ChildStderr>,
+    stdout_opt: Option<tokio::process::ChildStdout>,
+    stderr_opt: Option<tokio::process::ChildStderr>,
     events_tx: broadcast::Sender<SystemEvent>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    let mut stdout_pending = Vec::new();
-    let mut stderr_pending = Vec::new();
-    let mut stdout_buf = [0_u8; READ_CHUNK_SIZE];
-    let mut stderr_buf = [0_u8; READ_CHUNK_SIZE];
+    let mut stdout: Utf8Pipe<_> = Utf8Pipe::new(stdout_opt);
+    let mut stderr: Utf8Pipe<_> = Utf8Pipe::new(stderr_opt);
     let mut canceled = *cancel_rx.borrow();
 
-    while !canceled && (stdout_opt.is_some() || stderr_opt.is_some()) {
+    while !canceled && (stdout.is_open() || stderr.is_open()) {
         tokio::select! {
             changed = cancel_rx.changed() => {
                 if changed.is_err() || *cancel_rx.borrow() {
                     canceled = true;
                 }
             }
-            res = read_stream(&mut stdout_opt, &mut stdout_buf), if stdout_opt.is_some() => {
-                match res {
-                    Ok(0) => {
-                        stdout_opt = None;
-                        let tail = flush_pending_lossy(&mut stdout_pending);
-                        if !tail.is_empty() {
-                            let _ = events_tx.send(SystemEvent::LspStreamChunk(LspStreamChunk {
-                                stream_id,
-                                payload: tail,
-                                is_stderr: false,
-                            }));
-                        }
-                    }
-                    Ok(n) => {
-                        if let Some(chunk) = stdout_buf.get(..n) {
-                            let payload = decode_utf8_chunk(&mut stdout_pending, chunk);
-                            if !payload.is_empty() {
-                                let _ = events_tx.send(SystemEvent::LspStreamChunk(LspStreamChunk {
-                                    stream_id,
-                                    payload,
-                                    is_stderr: false,
-                                }));
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        stdout_opt = None;
-                    }
-                }
+            read = stdout.next_chunk(), if stdout.is_open() => {
+                emit_lsp_pipe_read(&events_tx, stream_id, false, read);
             }
-            res = read_stream(&mut stderr_opt, &mut stderr_buf), if stderr_opt.is_some() => {
-                match res {
-                    Ok(0) => {
-                        stderr_opt = None;
-                        let tail = flush_pending_lossy(&mut stderr_pending);
-                        if !tail.is_empty() {
-                            let _ = events_tx.send(SystemEvent::LspStreamChunk(LspStreamChunk {
-                                stream_id,
-                                payload: tail,
-                                is_stderr: true,
-                            }));
-                        }
-                    }
-                    Ok(n) => {
-                        if let Some(chunk) = stderr_buf.get(..n) {
-                            let payload = decode_utf8_chunk(&mut stderr_pending, chunk);
-                            if !payload.is_empty() {
-                                let _ = events_tx.send(SystemEvent::LspStreamChunk(LspStreamChunk {
-                                    stream_id,
-                                    payload,
-                                    is_stderr: true,
-                                }));
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        stderr_opt = None;
-                    }
-                }
+            read = stderr.next_chunk(), if stderr.is_open() => {
+                emit_lsp_pipe_read(&events_tx, stream_id, true, read);
             }
         }
     }
@@ -442,12 +412,22 @@ async fn run_lsp_stdio_loop(
     }));
 }
 
-async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
-    stream: &mut Option<R>,
-    buf: &mut [u8],
-) -> io::Result<usize> {
-    match stream.as_mut() {
-        Some(reader) => reader.read(buf).await,
-        None => Ok(0),
-    }
+fn emit_lsp_pipe_read(
+    events_tx: &broadcast::Sender<SystemEvent>,
+    stream_id: u64,
+    is_stderr: bool,
+    read: PipeRead,
+) {
+    let payload = match read {
+        PipeRead::Data {
+            text: Some(text), ..
+        }
+        | PipeRead::Closed { tail: Some(text) } => text,
+        PipeRead::Data { text: None, .. } | PipeRead::Closed { tail: None } => return,
+    };
+    let _ = events_tx.send(SystemEvent::LspStreamChunk(LspStreamChunk {
+        stream_id,
+        payload,
+        is_stderr,
+    }));
 }
