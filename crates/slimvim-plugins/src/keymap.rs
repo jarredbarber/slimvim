@@ -1,23 +1,10 @@
 use crate::host::FocusTarget;
 use serde::{Deserialize, Serialize};
+use slimvim_config::{ParsedKey, parse_key_sequence_tokens};
 use slimvim_core::{KeyChord, KeyCode, KeyModifiers};
 use std::collections::VecDeque;
-use thiserror::Error;
 
-/// Errors produced when parsing declarative keymap sequences.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum KeymapError {
-    #[error("key sequence cannot be empty")]
-    EmptySequence,
-    #[error("unclosed '<...>' key token in '{0}'")]
-    UnclosedBracket(String),
-    #[error("empty key token in '{0}'")]
-    EmptyKeyToken(String),
-    #[error("unknown key name '{0}'")]
-    UnknownKey(String),
-    #[error("unknown key modifier '{0}'")]
-    UnknownModifier(String),
-}
+pub use slimvim_config::KeymapError;
 
 /// Normalize a `KeyChord` so shifted printable characters from browser/native
 /// events match declarative keymap strings like `"G"` or `"?"`.
@@ -39,109 +26,36 @@ pub fn normalize_key_chord(mut chord: KeyChord) -> KeyChord {
 /// Parse a declarative key sequence (e.g., `"g g"`, `"jk"`, `"<Space> f f"`, `"<C-w> v"`, `"<Esc>"`).
 pub fn parse_key_sequence(sequence: &str) -> Result<Vec<KeyChord>, KeymapError> {
     let mut chords = Vec::new();
-    let mut rest = sequence.trim();
-
-    while !rest.is_empty() {
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            break;
-        }
-        if let Some(after_open) = rest.strip_prefix('<') {
-            let Some((inner, after_close)) = after_open.split_once('>') else {
-                return Err(KeymapError::UnclosedBracket(sequence.to_owned()));
-            };
-            chords.push(parse_bracket_chord(inner, sequence)?);
-            rest = after_close;
-        } else {
-            let Some(ch) = rest.chars().next() else {
-                break;
-            };
-            chords.push(normalize_key_chord(KeyChord {
-                key: KeyCode::Char(ch),
-                modifiers: KeyModifiers::default(),
-            }));
-            rest = rest.get(ch.len_utf8()..).unwrap_or("");
-        }
-    }
-
-    if chords.is_empty() {
-        return Err(KeymapError::EmptySequence);
-    }
-    Ok(chords)
-}
-
-fn parse_bracket_chord(inner: &str, full_seq: &str) -> Result<KeyChord, KeymapError> {
-    if inner.is_empty() {
-        return Err(KeymapError::EmptyKeyToken(full_seq.to_owned()));
-    }
-    if inner.eq_ignore_ascii_case("lt") {
-        return Ok(normalize_key_chord(KeyChord {
-            key: KeyCode::Char('<'),
-            modifiers: KeyModifiers::default(),
-        }));
-    }
-
-    let mut modifiers = KeyModifiers::default();
-    let mut remaining = inner;
-
-    while remaining.len() > 1 {
-        let Some((prefix, tail)) = remaining.split_once('-') else {
-            break;
+    parse_key_sequence_tokens(sequence, |key, mods| {
+        let key_code = match key {
+            ParsedKey::Char(ch) => KeyCode::Char(ch),
+            ParsedKey::Enter => KeyCode::Enter,
+            ParsedKey::Tab => KeyCode::Tab,
+            ParsedKey::Backspace => KeyCode::Backspace,
+            ParsedKey::Delete => KeyCode::Delete,
+            ParsedKey::Escape => KeyCode::Escape,
+            ParsedKey::Up => KeyCode::Up,
+            ParsedKey::Down => KeyCode::Down,
+            ParsedKey::Left => KeyCode::Left,
+            ParsedKey::Right => KeyCode::Right,
+            ParsedKey::Home => KeyCode::Home,
+            ParsedKey::End => KeyCode::End,
+            ParsedKey::PageUp => KeyCode::PageUp,
+            ParsedKey::PageDown => KeyCode::PageDown,
+            ParsedKey::F(n) => KeyCode::F(n),
         };
-        if prefix.is_empty() {
-            return Err(KeymapError::UnknownModifier(prefix.to_owned()));
-        }
-        match prefix.to_ascii_lowercase().as_str() {
-            "c" | "ctrl" | "control" => modifiers.ctrl = true,
-            "a" | "alt" => modifiers.alt = true,
-            "s" | "shift" => modifiers.shift = true,
-            "m" | "meta" | "d" | "super" | "cmd" => modifiers.meta = true,
-            _ => return Err(KeymapError::UnknownModifier(prefix.to_owned())),
-        }
-        remaining = tail;
-    }
-
-    if remaining.is_empty() {
-        return Err(KeymapError::EmptyKeyToken(full_seq.to_owned()));
-    }
-
-    let key = parse_key_name(remaining)?;
-    Ok(normalize_key_chord(KeyChord { key, modifiers }))
-}
-
-fn parse_key_name(token: &str) -> Result<KeyCode, KeymapError> {
-    let mut chars = token.chars();
-    if let (Some(ch), None) = (chars.next(), chars.next()) {
-        return Ok(KeyCode::Char(ch));
-    }
-
-    let lower = token.to_ascii_lowercase();
-    match lower.as_str() {
-        "esc" | "escape" => Ok(KeyCode::Escape),
-        "cr" | "enter" | "return" => Ok(KeyCode::Enter),
-        "tab" => Ok(KeyCode::Tab),
-        "bs" | "backspace" => Ok(KeyCode::Backspace),
-        "del" | "delete" => Ok(KeyCode::Delete),
-        "space" | "spc" => Ok(KeyCode::Char(' ')),
-        "up" => Ok(KeyCode::Up),
-        "down" => Ok(KeyCode::Down),
-        "left" => Ok(KeyCode::Left),
-        "right" => Ok(KeyCode::Right),
-        "home" => Ok(KeyCode::Home),
-        "end" => Ok(KeyCode::End),
-        "pageup" | "pgup" => Ok(KeyCode::PageUp),
-        "pagedown" | "pgdn" => Ok(KeyCode::PageDown),
-        "lt" => Ok(KeyCode::Char('<')),
-        _ => {
-            if let Some(num_str) = lower.strip_prefix('f')
-                && let Ok(n) = num_str.parse::<u8>()
-                && (1..=24).contains(&n)
-            {
-                return Ok(KeyCode::F(n));
-            }
-            Err(KeymapError::UnknownKey(token.to_owned()))
-        }
-    }
+        let modifiers = KeyModifiers {
+            ctrl: mods.ctrl,
+            alt: mods.alt,
+            shift: mods.shift,
+            meta: mods.meta,
+        };
+        chords.push(normalize_key_chord(KeyChord {
+            key: key_code,
+            modifiers,
+        }));
+    })?;
+    Ok(chords)
 }
 
 /// Precedence tier for a keymap binding.

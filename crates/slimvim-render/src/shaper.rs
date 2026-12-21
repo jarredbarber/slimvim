@@ -1,4 +1,5 @@
 use rustybuzz::UnicodeBuffer;
+use slimvim_protocol::RgbaColor;
 
 use crate::atlas::{FONT_PRIMARY, GlyphAtlas};
 use crate::primitives::{UnderlineStyle, is_box_or_block};
@@ -10,7 +11,7 @@ pub struct ShapedPlacement {
     pub col: usize,
     pub x_px: f32,
     pub y_offset_px: f32,
-    pub fg: u32,
+    pub fg: RgbaColor,
     pub bold: bool,
     pub italic: bool,
 }
@@ -18,9 +19,9 @@ pub struct ShapedPlacement {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderCell {
     pub text: String,
-    pub fg: u32,
-    pub bg: u32,
-    pub sp: u32,
+    pub fg: RgbaColor,
+    pub bg: RgbaColor,
+    pub sp: RgbaColor,
     pub bold: bool,
     pub italic: bool,
     pub underline: UnderlineStyle,
@@ -29,7 +30,7 @@ pub struct RenderCell {
 
 impl RenderCell {
     #[must_use]
-    pub fn blank(fg: u32, bg: u32) -> Self {
+    pub fn blank(fg: RgbaColor, bg: RgbaColor) -> Self {
         Self {
             text: " ".to_owned(),
             fg,
@@ -222,7 +223,7 @@ fn shape_run_into(
     run_text: &str,
     byte_to_col: &[(usize, usize)],
     cw: f32,
-    fg: u32,
+    fg: RgbaColor,
     bold: bool,
     italic: bool,
     scratch_buf: &mut Option<UnicodeBuffer>,
@@ -270,7 +271,7 @@ fn shape_run_rustybuzz(
     run_text: &str,
     byte_to_col: &[(usize, usize)],
     cw: f32,
-    fg: u32,
+    fg: RgbaColor,
     bold: bool,
     italic: bool,
     scratch_buf: &mut Option<UnicodeBuffer>,
@@ -339,7 +340,7 @@ pub fn shape_run_rustybuzz_for_test(
     run_text: &str,
     byte_to_col: &[(usize, usize)],
     cw: f32,
-    fg: u32,
+    fg: RgbaColor,
     bold: bool,
     italic: bool,
     scratch_buf: &mut Option<UnicodeBuffer>,

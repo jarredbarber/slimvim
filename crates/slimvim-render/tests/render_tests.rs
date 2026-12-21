@@ -4,13 +4,12 @@ use std::fs;
 use std::path::PathBuf;
 
 use slimvim_core::{Buffer, BufferId, Selection, SelectionSet, Transaction, Workspace};
-use slimvim_protocol::{ThemeTokens, Uri};
+use slimvim_protocol::{RgbaColor, ThemeTokens, Uri};
 use slimvim_render::atlas::{
     FONT_NERD_SYMBOLS, FONT_PRIMARY, GlyphAtlas, GlyphKey, MIN_DPR, clamp_dpr,
 };
 use slimvim_render::frame::{
     GLYPH_STRIDE_FLOATS, QUAD_STRIDE_FLOATS, RenderFrame, cursor_line_and_display_col,
-    parse_hex_rgb, rgb_to_rgba_f32,
 };
 use slimvim_render::primitives::{
     PRIMITIVE_STRIDE_FLOATS, PrimitiveMetrics, UnderlineStyle, emit_box_or_block,
@@ -124,11 +123,13 @@ fn glyph_atlas_metrics_dpr_fallback_and_dirty_tracking() {
 }
 
 fn plain_cell(ch: char) -> RenderCell {
+    let white = RgbaColor::rgb(0xFF, 0xFF, 0xFF);
+    let black = RgbaColor::rgb(0x00, 0x00, 0x00);
     RenderCell {
         text: ch.to_string(),
-        fg: 0xFFFFFF,
-        bg: 0x000000,
-        sp: 0xFFFFFF,
+        fg: white,
+        bg: black,
+        sp: white,
         bold: false,
         italic: false,
         underline: UnderlineStyle::None,
@@ -167,7 +168,7 @@ fn shaper_ascii_fast_path_matches_rustybuzz_and_splits_ligatures_at_cursor() {
                 part,
                 &byte_to_col,
                 cw,
-                0xFFFFFF,
+                RgbaColor::rgb(0xFF, 0xFF, 0xFF),
                 false,
                 false,
                 &mut scratch,
@@ -246,8 +247,11 @@ fn render_frame_packs_workspace_buffer_selections_and_theme_into_gpu_buffers() {
     let primary = load_primary_font();
     let mut atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
     let theme = ThemeTokens::default();
-    assert_eq!(parse_hex_rgb(&theme.background), Some(0x16181d));
-    assert_eq!(rgb_to_rgba_f32(0x16181d)[3], 1.0);
+    assert_eq!(
+        RgbaColor::parse_hex(&theme.background),
+        Ok(RgbaColor::rgb(0x16, 0x18, 0x1d))
+    );
+    assert_eq!(RgbaColor::rgb(0x16, 0x18, 0x1d).to_f32_array()[3], 1.0);
 
     let mut ws = Workspace::new();
     let uri = Uri::parse("file:///tmp/demo.txt").unwrap();
@@ -402,10 +406,12 @@ fn render_frame_emits_single_gutter_bg_quad_without_per_cell_overdraw() {
     frame.rebuild(&ws, &theme, &mut atlas, 800, 600);
     assert!(frame.gutter_cols > 0);
 
-    let gutter_rgba = rgb_to_rgba_f32(0x22252e);
+    let gutter_rgba = RgbaColor::rgb(0x22, 0x25, 0x2e).to_f32_array();
     let gutter_quads = frame
         .bg_instances
-        .chunks_exact(QUAD_STRIDE_FLOATS)
+        .as_chunks::<QUAD_STRIDE_FLOATS>()
+        .0
+        .iter()
         .filter(|q| q[4..8] == gutter_rgba)
         .count();
     assert_eq!(
@@ -422,10 +428,12 @@ fn render_frame_emits_single_gutter_bg_quad_without_per_cell_overdraw() {
         ..ThemeTokens::default()
     };
     frame.rebuild(&ws, &theme_same_gutter, &mut atlas, 800, 600);
-    let bg_rgba = rgb_to_rgba_f32(0x16181d);
+    let bg_rgba = RgbaColor::rgb(0x16, 0x18, 0x1d).to_f32_array();
     let bg_quads = frame
         .bg_instances
-        .chunks_exact(QUAD_STRIDE_FLOATS)
+        .as_chunks::<QUAD_STRIDE_FLOATS>()
+        .0
+        .iter()
         .filter(|q| q[4..8] == bg_rgba)
         .count();
     assert_eq!(
@@ -460,4 +468,52 @@ fn gutter_text_cols_and_display_col_handle_tabs_utf8_and_crlf() {
     assert_eq!(cursor_line_and_display_col(&buf, line1_start + 2), (1, 1));
     assert_eq!(cursor_line_and_display_col(&buf, line1_start + 6), (1, 2));
     assert_eq!(cursor_line_and_display_col(&buf, line1_start + 7), (1, 3));
+}
+
+#[test]
+fn render_frame_resolves_short_and_alpha_hex_theme_tokens() {
+    let primary = load_primary_font();
+    let mut atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+
+    // #RGB, #RGBA, #RRGGBB, and #RRGGBBAA must all resolve rather than falling back to dark defaults.
+    let theme = ThemeTokens {
+        background: "#fff".to_owned(),
+        foreground: "#1234".to_owned(),
+        selection: "#abc".to_owned(),
+        cursor: "#ff000080".to_owned(),
+        gutter_fg: "#456".to_owned(),
+        gutter_bg: "#2468".to_owned(),
+        line_highlight: "#eee".to_owned(),
+        status_bg: "#369c".to_owned(),
+        status_fg: "#112233".to_owned(),
+        ..ThemeTokens::default()
+    };
+
+    let mut ws = Workspace::new();
+    let uri = Uri::parse("file:///tmp/short_hex.txt").unwrap();
+    ws.open_buffer(uri, "abc", None, None).unwrap();
+
+    let mut frame = RenderFrame::default();
+    frame.rebuild(&ws, &theme, &mut atlas, 800, 600);
+
+    assert_eq!(frame.default_bg_rgba, [1.0, 1.0, 1.0, 1.0]);
+    assert!(
+        (frame.default_fg_rgba[0] - (0x11 as f32 / 255.0)).abs() < 1e-6
+            && (frame.default_fg_rgba[1] - (0x22 as f32 / 255.0)).abs() < 1e-6
+            && (frame.default_fg_rgba[2] - (0x33 as f32 / 255.0)).abs() < 1e-6
+            && (frame.default_fg_rgba[3] - (0x44 as f32 / 255.0)).abs() < 1e-6,
+        "unexpected default_fg_rgba: {:?}",
+        frame.default_fg_rgba
+    );
+
+    // Cursor overlay quad should carry #ff000080 (alpha = 0x80 / 255.0)
+    assert!(frame.overlay_instances.len() >= QUAD_STRIDE_FLOATS);
+    let cursor_rgba = &frame.overlay_instances[4..8];
+    assert!(
+        (cursor_rgba[0] - 1.0).abs() < 1e-6
+            && cursor_rgba[1].abs() < 1e-6
+            && cursor_rgba[2].abs() < 1e-6
+            && (cursor_rgba[3] - (0x80 as f32 / 255.0)).abs() < 1e-6,
+        "unexpected cursor overlay rgba: {cursor_rgba:?}"
+    );
 }

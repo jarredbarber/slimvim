@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-slimvim-plugins = { path = "../slimvim-plugins" }
+slimvim-config = { path = "../slimvim-config" }
 slimvim-protocol = { path = "../slimvim-protocol" }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
