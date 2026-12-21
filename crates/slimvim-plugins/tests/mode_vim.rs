@@ -1112,3 +1112,99 @@ fn ctrl_w_split_navigation_creation_closing_and_set_wrap() {
     assert!(host.workspace().view(v1).is_none());
     assert!(host.workspace().active_view_id().is_some());
 }
+
+#[test]
+fn tab_pages_ex_commands_and_gt_g_t_navigation() {
+    let uri = Uri::file("/repo/main.rs").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "fn main() {}");
+    let v1 = host.workspace().active_view_id().unwrap_or_else(|| panic!("v1"));
+    assert_eq!(host.workspace().tabs().len(), 1);
+
+    // `:tabnew lib.rs` creates tab 2, emits SystemRequest::Read for `/repo/lib.rs`, and loads it
+    type_str(&mut host, ":tabnew lib.rs\n", 10);
+    assert_eq!(host.workspace().tabs().len(), 2);
+    assert_eq!(host.workspace().active_tab_index(), 1);
+    let v2 = host.workspace().active_view_id().unwrap_or_else(|| panic!("v2"));
+    assert_ne!(v1, v2);
+    let reqs = host.drain_system_requests();
+    assert_eq!(reqs.len(), 1);
+    let read_req = reqs.first().unwrap_or_else(|| panic!("read req"));
+    let lib_uri = Uri::file("/repo/lib.rs").unwrap_or_else(|e| panic!("lib uri: {e}"));
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(read_req.id.clone()),
+            SystemResponse::Read {
+                uri: lib_uri.clone(),
+                content: "pub fn lib() {}".to_owned(),
+                base_revision: BaseRevision::new(15, "hlib"),
+                metadata: FileMetadata {
+                    uri: lib_uri.clone(),
+                    byte_len: 15,
+                    modified_unix_ms: None,
+                    base_revision: Some(BaseRevision::new(15, "hlib")),
+                    is_dir: false,
+                    readonly: false,
+                },
+            },
+        ),
+        20,
+    )
+    .unwrap_or_else(|e| panic!("read resp: {e}"));
+    assert_eq!(active_text(&host), "pub fn lib() {}");
+
+    // `:tabnew` without path opens tab 3
+    type_str(&mut host, ":tabnew\n", 30);
+    assert_eq!(host.workspace().tabs().len(), 3);
+    assert_eq!(host.workspace().active_tab_index(), 2);
+
+    // `:tabprev` and `:tabnext` cycle tabs (wrapping around)
+    type_str(&mut host, ":tabprev\n", 40);
+    assert_eq!(host.workspace().active_tab_index(), 1);
+    type_str(&mut host, ":tabnext\n", 50);
+    assert_eq!(host.workspace().active_tab_index(), 2);
+    type_str(&mut host, ":tabnext\n", 60);
+    assert_eq!(host.workspace().active_tab_index(), 0);
+    assert_eq!(active_text(&host), "fn main() {}");
+
+    // `gt` advances to next tab; `gT` moves to previous tab; `[count]gt` jumps to 1-based tab
+    type_str(&mut host, "gt", 70);
+    assert_eq!(host.workspace().active_tab_index(), 1);
+    assert_eq!(active_text(&host), "pub fn lib() {}");
+
+    type_str(&mut host, "gT", 80);
+    assert_eq!(host.workspace().active_tab_index(), 0);
+
+    type_str(&mut host, "3gt", 90);
+    assert_eq!(host.workspace().active_tab_index(), 2);
+
+    type_str(&mut host, "2gT", 100);
+    assert_eq!(host.workspace().active_tab_index(), 0);
+
+    // Out-of-bounds `[count]gt` is a safe no-op
+    type_str(&mut host, "99gt", 110);
+    assert_eq!(host.workspace().active_tab_index(), 0);
+
+    // `:tabclose` on dirty exclusive buffer requires `!`, `:tabclose!` closes it
+    type_str(&mut host, "1gtix\x1b", 120);
+    type_str(&mut host, ":tabclose\n", 130);
+    assert_eq!(host.workspace().tabs().len(), 3);
+    assert!(
+        host.status_message()
+            .is_some_and(|m| m.contains("E37"))
+    );
+    type_str(&mut host, ":tabclose!\n", 140);
+    assert_eq!(host.workspace().tabs().len(), 2);
+
+    // `:tabonly` closes all other tabs
+    type_str(&mut host, ":tabnew\n", 150);
+    assert_eq!(host.workspace().tabs().len(), 3);
+    type_str(&mut host, "1gt", 160);
+    type_str(&mut host, ":tabonly\n", 170);
+    assert_eq!(host.workspace().tabs().len(), 1);
+    assert_eq!(host.workspace().active_tab_index(), 0);
+    assert_eq!(active_text(&host), "pub fn lib() {}");
+
+    // `:tabclose` on last remaining tab does not close it
+    type_str(&mut host, ":tabclose\n", 180);
+    assert_eq!(host.workspace().tabs().len(), 1);
+}

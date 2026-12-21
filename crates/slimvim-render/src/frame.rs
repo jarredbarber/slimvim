@@ -2179,7 +2179,16 @@ fn format_status_line(
         .pending_operator
         .filter(|p| !p.is_empty())
         .map_or(String::new(), |p| format!("{p}  "));
-    let right = format!("{pending_part}Ln {}, Col {} ", line + 1, col + 1);
+    let tab_badge = if workspace.tabs().len() > 1 {
+        format!(
+            "[Tab {}/{}] ",
+            workspace.active_tab_index().saturating_add(1),
+            workspace.tabs().len()
+        )
+    } else {
+        String::new()
+    };
+    let right = format!("{pending_part}{tab_badge}Ln {}, Col {} ", line + 1, col + 1);
     let right_len = right.chars().count();
 
     let mut left = format!("{mode_label}{ro_badge}{uri_str}{dirty_flag}{wrap_badge}{msg_part}");

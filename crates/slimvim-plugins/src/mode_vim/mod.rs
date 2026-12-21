@@ -485,6 +485,24 @@ impl ModeVimPlugin {
                     delta: -*count,
                 });
             }
+            ExCommand::TabNew { path } => {
+                ctx.queue_view_action(ViewAction::TabNew { buffer_id: None });
+                if let Some(target_path) = path {
+                    self.start_read_path(target_path, ctx);
+                }
+            }
+            ExCommand::TabClose { force } => {
+                self.handle_tab_close(*force, ctx);
+            }
+            ExCommand::TabNext { count } => {
+                ctx.queue_view_action(ViewAction::TabNext { count: *count });
+            }
+            ExCommand::TabPrev { count } => {
+                ctx.queue_view_action(ViewAction::TabPrev { count: *count });
+            }
+            ExCommand::TabOnly => {
+                ctx.queue_view_action(ViewAction::TabOnly);
+            }
             ExCommand::SetWrap(state) => {
                 self.set_soft_wrap(*state, ctx);
             }
@@ -542,6 +560,21 @@ impl ModeVimPlugin {
             return;
         }
         ctx.queue_view_action(ViewAction::Close(view_id));
+    }
+
+    fn handle_tab_close(&self, force: bool, ctx: &mut PluginContext<'_>) {
+        let ws = ctx.workspace();
+        if ws.tabs().len() <= 1 {
+            ctx.set_status_message(Some("Already at last tab".to_owned()));
+            return;
+        }
+        if !force && active_tab_has_exclusive_dirty_buffer(ws) {
+            ctx.set_status_message(Some(
+                "E37: No write since last change (add ! to override)".to_owned(),
+            ));
+            return;
+        }
+        ctx.queue_view_action(ViewAction::TabClose { tab_id: None });
     }
 
     fn start_read_path(&mut self, raw_path: &str, ctx: &mut PluginContext<'_>) {
@@ -1010,6 +1043,24 @@ impl ModeVimPlugin {
                     } else {
                         self.apply_motion(motion, 1, snap, ctx);
                     }
+                    PluginDispatch::Handled
+                } else if c == 't' && self.pending.operator.is_none() && self.mode == VimMode::Normal {
+                    let raw = self.pending.raw_count();
+                    self.clear_pending(ctx);
+                    if let Some(n) = raw {
+                        if let Some(idx) = n.checked_sub(1)
+                            && idx < ctx.workspace().tabs().len()
+                        {
+                            ctx.queue_view_action(ViewAction::TabFocus(idx));
+                        }
+                    } else {
+                        ctx.queue_view_action(ViewAction::TabNext { count: 1 });
+                    }
+                    PluginDispatch::Handled
+                } else if c == 'T' && self.pending.operator.is_none() && self.mode == VimMode::Normal {
+                    let count = self.pending.effective_count();
+                    self.clear_pending(ctx);
+                    ctx.queue_view_action(ViewAction::TabPrev { count });
                     PluginDispatch::Handled
                 } else {
                     self.clear_pending(ctx);
@@ -1976,6 +2027,31 @@ impl ModeVimPlugin {
                 self.execute_ex_command(&ExCommand::BufferPrev { count: 1 }, ctx);
                 PluginDispatch::Handled
             }
+            "vim.tabnew" | "tabnew" => {
+                self.execute_ex_command(
+                    &ExCommand::TabNew {
+                        path: args.first().cloned(),
+                    },
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            "vim.tabclose" | "tabclose" | "tabc" => {
+                self.execute_ex_command(&ExCommand::TabClose { force: false }, ctx);
+                PluginDispatch::Handled
+            }
+            "vim.tabnext" | "tabnext" | "tabn" => {
+                self.execute_ex_command(&ExCommand::TabNext { count: 1 }, ctx);
+                PluginDispatch::Handled
+            }
+            "vim.tabprev" | "tabprev" | "tabp" => {
+                self.execute_ex_command(&ExCommand::TabPrev { count: 1 }, ctx);
+                PluginDispatch::Handled
+            }
+            "vim.tabonly" | "tabonly" | "tabo" => {
+                self.execute_ex_command(&ExCommand::TabOnly, ctx);
+                PluginDispatch::Handled
+            }
             "vim.undo" => {
                 ctx.queue_view_action(ViewAction::Undo(None));
                 PluginDispatch::Handled
@@ -2246,12 +2322,45 @@ impl Plugin for ModeVimPlugin {
 }
 
 fn workspace_view_count(workspace: &Workspace) -> usize {
-    let Some(root) = workspace.root_split() else {
-        return usize::from(workspace.active_view().is_some());
+    workspace.view_count()
+}
+
+fn active_tab_has_exclusive_dirty_buffer(workspace: &Workspace) -> bool {
+    let active_idx = workspace.active_tab_index();
+    let Some(active_tab) = workspace.active_tab() else {
+        return false;
     };
-    let mut leaves = Vec::new();
-    root.collect_leaves(&mut leaves);
-    leaves.len()
+    let mut active_leaves = Vec::new();
+    if let Some(root) = &active_tab.root_split {
+        root.collect_leaves(&mut active_leaves);
+    } else if let Some(vid) = active_tab.active_view {
+        active_leaves.push(vid);
+    }
+
+    let mut other_buffers = Vec::new();
+    for (idx, tab) in workspace.tabs().iter().enumerate() {
+        if idx == active_idx {
+            continue;
+        }
+        let mut leaves = Vec::new();
+        if let Some(root) = &tab.root_split {
+            root.collect_leaves(&mut leaves);
+        } else if let Some(vid) = tab.active_view {
+            leaves.push(vid);
+        }
+        for vid in leaves {
+            if let Some(view) = workspace.view(vid) {
+                other_buffers.push(view.buffer_id);
+            }
+        }
+    }
+
+    active_leaves.into_iter().any(|vid| {
+        workspace
+            .view(vid)
+            .and_then(|v| workspace.buffer(v.buffer_id))
+            .is_some_and(|buf| buf.is_dirty() && !other_buffers.contains(&buf.id()))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

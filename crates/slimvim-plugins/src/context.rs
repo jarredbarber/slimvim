@@ -2,7 +2,9 @@ use crate::host::FocusTarget;
 use crate::keymap::{PendingOperator, PendingOperatorSpec};
 use crate::theme::ResolvedTheme;
 use serde::{Deserialize, Serialize};
-use slimvim_core::{Buffer, BufferId, SplitDirection, Transaction, ViewId, ViewState, Workspace};
+use slimvim_core::{
+    Buffer, BufferId, SplitDirection, TabId, Transaction, ViewId, ViewState, Workspace,
+};
 use slimvim_protocol::{BaseRevision, RequestId, SystemRequest, SystemRequestEnvelope, Uri};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +35,20 @@ pub enum ViewAction {
         target_view: Option<ViewId>,
         delta: isize,
     },
+    TabNew {
+        buffer_id: Option<BufferId>,
+    },
+    TabClose {
+        tab_id: Option<TabId>,
+    },
+    TabNext {
+        count: usize,
+    },
+    TabPrev {
+        count: usize,
+    },
+    TabFocus(usize),
+    TabOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

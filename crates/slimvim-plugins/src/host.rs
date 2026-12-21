@@ -1051,6 +1051,28 @@ impl HostBootstrap {
                         .ok_or(HostError::NoActiveView)?;
                     self.state.workspace.cycle_buffer(target, delta)?;
                 }
+                ViewAction::TabNew { buffer_id } => {
+                    let had_buffers = !self.state.workspace.buffer_ids().is_empty();
+                    let (_tab_id, view_id) = self.state.workspace.tab_new(buffer_id)?;
+                    if !had_buffers && let Some(buf_id) = self.state.workspace.view(view_id).map(|v| v.buffer_id) {
+                        opened_buffers.push(buf_id);
+                    }
+                }
+                ViewAction::TabClose { tab_id } => {
+                    self.state.workspace.tab_close(tab_id)?;
+                }
+                ViewAction::TabNext { count } => {
+                    self.state.workspace.tab_next(count)?;
+                }
+                ViewAction::TabPrev { count } => {
+                    self.state.workspace.tab_prev(count)?;
+                }
+                ViewAction::TabFocus(index) => {
+                    self.state.workspace.tab_focus(index)?;
+                }
+                ViewAction::TabOnly => {
+                    self.state.workspace.tab_only()?;
+                }
             }
         }
         if had_view_actions {

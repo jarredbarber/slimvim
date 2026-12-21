@@ -23,7 +23,7 @@ pub use delta::{
 };
 pub use ids::{
     BufferId, BufferRevision, CoreError, DecorationId, EditOrigin, MappingBias,
-    StaleRevisionError, ViewId,
+    StaleRevisionError, TabId, ViewId,
 };
 pub use intent::{
     ByteRange, DeleteDirection, EditIntent, KeyChord, KeyCode, KeyModifiers, TextIntent,
@@ -43,5 +43,6 @@ pub use view::{
     VisualRow,
 };
 pub use workspace::{
-    BufferSessionState, SplitDirection, SplitNode, ViewSessionState, Workspace, WorkspaceSession,
+    BufferSessionState, SplitDirection, SplitNode, TabPage, ViewSessionState, Workspace,
+    WorkspaceSession,
 };

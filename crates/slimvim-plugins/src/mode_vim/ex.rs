@@ -23,6 +23,19 @@ pub enum ExCommand {
     BufferPrev {
         count: isize,
     },
+    TabNew {
+        path: Option<String>,
+    },
+    TabClose {
+        force: bool,
+    },
+    TabNext {
+        count: usize,
+    },
+    TabPrev {
+        count: usize,
+    },
+    TabOnly,
     SetWrap(Option<bool>),
     Noop,
     Unknown(String),
@@ -61,6 +74,14 @@ impl ExCommand {
             },
             "bn" | "bnext" => Self::BufferNext { count: 1 },
             "bp" | "bprev" | "bprevious" => Self::BufferPrev { count: 1 },
+            "tabnew" => Self::TabNew {
+                path: rest.map(ToOwned::to_owned),
+            },
+            "tabc" | "tabclose" => Self::TabClose { force: false },
+            "tabc!" | "tabclose!" => Self::TabClose { force: true },
+            "tabn" | "tabnext" => Self::TabNext { count: 1 },
+            "tabp" | "tabprev" | "tabprevious" => Self::TabPrev { count: 1 },
+            "tabo" | "tabonly" | "tabo!" | "tabonly!" => Self::TabOnly,
             "set" => match rest {
                 Some("wrap") => Self::SetWrap(Some(true)),
                 Some("nowrap") => Self::SetWrap(Some(false)),
