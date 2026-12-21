@@ -1,5 +1,5 @@
 use crate::{
-    Buffer, BufferId, CoreError, FoldRange, MappingBias, SelectionSet, Transaction,
+    Buffer, BufferId, BufferRevision, CoreError, FoldRange, MappingBias, SelectionSet, Transaction,
     TransactionReceipt, ViewId, ViewState, Viewport,
 };
 use serde::{Deserialize, Serialize};
@@ -207,9 +207,74 @@ impl Workspace {
         self.active_view.and_then(|id| self.views.get(&id))
     }
 
-    /// Open a buffer by `Uri` (reusing any already-open buffer for that `Uri`)
-    /// and ensure an active view exists pointing to it, resolving `language_id`
-    /// via `SyntaxLanguage::from_id`.
+    /// Replace an existing buffer's contents and revision in place (or open it if absent)
+    /// and make it active in the current view. Used for WAL replay and clean disk reloads.
+    pub fn replace_or_open_buffer(
+        &mut self,
+        uri: Uri,
+        text: &str,
+        base_revision: Option<BaseRevision>,
+        buffer_revision: BufferRevision,
+        language_id: Option<&str>,
+    ) -> Result<(BufferId, ViewId), CoreError> {
+        let language = language_id.and_then(SyntaxLanguage::from_id);
+        let buffer_id = if let Some(&existing_id) = self.uri_index.get(&uri) {
+            let buf = Buffer::new(existing_id, uri, text)
+                .with_base_revision(base_revision)
+                .with_revision(buffer_revision)
+                .with_language(language)?;
+            self.buffers.insert(existing_id, buf);
+            existing_id
+        } else {
+            let id = BufferId(self.next_buffer_id);
+            self.next_buffer_id = self.next_buffer_id.saturating_add(1);
+            let buf = Buffer::new(id, uri.clone(), text)
+                .with_base_revision(base_revision)
+                .with_revision(buffer_revision)
+                .with_language(language)?;
+            self.buffers.insert(id, buf);
+            self.uri_index.insert(uri, id);
+            id
+        };
+
+        if let Some(active_id) = self.active_view
+            && let Some(active) = self.views.get_mut(&active_id)
+            && let Some(buf) = self.buffers.get(&buffer_id)
+        {
+            active.buffer_id = buffer_id;
+            active.set_selections(SelectionSet::default(), buf);
+            active.clear_folds();
+            active.clear_virtual_lines();
+            return Ok((buffer_id, active_id));
+        }
+
+        let view_id = self.alloc_view(buffer_id);
+        self.root_split = Some(SplitNode::Leaf { view_id });
+        self.active_view = Some(view_id);
+        Ok((buffer_id, view_id))
+    }
+
+    pub fn redo_branch(
+        &mut self,
+        view_id: ViewId,
+        branch_index: usize,
+    ) -> Result<Option<TransactionReceipt>, CoreError> {
+        let view = self
+            .views
+            .get(&view_id)
+            .ok_or(CoreError::ViewNotFound(view_id))?;
+        let buffer_id = view.buffer_id;
+        let buf = self
+            .buffers
+            .get_mut(&buffer_id)
+            .ok_or(CoreError::BufferNotFound(buffer_id))?;
+        let Some(receipt) = buf.redo_branch(branch_index)? else {
+            return Ok(None);
+        };
+
+        self.sync_views_after_undo_redo(buffer_id, view_id, &receipt);
+        Ok(Some(receipt))
+    }
     pub fn open_buffer_with_language_id(
         &mut self,
         uri: Uri,

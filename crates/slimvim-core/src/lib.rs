@@ -12,6 +12,7 @@ pub mod transaction;
 pub mod undo;
 pub mod utf16;
 pub mod view;
+pub mod wal;
 pub mod workspace;
 
 pub use buffer::Buffer;

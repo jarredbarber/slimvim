@@ -52,6 +52,12 @@ impl Buffer {
     }
 
     #[must_use]
+    pub const fn with_revision(mut self, revision: BufferRevision) -> Self {
+        self.revision = revision;
+        self
+    }
+
+    #[must_use]
     pub fn with_delta_capacity(mut self, capacity: usize) -> Self {
         self.delta_ring = DeltaRing::new(capacity);
         self
