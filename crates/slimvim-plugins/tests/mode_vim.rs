@@ -2,8 +2,9 @@
 
 use ropey::Rope;
 use slimvim_core::{
-    Buffer, BufferId, ByteRange, DeleteDirection, EditIntent, KeyChord, KeyCode, KeyModifiers,
-    Selection, SplitDirection, TextIntent, Workspace, rope_line_content_byte_len,
+    Buffer, BufferId, ByteRange, Decoration, DecorationId, DecorationKind, DeleteDirection,
+    EditIntent, EditOrigin, KeyChord, KeyCode, KeyModifiers, MappingBias, Selection, SplitDirection,
+    TextIntent, Transaction, Workspace, rope_line_content_byte_len,
 };
 use slimvim_plugins::mode_vim::motion::line_bounds;
 use slimvim_plugins::mode_vim::search::find_next_match;
@@ -16,8 +17,8 @@ use slimvim_plugins::{
     PluginDispatch, ViewAction,
 };
 use slimvim_protocol::{
-    BaseRevision, ConfigFile, ConflictInfo, FileMetadata, KeymapBinding, SystemRequest,
-    SystemResponse, SystemResponseEnvelope, Uri,
+    BaseRevision, ConfigFile, ConflictInfo, FileMetadata, KeymapBinding, SearchMatch,
+    SearchSubmatch, SystemRequest, SystemResponse, SystemResponseEnvelope, Uri,
 };
 
 fn chord_char(c: char) -> KeyChord {
@@ -1583,4 +1584,567 @@ fn extended_text_objects_bigword_backtick_angles_sentence_paragraph_tag_utf8() {
     assert_eq!(active_text(&h_tag), "<div class=\"a>b\"></div>");
     type_str(&mut h_tag, "vatd", 60);
     assert_eq!(active_text(&h_tag), "");
+}
+
+#[test]
+fn quickfix_grep_fallback_navigation_copen_cexpr_and_system_search() {
+    let uri_a = Uri::mem("test/alpha.rs").unwrap_or_else(|e| panic!("uri_a: {e}"));
+    let uri_b = Uri::mem("test/beta.rs").unwrap_or_else(|e| panic!("uri_b: {e}"));
+    let mut host = setup_host_with_text(uri_a.clone(), "let alpha = 1;\nlet needle_one = 2;\n");
+    let (buf_b, _) = host
+        .open_buffer(uri_b.clone(), "fn beta() {}\n// 🦀 needle_two here\nlet needle_three = 3;\n", None, None, 5)
+        .unwrap_or_else(|e| panic!("open_buffer b: {e}"));
+
+    // Open-buffer fallback `:grep needle_` scans across open buffers
+    type_str(&mut host, ":grep needle_\n", 10);
+    assert!(host.drain_system_requests().is_empty());
+
+    // `:clist` summarizes matches
+    type_str(&mut host, ":cl\n", 20);
+    let cl_msg = host.status_message().unwrap_or("");
+    assert!(cl_msg.contains("needle_one") && cl_msg.contains("needle_two"));
+
+    // `:copen` opens OverlayKind::Picker
+    type_str(&mut host, ":copen\n", 30);
+    let overlay = host.active_overlay().unwrap_or_else(|| panic!("qf overlay"));
+    assert_eq!(overlay.kind, OverlayKind::Picker);
+    assert_eq!(overlay.items.len(), 3);
+    assert_eq!(overlay.selected_index, 0);
+
+    // Move down to item 1 (`needle_two` in beta.rs) and press Enter to jump
+    feed_keys(&mut host, &[chord_key(KeyCode::Down), chord_key(KeyCode::Enter)], 40);
+    assert!(host.active_overlay().is_none());
+    let active_view = host.workspace().active_view().unwrap_or_else(|| panic!("active view"));
+    assert_eq!(active_view.buffer_id, buf_b);
+    let cursor_line = host
+        .workspace()
+        .buffer(buf_b)
+        .map(|b| b.rope().byte_to_line(active_view.selections().primary().head))
+        .unwrap_or(99);
+    assert_eq!(cursor_line, 1);
+
+    // `:cn` advances to item 2 (`needle_three`), `:cp` returns to item 1, `:cc 1` jumps to item 0 (`alpha.rs`)
+    type_str(&mut host, ":cn\n", 50);
+    assert_eq!(
+        host.workspace()
+            .buffer(buf_b)
+            .map(|b| b.rope().byte_to_line(active_sel(&host).head)),
+        Some(2)
+    );
+    type_str(&mut host, ":cp\n", 60);
+    assert_eq!(
+        host.workspace()
+            .buffer(buf_b)
+            .map(|b| b.rope().byte_to_line(active_sel(&host).head)),
+        Some(1)
+    );
+    type_str(&mut host, ":cc 1\n", 70);
+    assert_eq!(
+        host.workspace().active_view().map(|v| v.buffer_id),
+        host.workspace().buffer_id_for_uri(&uri_a)
+    );
+
+    // `:copen` then `:cclose` closes overlay
+    type_str(&mut host, ":copen\n", 80);
+    assert!(host.active_overlay().is_some());
+    feed_keys(&mut host, &[chord_key(KeyCode::Escape)], 90);
+    assert!(host.active_overlay().is_none());
+    type_str(&mut host, ":copen\n", 95);
+    assert!(host.active_overlay().is_some());
+    type_str(&mut host, ":cclose\n", 100);
+    assert!(host.active_overlay().is_none());
+
+    // `:cexpr` from buffer Diagnostic decorations
+    let diag_tx = Transaction::builder(buf_b)
+        .origin(EditOrigin::Lsp)
+        .record_undo(false)
+        .add_decoration(Decoration {
+            id: DecorationId(9001),
+            namespace: "lsp.diagnostics".to_owned(),
+            kind: DecorationKind::Diagnostic,
+            start_byte: 13,
+            end_byte: 20,
+            start_bias: MappingBias::Left,
+            end_bias: MappingBias::Right,
+            label: Some("unused symbol".to_owned()),
+            style_token: Some("warning".to_owned()),
+        })
+        .build();
+    host.apply_transaction(diag_tx, 110)
+        .unwrap_or_else(|e| panic!("diag tx: {e}"));
+    type_str(&mut host, ":cexpr\n", 120);
+    type_str(&mut host, ":cc 1\n", 130);
+    assert_eq!(host.workspace().active_view().map(|v| v.buffer_id), Some(buf_b));
+
+    // `:cexpr <path:line:col: msg>` parses explicit entries
+    type_str(&mut host, ":cexpr mem://test/alpha.rs:2:5: manual error\n", 132);
+    type_str(&mut host, ":cc 1\n", 135);
+    assert_eq!(
+        host.workspace().active_view().map(|v| v.buffer_id),
+        host.workspace().buffer_id_for_uri(&uri_a)
+    );
+
+    // When `workspace_root` is configured, `:grep` emits `SystemRequest::Search` and `<Enter>` on unopened hit triggers `SystemRequest::Read`
+    let root_uri = Uri::file("/tmp/qf_ws").unwrap_or_else(|e| panic!("root_uri: {e}"));
+    let mut cfg = ConfigFile::default();
+    cfg.plugin_settings.insert(
+        "mode_vim".to_owned(),
+        serde_json::json!({ "workspace_root": root_uri.as_str() }),
+    );
+    host.apply_config(cfg, 140)
+        .unwrap_or_else(|e| panic!("apply_config: {e}"));
+
+    type_str(&mut host, ":grep target_fn\n", 150);
+    let reqs = host.drain_system_requests();
+    let search_req_id = reqs
+        .iter()
+        .find_map(|env| match &env.request {
+            SystemRequest::Search { query, root, .. } if query == "target_fn" && root.as_ref() == Some(&root_uri) => {
+                Some(env.id.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected SystemRequest::Search, got {reqs:?}"));
+
+    let remote_uri = Uri::file("/tmp/qf_ws/src/remote.rs").unwrap_or_else(|e| panic!("remote_uri: {e}"));
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(search_req_id.clone()),
+            SystemResponse::SearchMatch(SearchMatch {
+                uri: remote_uri.clone(),
+                line_number: 2,
+                column: 4,
+                byte_offset: 15,
+                line_text: "    target_fn();".to_owned(),
+                submatches: vec![SearchSubmatch { start: 4, end: 13 }],
+            }),
+        ),
+        160,
+    )
+    .unwrap_or_else(|e| panic!("search match: {e}"));
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(search_req_id),
+            SystemResponse::SearchDone {
+                total_matches: 1,
+                truncated: false,
+            },
+        ),
+        170,
+    )
+    .unwrap_or_else(|e| panic!("search done: {e}"));
+
+    type_str(&mut host, ":copen\n", 180);
+    assert_eq!(host.active_overlay().map(|o| o.items.len()), Some(1));
+    feed_keys(&mut host, &[chord_key(KeyCode::Enter)], 190);
+    let read_reqs = host.drain_system_requests();
+    let read_id = read_reqs
+        .iter()
+        .find_map(|env| match &env.request {
+            SystemRequest::Read { uri } if uri == &remote_uri => Some(env.id.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected SystemRequest::Read for {remote_uri}"));
+
+    let remote_rev = BaseRevision::new(29, "h");
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(read_id),
+            SystemResponse::Read {
+                uri: remote_uri.clone(),
+                content: "fn top() {}\n    target_fn();\n".to_owned(),
+                base_revision: remote_rev.clone(),
+                metadata: FileMetadata {
+                    uri: remote_uri.clone(),
+                    byte_len: 29,
+                    modified_unix_ms: None,
+                    base_revision: Some(remote_rev),
+                    is_dir: false,
+                    readonly: false,
+                },
+            },
+        ),
+        200,
+    )
+    .unwrap_or_else(|e| panic!("read response: {e}"));
+
+    let active_after = host.workspace().active_view().unwrap_or_else(|| panic!("active after"));
+    assert_eq!(
+        host.workspace().buffer(active_after.buffer_id).map(Buffer::uri),
+        Some(&remote_uri)
+    );
+    assert_eq!(
+        host.workspace()
+            .buffer(active_after.buffer_id)
+            .map(|b| b.rope().byte_to_line(active_after.selections().primary().head)),
+        Some(1)
+    );
+}
+
+#[test]
+fn loclist_lgrep_lopen_navigation_and_per_view_isolation() {
+    let uri_a = Uri::mem("test/loc_a.txt").unwrap_or_else(|e| panic!("uri_a: {e}"));
+    let uri_b = Uri::mem("test/loc_b.txt").unwrap_or_else(|e| panic!("uri_b: {e}"));
+    let mut host = setup_host_with_text(uri_a, "one foo\ntwo bar\nthree foo\n");
+    let v1 = host.workspace().active_view_id().unwrap_or_else(|| panic!("v1"));
+
+    // Split and open second buffer in v2
+    type_str(&mut host, ":vsp\n", 10);
+    let v2 = host.workspace().active_view_id().unwrap_or_else(|| panic!("v2"));
+    assert_ne!(v1, v2);
+    host.open_buffer(uri_b, "alpha baz\nbeta baz\n", None, None, 20)
+        .unwrap_or_else(|e| panic!("open_buffer b: {e}"));
+
+    // `:lgrep baz` populates v2's loclist
+    type_str(&mut host, ":lgrep baz\n", 30);
+    type_str(&mut host, ":lopen\n", 40);
+    assert_eq!(host.active_overlay().map(|o| o.items.len()), Some(2));
+    type_str(&mut host, "", 45);
+    feed_keys(&mut host, &[chord_key(KeyCode::Escape)], 50);
+
+    // `:ln`, `:lp`, `:ll 2`, `:llist` on v2
+    type_str(&mut host, ":ln\n", 60);
+    assert_eq!(
+        host.workspace().active_view().and_then(|v| {
+            host.workspace()
+                .buffer(v.buffer_id)
+                .map(|b| b.rope().byte_to_line(v.selections().primary().head))
+        }),
+        Some(1)
+    );
+    type_str(&mut host, ":lp\n", 70);
+    assert_eq!(
+        host.workspace().active_view().and_then(|v| {
+            host.workspace()
+                .buffer(v.buffer_id)
+                .map(|b| b.rope().byte_to_line(v.selections().primary().head))
+        }),
+        Some(0)
+    );
+    type_str(&mut host, ":ll 2\n", 80);
+    assert_eq!(
+        host.workspace().active_view().and_then(|v| {
+            host.workspace()
+                .buffer(v.buffer_id)
+                .map(|b| b.rope().byte_to_line(v.selections().primary().head))
+        }),
+        Some(1)
+    );
+    type_str(&mut host, ":llist\n", 90);
+    assert!(host.status_message().unwrap_or("").contains("baz"));
+
+    // Switch to v1 and run `:lgrep foo`; verify v1 has its own loclist and v2's is untouched
+    feed_keys(&mut host, &[chord_ctrl('w'), chord_char('h')], 100);
+    assert_eq!(host.workspace().active_view_id(), Some(v1));
+    type_str(&mut host, ":lgrep foo\n", 110);
+    type_str(&mut host, ":llist\n", 120);
+    assert!(host.status_message().unwrap_or("").contains("foo"));
+    type_str(&mut host, ":lopen\n", 125);
+    assert!(host.active_overlay().is_some());
+    type_str(&mut host, ":lclose\n", 130);
+    assert!(host.active_overlay().is_none());
+
+    feed_keys(&mut host, &[chord_ctrl('w'), chord_char('l')], 140);
+    assert_eq!(host.workspace().active_view_id(), Some(v2));
+    type_str(&mut host, ":llist\n", 150);
+    assert!(host.status_message().unwrap_or("").contains("baz"));
+}
+
+#[test]
+fn diff_mode_decorations_virtual_lines_navigation_and_do_dp() {
+    let uri_left = Uri::mem("test/left.txt").unwrap_or_else(|e| panic!("uri_left: {e}"));
+    let uri_right = Uri::mem("test/right.txt").unwrap_or_else(|e| panic!("uri_right: {e}"));
+
+    let left_text = "keep1\nold_line\nkeep2\nkeep3\nextra_left\nkeep4\n";
+    let right_text = "keep1\nnew_line\nkeep2\nadded_a\nadded_b\nkeep3\nkeep4\n";
+
+    let mut host = setup_host_with_text(uri_left, left_text);
+    let v_left = host.workspace().active_view_id().unwrap_or_else(|| panic!("v_left"));
+    let buf_left = host
+        .workspace()
+        .view(v_left)
+        .map(|v| v.buffer_id)
+        .unwrap_or_else(|| panic!("buf_left"));
+
+    type_str(&mut host, ":vsp\n", 10);
+    let v_right = host.workspace().active_view_id().unwrap_or_else(|| panic!("v_right"));
+    let (buf_right, _) = host
+        .open_buffer(uri_right, right_text, None, None, 20)
+        .unwrap_or_else(|e| panic!("open right: {e}"));
+
+    // Enable diff mode on both splits
+    type_str(&mut host, ":diffthis\n", 30);
+    feed_keys(&mut host, &[chord_ctrl('w'), chord_char('h')], 40);
+    assert_eq!(host.workspace().active_view_id(), Some(v_left));
+    type_str(&mut host, ":diffthis\n", 50);
+
+    // Verify Decorations (`diff_add`, `diff_change`, `diff_delete`) and VirtualLine alignment fillers
+    let left_decs = host
+        .workspace()
+        .buffer(buf_left)
+        .map(|b| b.decorations().to_vec())
+        .unwrap_or_default();
+    let right_decs = host
+        .workspace()
+        .buffer(buf_right)
+        .map(|b| b.decorations().to_vec())
+        .unwrap_or_default();
+
+    assert!(
+        left_decs.iter().any(|d| d.style_token.as_deref() == Some("diff_change")),
+        "expected diff_change on left buffer: {left_decs:?}"
+    );
+    assert!(
+        left_decs.iter().any(|d| d.style_token.as_deref() == Some("diff_add")),
+        "expected diff_add on left buffer (`extra_left`): {left_decs:?}"
+    );
+    assert!(
+        left_decs.iter().any(|d| d.style_token.as_deref() == Some("diff_delete")),
+        "expected diff_delete marker on left buffer for `added_a`/`added_b`: {left_decs:?}"
+    );
+    assert!(
+        right_decs.iter().any(|d| d.style_token.as_deref() == Some("diff_change")),
+        "expected diff_change on right buffer: {right_decs:?}"
+    );
+    assert!(
+        right_decs.iter().any(|d| d.style_token.as_deref() == Some("diff_add")),
+        "expected diff_add on right buffer: {right_decs:?}"
+    );
+    assert!(
+        right_decs.iter().any(|d| d.style_token.as_deref() == Some("diff_delete")),
+        "expected diff_delete marker on right buffer for `extra_left`: {right_decs:?}"
+    );
+
+    let left_vlines = host
+        .workspace()
+        .view(v_left)
+        .map(|v| v.virtual_lines().to_vec())
+        .unwrap_or_default();
+    let right_vlines = host
+        .workspace()
+        .view(v_right)
+        .map(|v| v.virtual_lines().to_vec())
+        .unwrap_or_default();
+    assert_eq!(left_vlines.len(), 2, "left needs 2 filler lines for added_a/added_b");
+    assert_eq!(right_vlines.len(), 1, "right needs 1 filler line for extra_left");
+
+    // `]c` jumps from line 0 to hunk 1 (line 1: `old_line`)
+    type_str(&mut host, "gg]c", 60);
+    let line_after_1 = host
+        .workspace()
+        .buffer(buf_left)
+        .map(|b| b.rope().byte_to_line(active_sel(&host).head));
+    assert_eq!(line_after_1, Some(1));
+
+    // `do` (`:diffget`) pulls `new_line` from right into left
+    type_str(&mut host, "do", 70);
+    assert!(active_text(&host).contains("new_line"));
+    assert!(!active_text(&host).contains("old_line"));
+
+    // `]c` jumps to hunk 2 (deletion anchor at line 3), then `]c` to hunk 3 (line 4: `extra_left`), then `dp` pushes `extra_left` to right
+    type_str(&mut host, "]c", 75);
+    assert_eq!(
+        host.workspace()
+            .buffer(buf_left)
+            .map(|b| b.rope().byte_to_line(active_sel(&host).head)),
+        Some(3)
+    );
+    type_str(&mut host, "]c", 80);
+    let line_at_extra = host
+        .workspace()
+        .buffer(buf_left)
+        .map(|b| b.rope().byte_to_line(active_sel(&host).head));
+    assert_eq!(line_at_extra, Some(4));
+    type_str(&mut host, "dp", 90);
+    let right_after_dp = host
+        .workspace()
+        .buffer(buf_right)
+        .map(Buffer::text)
+        .unwrap_or_default();
+    assert!(right_after_dp.contains("extra_left"));
+
+    // `[c` jumps backward to previous hunk
+    type_str(&mut host, "G[c", 100);
+    let line_prev = host
+        .workspace()
+        .buffer(buf_left)
+        .map(|b| b.rope().byte_to_line(active_sel(&host).head));
+    assert!(line_prev.is_some_and(|l| l < 5));
+
+    // `:diffoff!` clears all diff decorations and virtual lines across both views
+    type_str(&mut host, ":diffoff!\n", 110);
+    assert!(
+        host.workspace()
+            .buffer(buf_left)
+            .is_some_and(|b| b.decorations().is_empty())
+    );
+    assert!(
+        host.workspace()
+            .buffer(buf_right)
+            .is_some_and(|b| b.decorations().is_empty())
+    );
+    assert!(
+        host.workspace()
+            .view(v_left)
+            .is_some_and(|v| v.virtual_lines().is_empty())
+    );
+    assert!(
+        host.workspace()
+            .view(v_right)
+            .is_some_and(|v| v.virtual_lines().is_empty())
+    );
+}
+
+#[test]
+fn diffsplit_opens_path_and_diffoff_clears_state() {
+    let uri_a = Uri::file("/tmp/diff_test/a.txt").unwrap_or_else(|e| panic!("uri_a: {e}"));
+    let uri_b = Uri::file("/tmp/diff_test/b.txt").unwrap_or_else(|e| panic!("uri_b: {e}"));
+    let mut host = setup_host_with_text(uri_a, "line one\nline two\n");
+    let v_a = host.workspace().active_view_id().unwrap_or_else(|| panic!("v_a"));
+
+    // `:diffsplit b.txt` emits SystemRequest::Read for sibling file
+    type_str(&mut host, ":diffsplit b.txt\n", 10);
+    let reqs = host.drain_system_requests();
+    let read_id = reqs
+        .iter()
+        .find_map(|env| match &env.request {
+            SystemRequest::Read { uri } if uri == &uri_b => Some(env.id.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected SystemRequest::Read for {uri_b}"));
+
+    let rev_b = BaseRevision::new(18, "hb");
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(read_id),
+            SystemResponse::Read {
+                uri: uri_b.clone(),
+                content: "line one\nline TWO\n".to_owned(),
+                base_revision: rev_b.clone(),
+                metadata: FileMetadata {
+                    uri: uri_b,
+                    byte_len: 18,
+                    modified_unix_ms: None,
+                    base_revision: Some(rev_b),
+                    is_dir: false,
+                    readonly: false,
+                },
+            },
+        ),
+        20,
+    )
+    .unwrap_or_else(|e| panic!("read resp: {e}"));
+
+    let v_b = host.workspace().active_view_id().unwrap_or_else(|| panic!("v_b"));
+    assert_ne!(v_a, v_b);
+    let buf_b = host
+        .workspace()
+        .view(v_b)
+        .map(|v| v.buffer_id)
+        .unwrap_or_else(|| panic!("buf_b"));
+    assert!(
+        host.workspace()
+            .buffer(buf_b)
+            .is_some_and(|b| b.decorations().iter().any(|d| d.style_token.as_deref() == Some("diff_change")))
+    );
+
+    // `:diffoff` disables diff mode on active view and clears stale diff decorations
+    type_str(&mut host, ":diffoff\n", 30);
+    assert!(
+        host.workspace()
+            .buffer(buf_b)
+            .is_some_and(|b| b.decorations().is_empty())
+    );
+}
+
+#[test]
+fn spellcheck_decorations_navigation_zg_zw_and_z_equals_suggestions() {
+    let uri = Uri::mem("test/spell.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(
+        uri,
+        "hello helo customword world teh wrld myBadWrod\n",
+    );
+    let buf_id = host
+        .workspace()
+        .active_view()
+        .map(|v| v.buffer_id)
+        .unwrap_or_else(|| panic!("buf_id"));
+
+    // Configure `plugin_settings.mode_vim.spell_words` so `customword` is accepted
+    let mut cfg = ConfigFile::default();
+    cfg.plugin_settings.insert(
+        "mode_vim".to_owned(),
+        serde_json::json!({ "spell_words": ["customword"] }),
+    );
+    host.apply_config(cfg, 10)
+        .unwrap_or_else(|e| panic!("apply_config: {e}"));
+
+    // `:set spell` flags `helo`, `teh`, `wrld`, `Wrod` (not `hello`, `customword`, `world`, `my`, `Bad`)
+    type_str(&mut host, ":set spell\n", 20);
+    let bad_words = |host: &HostBootstrap| -> Vec<String> {
+        let buf = host.workspace().buffer(buf_id).unwrap_or_else(|| panic!("buf"));
+        let text = buf.text();
+        let mut out: Vec<(usize, String)> = buf
+            .decorations()
+            .iter()
+            .filter(|d| d.namespace == "mode_vim.spell")
+            .filter_map(|d| text.get(d.start_byte..d.end_byte).map(|s| (d.start_byte, s.to_owned())))
+            .collect();
+        out.sort_by_key(|(start, _)| *start);
+        out.into_iter().map(|(_, w)| w).collect()
+    };
+    assert_eq!(bad_words(&host), vec!["helo", "teh", "wrld", "Wrod"]);
+    assert!(
+        host.workspace()
+            .buffer(buf_id)
+            .is_some_and(|b| b.decorations().iter().all(|d| {
+                d.style_token.as_deref() == Some("diagnostic.warning")
+                    || d.style_token.as_deref() == Some("spell.bad")
+            }))
+    );
+
+    // `]s` jumps to `helo` (byte 6), next `]s` to `teh`, `[s` back to `helo`
+    type_str(&mut host, "]s", 30);
+    assert_eq!(active_sel(&host).head, 6);
+    type_str(&mut host, "]s", 40);
+    assert_eq!(active_sel(&host).head, "hello helo customword world ".len());
+    type_str(&mut host, "[s", 50);
+    assert_eq!(active_sel(&host).head, 6);
+
+    // `z=` opens suggestion OverlaySpec ranked by edit distance; `<Enter>` replaces `helo` -> `hello`
+    type_str(&mut host, "z=", 60);
+    let overlay = host.active_overlay().unwrap_or_else(|| panic!("spell overlay"));
+    assert_eq!(overlay.kind, OverlayKind::Picker);
+    assert!(
+        overlay
+            .items
+            .first()
+            .is_some_and(|item| item.detail.as_deref().is_some_and(|d| d.contains("dist 1"))),
+        "unexpected top suggestion: {:?}",
+        overlay.items
+    );
+    let hello_idx = overlay
+        .items
+        .iter()
+        .position(|i| i.label == "hello")
+        .unwrap_or_else(|| panic!("expected 'hello' in suggestions: {:?}", overlay.items));
+    for _ in 0..hello_idx {
+        feed_keys(&mut host, &[chord_key(KeyCode::Down)], 65);
+    }
+    feed_keys(&mut host, &[chord_key(KeyCode::Enter)], 70);
+    assert!(host.active_overlay().is_none());
+    assert_eq!(active_text(&host), "hello hello customword world teh wrld myBadWrod\n");
+    assert_eq!(bad_words(&host), vec!["teh", "wrld", "Wrod"]);
+
+    // `zg` marks `teh` as good
+    type_str(&mut host, "]szg", 80);
+    assert_eq!(bad_words(&host), vec!["wrld", "Wrod"]);
+
+    // `zw` marks `world` as bad
+    type_str(&mut host, "gg3wzw", 90);
+    assert_eq!(bad_words(&host), vec!["world", "wrld", "Wrod"]);
+
+    // `:set nospell` clears all spell decorations
+    type_str(&mut host, ":set nospell\n", 100);
+    assert!(bad_words(&host).is_empty());
 }

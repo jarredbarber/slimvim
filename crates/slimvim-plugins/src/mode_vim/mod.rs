@@ -1,7 +1,10 @@
+pub mod diff;
 pub mod ex;
 pub mod motion;
+pub mod quickfix;
 pub mod register;
 pub mod search;
+pub mod spell;
 pub mod text_object;
 
 pub use ex::ExCommand;
@@ -97,6 +100,8 @@ enum PendingPrefix {
     Find { backward: bool, till: bool },
     TextObj { inner: bool },
     Window,
+    RightBracket,
+    LeftBracket,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +187,8 @@ impl PendingState {
             (None, Some(PendingPrefix::TextObj { inner: true })) => "i".to_owned(),
             (None, Some(PendingPrefix::TextObj { inner: false })) => "a".to_owned(),
             (None, Some(PendingPrefix::Window)) => "^W".to_owned(),
+            (None, Some(PendingPrefix::RightBracket)) => "]".to_owned(),
+            (None, Some(PendingPrefix::LeftBracket)) => "[".to_owned(),
             (None, None) => "count".to_owned(),
         };
         let count_u32 = self
@@ -255,6 +262,9 @@ pub struct ModeVimPlugin {
     workspace_root: Option<Uri>,
     pending_reads: Vec<PendingRead>,
     pending_writes: Vec<PendingWrite>,
+    quickfix: quickfix::QuickfixState,
+    diff: diff::DiffState,
+    spell: spell::SpellState,
 }
 
 impl Default for ModeVimPlugin {
@@ -278,6 +288,9 @@ impl ModeVimPlugin {
             workspace_root: None,
             pending_reads: Vec::new(),
             pending_writes: Vec::new(),
+            quickfix: quickfix::QuickfixState::new(),
+            diff: diff::DiffState::new(),
+            spell: spell::SpellState::new(),
         }
     }
 
@@ -524,6 +537,59 @@ impl ModeVimPlugin {
             ExCommand::SetWrap(state) => {
                 self.set_soft_wrap(*state, ctx);
             }
+            ExCommand::SetSpell(state) => {
+                self.spell.set_spell(*state, self.origin(), ctx);
+            }
+            ExCommand::QuickfixOpen => self.quickfix.open_list(false, ctx),
+            ExCommand::QuickfixClose => self.quickfix.close_list(false, ctx),
+            ExCommand::QuickfixNext { count } => {
+                let delta = isize::try_from(*count).unwrap_or(1);
+                self.quickfix.step(false, delta, ctx);
+            }
+            ExCommand::QuickfixPrev { count } => {
+                let delta = isize::try_from(*count).unwrap_or(1);
+                self.quickfix.step(false, -delta, ctx);
+            }
+            ExCommand::QuickfixList => self.quickfix.print_list(false, ctx),
+            ExCommand::QuickfixJump { index } => self.quickfix.jump_one_based(false, *index, ctx),
+            ExCommand::LoclistOpen => self.quickfix.open_list(true, ctx),
+            ExCommand::LoclistClose => self.quickfix.close_list(true, ctx),
+            ExCommand::LoclistNext { count } => {
+                let delta = isize::try_from(*count).unwrap_or(1);
+                self.quickfix.step(true, delta, ctx);
+            }
+            ExCommand::LoclistPrev { count } => {
+                let delta = isize::try_from(*count).unwrap_or(1);
+                self.quickfix.step(true, -delta, ctx);
+            }
+            ExCommand::LoclistList => self.quickfix.print_list(true, ctx),
+            ExCommand::LoclistJump { index } => self.quickfix.jump_one_based(true, *index, ctx),
+            ExCommand::Grep { pattern, local } => {
+                self.quickfix
+                    .run_grep(pattern, *local, self.workspace_root.as_ref(), ctx);
+            }
+            ExCommand::QuickfixExpr { expr, local } => {
+                self.quickfix.run_expr(
+                    expr.as_deref(),
+                    *local,
+                    self.workspace_root.as_ref(),
+                    ctx,
+                );
+            }
+            ExCommand::DiffThis => self.diff.diff_this(self.origin(), ctx),
+            ExCommand::DiffOff { all } => self.diff.diff_off(*all, self.origin(), ctx),
+            ExCommand::DiffSplit { path, direction } => {
+                self.diff.diff_split(
+                    path.as_deref(),
+                    *direction,
+                    self.workspace_root.as_ref(),
+                    self.origin(),
+                    ctx,
+                );
+            }
+            ExCommand::DiffGet => self.diff.apply_hunk(true, self.origin(), ctx),
+            ExCommand::DiffPut => self.diff.apply_hunk(false, self.origin(), ctx),
+            ExCommand::DiffUpdate => self.diff.refresh_diff(self.origin(), ctx),
             ExCommand::Unknown(raw) => {
                 ctx.set_status_message(Some(format!("E492: Not an editor command: {raw}")));
             }
@@ -906,8 +972,12 @@ impl ModeVimPlugin {
             self.sync_pending_spec(ctx);
             return PluginDispatch::Pending;
         }
-        if c == 'z' && self.pending.operator.is_none() {
-            self.pending.prefix = Some(PendingPrefix::Z);
+        if matches!(c, ']' | '[' | 'z') && self.pending.operator.is_none() {
+            self.pending.prefix = Some(match c {
+                ']' => PendingPrefix::RightBracket,
+                '[' => PendingPrefix::LeftBracket,
+                _ => PendingPrefix::Z,
+            });
             self.sync_pending_spec(ctx);
             return PluginDispatch::Pending;
         }
@@ -933,6 +1003,16 @@ impl ModeVimPlugin {
         }
 
         if let Some(op) = self.pending.operator {
+            if op == Operator::Delete && c == 'o' {
+                self.clear_pending(ctx);
+                self.diff.apply_hunk(true, self.origin(), ctx);
+                return PluginDispatch::Handled;
+            }
+            if op == Operator::Delete && c == 'p' {
+                self.clear_pending(ctx);
+                self.diff.apply_hunk(false, self.origin(), ctx);
+                return PluginDispatch::Handled;
+            }
             if c == op.key_char() {
                 let count = self.pending.effective_count();
                 let reg = self.pending.register;
@@ -1102,14 +1182,14 @@ impl ModeVimPlugin {
             PendingPrefix::Z => {
                 let raw_count = self.pending.raw_count();
                 self.clear_pending(ctx);
-                let align = match c {
-                    'z' => Some(ScrollAlign::Center),
-                    't' => Some(ScrollAlign::Top),
-                    'b' => Some(ScrollAlign::Bottom),
-                    _ => None,
-                };
-                if let Some(align) = align {
-                    self.apply_scroll_align(align, raw_count, snap, ctx);
+                match c {
+                    'z' => self.apply_scroll_align(ScrollAlign::Center, raw_count, snap, ctx),
+                    't' => self.apply_scroll_align(ScrollAlign::Top, raw_count, snap, ctx),
+                    'b' => self.apply_scroll_align(ScrollAlign::Bottom, raw_count, snap, ctx),
+                    'g' => self.spell.mark_good(self.origin(), ctx),
+                    'w' => self.spell.mark_bad(self.origin(), ctx),
+                    '=' => self.spell.open_suggestions(ctx),
+                    _ => {}
                 }
                 PluginDispatch::Handled
             }
@@ -1171,6 +1251,26 @@ impl ModeVimPlugin {
                 PluginDispatch::Handled
             }
             PendingPrefix::Window => PluginDispatch::Handled,
+            PendingPrefix::RightBracket => {
+                let count = self.pending.effective_count();
+                self.clear_pending(ctx);
+                match c {
+                    'c' => self.diff.jump_hunk(true, count, self.origin(), ctx),
+                    's' => self.spell.jump_misspelling(true, count, self.origin(), ctx),
+                    _ => {}
+                }
+                PluginDispatch::Handled
+            }
+            PendingPrefix::LeftBracket => {
+                let count = self.pending.effective_count();
+                self.clear_pending(ctx);
+                match c {
+                    'c' => self.diff.jump_hunk(false, count, self.origin(), ctx),
+                    's' => self.spell.jump_misspelling(false, count, self.origin(), ctx),
+                    _ => {}
+                }
+                PluginDispatch::Handled
+            }
         }
     }
 
@@ -2238,6 +2338,8 @@ impl Plugin for ModeVimPlugin {
         if self.owns_cmdline(ctx) {
             ctx.clear_overlay();
         }
+        self.quickfix.force_close_overlay(ctx);
+        self.spell.close_overlay(ctx);
         self.cmdline_input.clear();
         self.transition_mode(VimMode::Normal, ctx);
     }
@@ -2245,12 +2347,13 @@ impl Plugin for ModeVimPlugin {
     fn on_config_change(
         &mut self,
         settings: Option<&serde_json::Value>,
-        _ctx: &mut PluginContext<'_>,
+        ctx: &mut PluginContext<'_>,
     ) {
         self.workspace_root = settings
             .and_then(|s| s.get("workspace_root"))
             .and_then(serde_json::Value::as_str)
             .and_then(|raw| Uri::parse(raw).or_else(|_| Uri::file(raw)).ok());
+        self.spell.apply_settings(settings, self.origin(), ctx);
     }
 
     fn handle_intent(
@@ -2259,7 +2362,15 @@ impl Plugin for ModeVimPlugin {
         ctx: &mut PluginContext<'_>,
     ) -> PluginDispatch {
         match ctx.focus_target() {
-            FocusTarget::Overlay(_) => PluginDispatch::Pass,
+            FocusTarget::Overlay(id) => {
+                if id == quickfix::QF_OVERLAY_ID {
+                    self.quickfix.handle_overlay_intent(intent, ctx)
+                } else if id == spell::SPELL_OVERLAY_ID {
+                    self.spell.handle_overlay_intent(intent, self.origin(), ctx)
+                } else {
+                    PluginDispatch::Pass
+                }
+            }
             FocusTarget::CommandLine => {
                 if self.owns_cmdline(ctx) {
                     self.handle_cmdline_intent(intent, ctx)
@@ -2297,6 +2408,12 @@ impl Plugin for ModeVimPlugin {
     }
 
     fn on_transaction(&mut self, receipt: &TransactionReceipt, ctx: &mut PluginContext<'_>) {
+        if receipt.text_changed {
+            self.diff
+                .on_transaction_text_changed(receipt.buffer_id, self.origin(), ctx);
+            self.spell
+                .refresh_buffer_id(receipt.buffer_id, self.origin(), ctx);
+        }
         if self.mode != VimMode::Normal || !receipt.text_changed {
             return;
         }
@@ -2315,12 +2432,23 @@ impl Plugin for ModeVimPlugin {
         }
     }
 
+    fn on_buffer_open(&mut self, buffer_id: BufferId, ctx: &mut PluginContext<'_>) {
+        self.diff.on_buffer_or_focus_event(self.origin(), ctx);
+        self.spell.refresh_buffer_id(buffer_id, self.origin(), ctx);
+    }
+
     fn on_system_response(
         &mut self,
         id: Option<&RequestId>,
         response: &SystemResponse,
         ctx: &mut PluginContext<'_>,
     ) {
+        if self.quickfix.on_system_response(id, response, ctx) {
+            return;
+        }
+        if self.diff.on_system_response(id, response, ctx) {
+            return;
+        }
         match response {
             SystemResponse::Read {
                 uri,
@@ -2433,6 +2561,16 @@ impl Plugin for ModeVimPlugin {
         current: &FocusTarget,
         ctx: &mut PluginContext<'_>,
     ) {
+        if !matches!(current, FocusTarget::Overlay(id) if id == quickfix::QF_OVERLAY_ID) {
+            self.quickfix.clear_stale_overlay_state();
+        }
+        if !matches!(current, FocusTarget::Overlay(id) if id == spell::SPELL_OVERLAY_ID) {
+            self.spell.clear_stale_overlay_state();
+        }
+        self.diff.on_buffer_or_focus_event(self.origin(), ctx);
+        if matches!(current, FocusTarget::BufferView(_)) {
+            self.spell.refresh_active_buffer(self.origin(), ctx);
+        }
         if *current == FocusTarget::CommandLine
             && matches!(self.mode, VimMode::Command | VimMode::Search)
         {
