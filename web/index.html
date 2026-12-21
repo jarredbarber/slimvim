@@ -400,6 +400,55 @@
         right: 10px;
         pointer-events: none;
       }
+      .lsp-overlay {
+        position: absolute;
+        top: 12px;
+        right: 16px;
+        z-index: 20;
+        min-width: 240px;
+        max-width: 480px;
+        max-height: 260px;
+        overflow: auto;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: var(--surface);
+        color: var(--text);
+        font-family: var(--font-mono);
+        font-size: 12px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      }
+      .lsp-overlay[hidden] {
+        display: none;
+      }
+      .lsp-overlay-title {
+        padding: 6px 10px;
+        font-weight: 700;
+        color: var(--accent);
+        border-bottom: 1px solid var(--border);
+      }
+      .lsp-overlay-body {
+        padding: 6px 10px;
+        white-space: pre-wrap;
+      }
+      .lsp-overlay-list {
+        list-style: none;
+        margin: 0;
+        padding: 4px 0;
+      }
+      .lsp-overlay-item {
+        display: flex;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 4px 10px;
+        cursor: pointer;
+      }
+      .lsp-overlay-item.is-selected {
+        background: rgba(246, 193, 119, 0.18);
+        color: var(--accent);
+      }
+      .lsp-overlay-detail {
+        color: var(--muted);
+      }
     </style>
   </head>
   <body>
@@ -448,6 +497,7 @@
       <main class="canvas-wrap">
         <canvas id="editor-canvas" tabindex="0"></canvas>
         <div id="dom-touch-root" class="dom-touch-root" hidden></div>
+        <div id="lsp-overlay" class="lsp-overlay" role="dialog" hidden></div>
       </main>
     </div>
     <script type="module" src="/src/main.ts"></script>

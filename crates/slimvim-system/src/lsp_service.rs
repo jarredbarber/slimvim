@@ -10,7 +10,7 @@ use slimvim_protocol::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
-use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot, watch};
 
 use crate::file_service::FileServiceError;
 use crate::path_guard::resolve_candidate_within_canon_root;
@@ -54,6 +54,15 @@ impl LspStreamManager {
     }
 
     pub async fn start(&self, req: LspStreamStart) -> Result<u64, SystemError> {
+        let (stream_id, ready_tx) = self.start_gated(req).await?;
+        let _ = ready_tx.send(());
+        Ok(stream_id)
+    }
+
+    pub async fn start_gated(
+        &self,
+        req: LspStreamStart,
+    ) -> Result<(u64, oneshot::Sender<()>), SystemError> {
         if req.command.is_empty()
             || req.command.trim().is_empty()
             || req.command.chars().any(char::is_control)
@@ -117,6 +126,7 @@ impl LspStreamManager {
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
 
         let stream_id = req.stream_id;
         let events_tx = self.events_tx.clone();
@@ -124,6 +134,7 @@ impl LspStreamManager {
 
         let join_handle = tokio::spawn(async move {
             let _done = DoneGuard(done_tx);
+            let _ = ready_rx.await;
             run_lsp_stdio_loop(
                 stream_id,
                 child,
@@ -163,7 +174,7 @@ impl LspStreamManager {
             },
         );
 
-        Ok(stream_id)
+        Ok((stream_id, ready_tx))
     }
 
     pub async fn send_chunk(&self, chunk: LspStreamChunk) -> Result<(), SystemError> {
@@ -252,6 +263,30 @@ impl LspStreamManager {
         }
 
         Ok(cancel.stream_id)
+    }
+
+    pub async fn shutdown_all(&self) {
+        let streams: Vec<ActiveLspStream> = {
+            let mut guard = self
+                .streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.drain().map(|(_, s)| s).collect()
+        };
+
+        for mut stream in streams {
+            {
+                let mut stdin_guard = stream.stdin.lock().await;
+                *stdin_guard = None;
+            }
+            let _ = stream.cancel_tx.send(true);
+            if tokio::time::timeout(CANCEL_REAP_TIMEOUT, stream.done_rx.wait_for(|&done| done))
+                .await
+                .is_err()
+            {
+                stream.abort_handle.abort();
+            }
+        }
     }
 
     pub fn cancel_all_sync(&self) {

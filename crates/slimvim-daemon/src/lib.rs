@@ -1,7 +1,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 pub use slimvim_system::{
-    exec_service, file_service, path_guard, search_service, watch_service,
+    exec_service, file_service, lsp_service, path_guard, search_service, watch_service,
 };
 pub mod ws;
 

@@ -9,21 +9,25 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use slimvim_protocol::{
-    ErrorCode, JSONRPC_VERSION, ProtocolError, RequestId, SystemRequest, SystemRequestEnvelope,
-    SystemResponse, SystemResponseEnvelope, WatchEvent,
+    ErrorCode, JSONRPC_VERSION, LspStreamChunk, ProtocolError, RequestId, SystemRequest,
+    SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope, WatchEvent,
 };
+use slimvim_system::SystemEvent;
 use slimvim_system::config_service::load_workspace_config_response;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::debug;
 
 use crate::AppState;
 use crate::exec_service::{ExecParams, run_exec};
+use crate::lsp_service::LspStreamManager;
 use crate::search_service::{SearchParams, run_search};
 
 const OUTBOUND_CHANNEL_CAP: usize = 512;
 const WATCH_CHANNEL_CAP: usize = 256;
+const LSP_EVENT_CHANNEL_CAP: usize = 512;
+const LSP_STDIN_CHANNEL_CAP: usize = 512;
 const CANCEL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct ActiveTask {
@@ -205,6 +209,13 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
 
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<SystemResponseEnvelope>(OUTBOUND_CHANNEL_CAP);
     let (watch_tx, mut watch_rx) = mpsc::channel::<WatchEvent>(WATCH_CHANNEL_CAP);
+    let (lsp_events_tx, mut lsp_events_rx) = broadcast::channel::<SystemEvent>(LSP_EVENT_CHANNEL_CAP);
+    let lsp_manager = LspStreamManager::new(
+        state.file_service.canon_root().to_path_buf(),
+        lsp_events_tx,
+    );
+    let (lsp_stdin_tx, mut lsp_stdin_rx) =
+        mpsc::channel::<(RequestId, LspStreamChunk)>(LSP_STDIN_CHANNEL_CAP);
 
     state.watch_manager.register_connection(conn_id, watch_tx);
 
@@ -225,6 +236,37 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
             let env = SystemResponseEnvelope::new(None, SystemResponse::WatchEvent(ev));
             if watch_outbound.send(env).await.is_err() {
                 break;
+            }
+        }
+    });
+
+    let lsp_outbound = outbound_tx.clone();
+    let lsp_forwarder = tokio::spawn(async move {
+        loop {
+            match lsp_events_rx.recv().await {
+                Ok(ev) => {
+                    let env = SystemResponseEnvelope::new(None, ev.into_response());
+                    if lsp_outbound.send(env).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let lsp_stdin_manager = lsp_manager.clone();
+    let lsp_stdin_outbound = outbound_tx.clone();
+    let lsp_stdin_task = tokio::spawn(async move {
+        while let Some((req_id, chunk)) = lsp_stdin_rx.recv().await {
+            if let Err(err) = lsp_stdin_manager.send_chunk(chunk).await {
+                let _ = lsp_stdin_outbound
+                    .send(SystemResponseEnvelope::new(
+                        Some(req_id),
+                        SystemResponse::Error(err.to_protocol_error()),
+                    ))
+                    .await;
             }
         }
     });
@@ -305,6 +347,108 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
                             ))
                             .await;
                     }
+                    SystemRequest::LspStreamStart(start) => {
+                        match lsp_manager.start_gated(start).await {
+                            Ok((stream_id, ready_tx)) => {
+                                let _ = outbound_tx
+                                    .send(SystemResponseEnvelope::new(
+                                        Some(req_id),
+                                        SystemResponse::LspStreamStarted { stream_id },
+                                    ))
+                                    .await;
+                                let _ = ready_tx.send(());
+                            }
+                            Err(err) => {
+                                let _ = outbound_tx
+                                    .send(SystemResponseEnvelope::new(
+                                        Some(req_id),
+                                        SystemResponse::Error(err.to_protocol_error()),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    }
+                    SystemRequest::LspStreamChunk(chunk) => {
+                        if chunk.is_stderr {
+                            let _ = outbound_tx
+                                .send(SystemResponseEnvelope::new(
+                                    Some(req_id),
+                                    SystemResponse::Error(ProtocolError {
+                                        code: ErrorCode::InvalidRequest,
+                                        message: "inbound LSP stdin chunk cannot have is_stderr=true"
+                                            .to_owned(),
+                                        retryable: false,
+                                    }),
+                                ))
+                                .await;
+                        } else if let Err(try_err) = lsp_stdin_tx.try_send((req_id.clone(), chunk)) {
+                            let (code, message, retryable) = match try_err {
+                                mpsc::error::TrySendError::Full(_) => (
+                                    ErrorCode::IoError,
+                                    "LSP stdin queue backpressure limit exceeded".to_owned(),
+                                    true,
+                                ),
+                                mpsc::error::TrySendError::Closed(_) => (
+                                    ErrorCode::InvalidRequest,
+                                    "LSP stdin worker is closed".to_owned(),
+                                    false,
+                                ),
+                            };
+                            let _ = outbound_tx
+                                .send(SystemResponseEnvelope::new(
+                                    Some(req_id),
+                                    SystemResponse::Error(ProtocolError {
+                                        code,
+                                        message,
+                                        retryable,
+                                    }),
+                                ))
+                                .await;
+                        }
+                    }
+                    SystemRequest::LspStreamCancel(cancel) => {
+                        let lsp_clone = lsp_manager.clone();
+                        let outbound_clone = outbound_tx.clone();
+                        let active_clone = Arc::clone(&active_requests);
+                        let id_for_task = req_id.clone();
+                        let (cancel_tx, _cancel_rx) = watch::channel(false);
+                        let (done_tx, done_rx) = watch::channel(false);
+
+                        let join_handle = tokio::spawn(async move {
+                            let _done = DoneGuard(done_tx);
+                            let response = match lsp_clone.cancel(cancel).await {
+                                Ok(stream_id) => SystemResponse::LspStreamCanceled { stream_id },
+                                Err(err) => SystemResponse::Error(err.to_protocol_error()),
+                            };
+                            {
+                                let mut guard = active_clone
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                guard.remove(&id_for_task);
+                            }
+                            let _ = outbound_clone
+                                .send(SystemResponseEnvelope::new(Some(id_for_task), response))
+                                .await;
+                        });
+
+                        let replaced = {
+                            let mut guard = active_requests
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.insert(
+                                req_id,
+                                ActiveTask {
+                                    cancel_tx,
+                                    done_rx,
+                                    abort_handle: join_handle.abort_handle(),
+                                },
+                            )
+                        };
+                        if let Some(prev) = replaced {
+                            let _ = prev.cancel_tx.send(true);
+                            prev.abort_handle.abort();
+                        }
+                    }
                     request => {
                         let state_clone = state.clone();
                         let outbound_clone = outbound_tx.clone();
@@ -356,6 +500,9 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
     }
 
     state.watch_manager.unregister_connection(conn_id);
+    drop(lsp_stdin_tx);
+    lsp_stdin_task.abort();
+    lsp_manager.shutdown_all().await;
     {
         let mut guard = active_requests
             .lock()
@@ -365,6 +512,7 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
             task.abort_handle.abort();
         }
     }
+    lsp_forwarder.abort();
     watch_forwarder.abort();
     writer_task.abort();
 }

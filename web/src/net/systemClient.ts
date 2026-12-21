@@ -51,6 +51,18 @@ export interface SystemRequestEnvelope {
   params: Record<string, unknown>;
 }
 
+export interface LspStreamChunkPayload {
+  stream_id: number;
+  payload: string;
+  is_stderr: boolean;
+}
+
+export interface LspStreamExitPayload {
+  stream_id: number;
+  exit_code: number | null;
+  reason: string | null;
+}
+
 export type SystemResponseEnvelope =
   | { jsonrpc: string; id: number | string | null; kind: 'stat'; result: FileMetadata }
   | { jsonrpc: string; id: number | string | null; kind: 'read'; result: ReadResult }
@@ -60,6 +72,12 @@ export type SystemResponseEnvelope =
   | { jsonrpc: string; id: number | string | null; kind: 'watch_ack'; result: { uri: string } }
   | { jsonrpc: string; id: number | string | null; kind: 'unwatch_ack'; result: { uri: string } }
   | { jsonrpc: string; id: number | string | null; kind: 'watch_event'; result: unknown }
+  | { jsonrpc: string; id: number | string | null; kind: 'lsp_stream_started'; result: { stream_id: number } }
+  | { jsonrpc: string; id: number | string | null; kind: 'lsp_stream_chunk'; result: LspStreamChunkPayload }
+  | { jsonrpc: string; id: number | string | null; kind: 'lsp_stream_canceled'; result: { stream_id: number } }
+  | { jsonrpc: string; id: number | string | null; kind: 'lsp_stream_exit'; result: LspStreamExitPayload }
+  | { jsonrpc: string; id: number | string | null; kind: 'config'; result: unknown }
+  | { jsonrpc: string; id: number | string | null; kind: 'canceled'; result: { target_id: number | string } }
   | { jsonrpc: string; id: number | string | null; kind: 'error'; result: ProtocolError };
 
 interface PendingRequest {
@@ -71,19 +89,22 @@ export class SystemClient {
   private readonly url: string;
   private ws: WebSocket | null = null;
   private nextId = 1;
-  private readonly pending = new Map<number, PendingRequest>();
+  private readonly pending = new Map<string | number, PendingRequest>();
   private readonly onStatusChange?: (connected: boolean, error?: string) => void;
   private readonly onWatchEvent?: (envelope: SystemResponseEnvelope) => void;
+  private readonly onSystemResponse?: (envelope: SystemResponseEnvelope) => void;
   private closedByCaller = false;
 
   constructor(options: {
     url: string;
     onStatusChange?: (connected: boolean, error?: string) => void;
     onWatchEvent?: (envelope: SystemResponseEnvelope) => void;
+    onSystemResponse?: (envelope: SystemResponseEnvelope) => void;
   }) {
     this.url = options.url;
     this.onStatusChange = options.onStatusChange;
     this.onWatchEvent = options.onWatchEvent;
+    this.onSystemResponse = options.onSystemResponse;
   }
 
   isConnected(): boolean {
@@ -121,13 +142,15 @@ export class SystemClient {
           this.onWatchEvent?.(parsed);
           return;
         }
-        if (typeof parsed.id === 'number') {
+        if (parsed.id !== null && parsed.id !== undefined) {
           const entry = this.pending.get(parsed.id);
           if (entry) {
             this.pending.delete(parsed.id);
             entry.resolve(parsed);
+            return;
           }
         }
+        this.onSystemResponse?.(parsed);
       });
 
       ws.addEventListener('error', () => {
@@ -154,29 +177,37 @@ export class SystemClient {
     });
   }
 
-  async request(method: string, params: Record<string, unknown>): Promise<SystemResponseEnvelope> {
+  async request(method: string, params?: Record<string, unknown>): Promise<SystemResponseEnvelope> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error('SystemClient is not connected');
     }
-    const id = this.nextId;
+    const id = `web-${this.nextId}`;
     this.nextId += 1;
 
     return new Promise<SystemResponseEnvelope>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.ws?.send(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          id,
-          method,
-          params,
-        }),
-      );
+      const payload: Record<string, unknown> = {
+        jsonrpc: '2.0',
+        id,
+        method,
+      };
+      if (params !== undefined) {
+        payload.params = params;
+      }
+      this.ws?.send(JSON.stringify(payload));
     });
   }
 
   async sendEnvelope(envelope: SystemRequestEnvelope): Promise<SystemResponseEnvelope> {
     const resp = await this.request(envelope.method, envelope.params);
     return { ...resp, id: envelope.id };
+  }
+
+  sendRawEnvelope(envelope: unknown): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    this.ws.send(JSON.stringify(envelope));
   }
 
   async watch(uri: string, recursive = true): Promise<string> {

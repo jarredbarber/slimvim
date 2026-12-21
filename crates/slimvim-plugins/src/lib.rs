@@ -10,6 +10,7 @@ pub mod context;
 pub mod fuzzy;
 pub mod host;
 pub mod keymap;
+pub mod lsp_client;
 pub mod mode_touch;
 pub mod mode_vim;
 pub mod picker;
@@ -38,6 +39,7 @@ pub use keymap::{
     ChordOutcome, KeymapEntry, KeymapError, KeymapResolver, KeymapSource, PendingOperator,
     PendingOperatorSpec, ResolvedBinding, normalize_key_chord, parse_key_sequence,
 };
+pub use lsp_client::{LspClientPlugin, LspFrameError, LspFramer, LspServerConfig, PositionEncoding};
 pub use mode_touch::ModeTouchPlugin;
 pub use mode_vim::{
     ExCommand, ModeVimPlugin, Motion, Operator, RegisterEntry, RegisterKind, RegisterStore,

@@ -184,6 +184,17 @@ fn utf16_utf8_conversion_handles_ascii_cjk_emoji_and_invalid_bounds() {
     assert_eq!((line, col16), (1, 7));
     assert_eq!(buf.line_col_utf16_to_utf8_byte(1, 7), 11 + 5 + 4);
     assert_eq!(buf.line_col_utf16_to_utf8_byte(999, 999), text.len());
+
+    // Line/column UTF-8 roundtrip and clamping on line 1 ("line2🦀end")
+    let (line8, col8) = buf.utf8_byte_to_line_col_utf8(11 + 5 + 4);
+    assert_eq!((line8, col8), (1, 9));
+    assert_eq!(buf.line_col_utf8_to_utf8_byte(1, 9), 11 + 5 + 4);
+    // Mid-UTF-8 column inside 🦀 snaps to char boundary without panicking
+    let mid_utf8_col = buf.line_col_utf8_to_utf8_byte(1, 7);
+    assert!(text.is_char_boundary(mid_utf8_col));
+    assert_eq!(mid_utf8_col, 11 + 5);
+    assert_eq!(buf.line_col_utf8_to_utf8_byte(1, 999), text.len());
+    assert_eq!(buf.line_col_utf8_to_utf8_byte(999, 999), text.len());
 }
 
 #[test]
