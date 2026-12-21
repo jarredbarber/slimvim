@@ -3,7 +3,7 @@ use slimvim_core::{
     Buffer, Decoration, DecorationKind, Selection, SplitDirection, SplitNode, ViewId, ViewState,
     VisualProjection, VisualRow, Workspace,
 };
-use slimvim_plugins::{OverlayKind, OverlaySpec, ResolvedTheme};
+use slimvim_plugins::{DisplayOptions, OverlayKind, OverlaySpec, ResolvedTheme};
 use slimvim_protocol::{RgbaColor, ThemeTokens};
 use slimvim_syntax::HighlightSpan;
 
@@ -86,23 +86,8 @@ pub struct HitTarget {
     pub in_gutter: bool,
 }
 
-/// Display flags controlling gutter line numbers and cursor-line highlight.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RenderOptions {
-    pub number: bool,
-    pub relativenumber: bool,
-    pub cursorline: bool,
-}
-
-impl Default for RenderOptions {
-    fn default() -> Self {
-        Self {
-            number: true,
-            relativenumber: false,
-            cursorline: true,
-        }
-    }
-}
+/// Alias for `slimvim_plugins::DisplayOptions` controlling gutter line numbers and cursor-line highlight.
+pub type RenderOptions = DisplayOptions;
 
 /// Dynamic editor UI state passed into `RenderFrame::rebuild_with_context`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -113,7 +98,7 @@ pub struct FrameContext<'a> {
     pub active_overlay: Option<&'a OverlaySpec>,
     pub read_only: bool,
     pub workspace_root: Option<&'a str>,
-    pub options: RenderOptions,
+    pub options: DisplayOptions,
 }
 
 #[derive(Debug, Clone)]

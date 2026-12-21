@@ -24,7 +24,7 @@ use slimvim_render::RenderError;
 use slimvim_render::atlas::{GlyphAtlas, clamp_dpr};
 use slimvim_render::frame::{
     FrameContext, GLYPH_STRIDE_FLOATS, HitTarget, LayerKind, QUAD_STRIDE_FLOATS, RenderFrame,
-    RenderLayer, RenderOptions, ensure_view_cursor_visible, format_display_path,
+    RenderLayer, ensure_view_cursor_visible, format_display_path,
     sync_workspace_viewports_with_gutter,
 };
 use slimvim_render::primitives::PRIMITIVE_STRIDE_FLOATS;
@@ -1544,7 +1544,6 @@ impl EditorEngine {
             .keymap_resolver()
             .pending_operator()
             .map(|p| p.operator.as_str());
-        let display = self.host.display_options();
         let ctx = FrameContext {
             active_mode: self.host.active_mode(),
             pending_operator: pending_op,
@@ -1552,11 +1551,7 @@ impl EditorEngine {
             active_overlay: self.host.active_overlay(),
             read_only: self.read_only,
             workspace_root: self.workspace_root.as_deref(),
-            options: RenderOptions {
-                number: display.number,
-                relativenumber: display.relativenumber,
-                cursorline: display.cursorline,
-            },
+            options: self.host.display_options(),
         };
         self.frame.rebuild_with_context(
             self.host.workspace(),
