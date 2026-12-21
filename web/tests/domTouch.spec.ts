@@ -585,3 +585,126 @@ test('DomTouchView enforces read-only lock contention across tabs and allows Tak
     await daemon.stop();
   }
 });
+
+test('DomTouchView restores focus when conflict modal closes, syncs overlays, and applies dynamic Config theme', async ({
+  browser,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'touch modal base\n' });
+  const context = await browser.newContext(MOBILE_CONTEXT);
+  const page = await context.newPage();
+
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  try {
+    // Capture WebSocket instance so test can simulate an unsolicited dynamic Config push
+    await page.addInitScript(() => {
+      const OrigWs = window.WebSocket;
+      (window as unknown as { __slimvimSockets?: WebSocket[] }).__slimvimSockets = [];
+      window.WebSocket = class extends OrigWs {
+        constructor(url: string | URL, protocols?: string | string[]) {
+          super(url, protocols);
+          (window as unknown as { __slimvimSockets: WebSocket[] }).__slimvimSockets.push(this);
+        }
+      } as typeof WebSocket;
+    });
+
+    await page.goto(`${daemon.url}/?file=${encodeURIComponent(daemon.targetFile)}&view=touch`);
+    await page.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(
+        s &&
+          s.isReady() &&
+          s.isConnected() &&
+          s.viewKind() === 'dom-touch' &&
+          s.activeUri()?.endsWith('note.txt'),
+      );
+    });
+
+    // 1. Dynamic SystemResponse::Config applies DomTouchView CSS theme variables
+    await page.evaluate(() => {
+      const sockets = (window as unknown as { __slimvimSockets?: WebSocket[] }).__slimvimSockets ?? [];
+      const ws = sockets.at(-1);
+      if (!ws) throw new Error('missing WebSocket');
+      const payload = {
+        jsonrpc: '2.0',
+        id: null,
+        kind: 'config',
+        result: {
+          version: 1,
+          enabled_plugins: [],
+          disabled_plugins: [],
+          plugin_settings: {},
+          keymaps: [],
+          theme: {
+            name: 'dynamic-push',
+            appearance: 'light',
+            background: '#f5f2eb',
+            foreground: '#1e1e2e',
+            selection: '#d2e3fc',
+            cursor: '#e06c75',
+            gutter_fg: '#6c7086',
+            gutter_bg: '#e6e2d8',
+            line_highlight: '#ebe7de',
+            status_bg: '#dcd7cc',
+            status_fg: '#1e1e2e',
+            syntax: {},
+            diagnostics: {},
+          },
+          max_file_bytes: 16777216,
+          max_syntax_bytes: 4194304,
+        },
+      };
+      ws.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(payload) }));
+    });
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          getComputedStyle(document.getElementById('dom-touch-root')!)
+            .getPropertyValue('--slimvim-bg')
+            .trim(),
+        ),
+      )
+      .toBe('#f5f2eb');
+
+    // 2. Overlay syncs in dom-touch mode (including during syncLayout on resize)
+    await page.evaluate(() => window.__slimvim!.dispatchCommand('picker.files'));
+    await expect(page.locator('#lsp-overlay')).toBeVisible();
+    await expect(page.locator('#lsp-overlay')).toContainText('note.txt');
+    await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+    await expect(page.locator('#lsp-overlay')).toBeVisible();
+    await page.evaluate(() => window.__slimvim!.dispatchCommand('picker.close'));
+    await expect(page.locator('#lsp-overlay')).toBeHidden();
+
+    // 3. Closing conflict modal in dom-touch mode restores focus to .dom-touch-surface
+    await page.evaluate(() => {
+      const row0 = document.querySelector('.dom-touch-row[data-line="0"]')!;
+      (row0.firstChild as Text).data = 'touch local edit';
+    });
+    await page.waitForFunction(() => window.__slimvim?.activeText() === 'touch local edit\n');
+    fs.writeFileSync(daemon.targetFile, 'touch remote edit\n', 'utf8');
+
+    expect(await page.evaluate(() => window.__slimvim!.save())).toBe(false);
+    const modal = page.locator('#conflict-modal');
+    await expect(modal).toBeVisible();
+
+    await modal.locator('[data-conflict-action="dismiss"]').click();
+    await expect(modal).toBeHidden();
+
+    const focusedSurface = await page.evaluate(() => {
+      const surface = document.querySelector('.dom-touch-surface');
+      return Boolean(surface && document.activeElement === surface);
+    });
+    expect(focusedSurface).toBe(true);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await context.close();
+    await daemon.stop();
+  }
+});

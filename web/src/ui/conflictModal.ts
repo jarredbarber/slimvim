@@ -75,7 +75,7 @@ function suggestSaveAsUri(uri: string): string {
 
 export class ConflictModalController {
   private readonly appRoot: HTMLElement;
-  private readonly returnFocusEl: HTMLElement;
+  private readonly returnFocus: () => { focus: () => void };
   private readonly callbacks: ConflictActionCallbacks;
 
   private readonly backdrop: HTMLDivElement;
@@ -118,11 +118,12 @@ export class ConflictModalController {
 
   constructor(options: {
     appRoot: HTMLElement;
-    returnFocusEl: HTMLElement;
+    returnFocusEl: HTMLElement | (() => { focus: () => void });
     callbacks: ConflictActionCallbacks;
   }) {
     this.appRoot = options.appRoot;
-    this.returnFocusEl = options.returnFocusEl;
+    const focusTarget = options.returnFocusEl;
+    this.returnFocus = typeof focusTarget === 'function' ? focusTarget : () => focusTarget;
     this.callbacks = options.callbacks;
 
     this.externalBannerEl = document.getElementById('external-banner');
@@ -388,7 +389,7 @@ export class ConflictModalController {
       this.appRoot.inert = false;
       if (this.wasOpen) {
         this.wasOpen = false;
-        this.returnFocusEl.focus();
+        this.returnFocus().focus();
       }
       return;
     }
