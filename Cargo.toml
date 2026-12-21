@@ -4,6 +4,7 @@ members = [
     "crates/slimvim-syntax",
     "crates/slimvim-protocol",
     "crates/slimvim-core",
+    "crates/slimvim-plugins",
     "crates/slimvim-wasm",
     "crates/slimvim-daemon",
 ]

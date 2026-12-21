@@ -9,8 +9,8 @@ use slimvim_daemon::{
     AppState, DEFAULT_MAX_FILE_BYTES, DaemonConfig, HEALTH_ROUTE, WS_ROUTE, build_router,
 };
 use slimvim_protocol::{
-    BaseRevision, ErrorCode, RequestId, SystemRequest, SystemRequestEnvelope, SystemResponse,
-    SystemResponseEnvelope, Uri, WatchEvent,
+    BaseRevision, ConfigFile, ErrorCode, RequestId, SystemRequest, SystemRequestEnvelope,
+    SystemResponse, SystemResponseEnvelope, ThemeAppearance, Uri, WatchEvent,
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -806,4 +806,82 @@ async fn static_dir_serving_returns_index_and_fallback() {
         .await
         .unwrap_or_else(|e| panic!("fallback text: {e}"));
     assert_eq!(fb_body, index_html);
+}
+
+#[tokio::test]
+async fn get_config_loads_workspace_files_falls_back_to_default_and_rejects_malformed() {
+    let srv = spawn_daemon(|_| {}).await;
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|s| panic!("ws connect failed: {s}"));
+
+    // 1. Default fallback when no config file exists.
+    let resp = rpc_call(&mut ws, 1, SystemRequest::GetConfig).await;
+    assert_eq!(resp, SystemResponse::Config(Box::default()));
+
+    // 2. Valid JSON config (`slimvim.json`).
+    let json_path = srv.canon_root.join("slimvim.json");
+    std::fs::write(
+        &json_path,
+        r##"{"enabled_plugins":["mode_touch"],"theme":{"appearance":"light","background":"#fff"}}"##,
+    )
+    .unwrap_or_else(|e| panic!("write slimvim.json: {e}"));
+    let resp = rpc_call(&mut ws, 2, SystemRequest::GetConfig).await;
+    match resp {
+        SystemResponse::Config(cfg) => {
+            assert_eq!(cfg.enabled_plugins, vec!["mode_touch"]);
+            assert_eq!(cfg.theme.appearance, ThemeAppearance::Light);
+            assert_eq!(cfg.theme.background, "#fff");
+            assert_eq!(cfg.version, ConfigFile::default().version);
+        }
+        other => panic!("expected Config response, got {other:?}"),
+    }
+
+    // 3. `.slimvim.toml` takes precedence over `slimvim.json`.
+    let toml_path = srv.canon_root.join(".slimvim.toml");
+    std::fs::write(
+        &toml_path,
+        r##"
+enabled_plugins = ["mode_vim", "lsp_client"]
+[theme]
+name = "workspace-toml"
+"##,
+    )
+    .unwrap_or_else(|e| panic!("write .slimvim.toml: {e}"));
+    let resp = rpc_call(&mut ws, 3, SystemRequest::GetConfig).await;
+    match resp {
+        SystemResponse::Config(cfg) => {
+            assert_eq!(cfg.enabled_plugins, vec!["mode_vim", "lsp_client"]);
+            assert_eq!(cfg.theme.name, "workspace-toml");
+        }
+        other => panic!("expected Config response, got {other:?}"),
+    }
+
+    // 4. Malformed config syntax returns ErrorCode::InvalidRequest.
+    std::fs::write(&toml_path, "version = 99\n")
+        .unwrap_or_else(|e| panic!("write malformed .slimvim.toml: {e}"));
+    let resp = rpc_call(&mut ws, 4, SystemRequest::GetConfig).await;
+    match resp {
+        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::InvalidRequest),
+        other => panic!("expected InvalidRequest error, got {other:?}"),
+    }
+    std::fs::remove_file(&toml_path).unwrap_or_else(|e| panic!("rm .slimvim.toml: {e}"));
+    std::fs::remove_file(&json_path).unwrap_or_else(|e| panic!("rm slimvim.json: {e}"));
+
+    // 5. Symlinked config outside workspace root is rejected via path_guard.
+    #[cfg(unix)]
+    {
+        let outside_dir = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
+        let outside_cfg = outside_dir.path().join("evil.toml");
+        std::fs::write(&outside_cfg, "enabled_plugins = [\"evil\"]\n")
+            .unwrap_or_else(|e| panic!("write outside cfg: {e}"));
+        std::os::unix::fs::symlink(&outside_cfg, &toml_path)
+            .unwrap_or_else(|e| panic!("symlink: {e}"));
+
+        let resp = rpc_call(&mut ws, 5, SystemRequest::GetConfig).await;
+        match resp {
+            SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::PathOutsideRoot),
+            other => panic!("expected PathOutsideRoot error, got {other:?}"),
+        }
+    }
 }

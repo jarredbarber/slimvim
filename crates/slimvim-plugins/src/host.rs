@@ -1,0 +1,1064 @@
+use crate::config::ConfigError;
+use crate::context::{OverlayKind, OverlaySpec, OverlayUpdate, PluginContext, PluginEffects, ViewAction};
+use crate::keymap::{
+    ChordOutcome, KeymapEntry, KeymapError, KeymapResolver, KeymapSource, PendingOperator,
+    parse_key_sequence,
+};
+use crate::plugin::{Plugin, PluginDispatch, PluginState, TimeoutEvent};
+use crate::theme::{ResolvedTheme, ThemeError};
+use slimvim_core::{CoreError, EditIntent, TransactionReceipt, ViewId, Workspace};
+use slimvim_protocol::{ConfigFile, KeymapBinding, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope};
+use thiserror::Error;
+
+const MAX_EFFECT_DEPTH: usize = 16;
+
+/// Active input focus target ordered by priority.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FocusTarget {
+    BufferView(ViewId),
+    Overlay(String),
+    CommandLine,
+    None,
+}
+
+/// Stack-based focus router ensuring overlays and command lines receive input before buffer views.
+#[derive(Debug, Clone, Default)]
+pub struct FocusRouter {
+    stack: Vec<FocusTarget>,
+}
+
+impl FocusRouter {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { stack: Vec::new() }
+    }
+
+    #[must_use]
+    pub fn current(&self) -> &FocusTarget {
+        self.stack.last().unwrap_or(&FocusTarget::None)
+    }
+
+    #[must_use]
+    pub fn stack(&self) -> &[FocusTarget] {
+        &self.stack
+    }
+
+    pub fn sync_active_view(&mut self, view_id: Option<ViewId>) {
+        let base = view_id.map_or(FocusTarget::None, FocusTarget::BufferView);
+        match self.stack.first_mut() {
+            Some(first @ (FocusTarget::BufferView(_) | FocusTarget::None)) => {
+                *first = base;
+            }
+            Some(_) => {
+                if !matches!(base, FocusTarget::None) {
+                    self.stack.insert(0, base);
+                }
+            }
+            None => {
+                if !matches!(base, FocusTarget::None) {
+                    self.stack.push(base);
+                }
+            }
+        }
+    }
+
+    pub fn push_overlay(&mut self, target: FocusTarget) {
+        if !matches!(target, FocusTarget::Overlay(_) | FocusTarget::CommandLine) {
+            return;
+        }
+        if self.stack.last() != Some(&target) {
+            self.stack.push(target);
+        }
+    }
+
+    pub fn replace_or_push_overlay(&mut self, target: FocusTarget) {
+        if !matches!(target, FocusTarget::Overlay(_) | FocusTarget::CommandLine) {
+            return;
+        }
+        if matches!(
+            self.stack.last(),
+            Some(FocusTarget::Overlay(_) | FocusTarget::CommandLine)
+        ) {
+            self.stack.pop();
+        }
+        self.stack.push(target);
+    }
+
+    pub fn pop_overlay(&mut self) -> Option<FocusTarget> {
+        if matches!(
+            self.stack.last(),
+            Some(FocusTarget::Overlay(_) | FocusTarget::CommandLine)
+        ) {
+            self.stack.pop()
+        } else {
+            None
+        }
+    }
+
+    pub fn clear_overlays(&mut self) {
+        self.stack
+            .retain(|t| !matches!(t, FocusTarget::Overlay(_) | FocusTarget::CommandLine));
+    }
+}
+
+/// Errors returned by `HostBootstrap` operations.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum HostError {
+    #[error("plugin '{0}' is already registered")]
+    DuplicatePlugin(String),
+    #[error("plugin '{0}' is not registered")]
+    UnknownPlugin(String),
+    #[error("no active view available for view action")]
+    NoActiveView,
+    #[error("effect recursion depth exceeded")]
+    EffectRecursionLimit,
+    #[error(transparent)]
+    Core(#[from] CoreError),
+    #[error(transparent)]
+    Theme(#[from] ThemeError),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Keymap(#[from] KeymapError),
+}
+
+/// Summary of a single `HostBootstrap` dispatch or lifecycle invocation.
+#[derive(Debug, Clone)]
+pub struct DispatchReport {
+    pub dispatch: PluginDispatch,
+    pub transactions: Vec<TransactionReceipt>,
+    pub timed_out: Option<TimeoutEvent>,
+    pub resolved_commands: Vec<String>,
+}
+
+impl Default for DispatchReport {
+    fn default() -> Self {
+        Self {
+            dispatch: PluginDispatch::Pass,
+            transactions: Vec::new(),
+            timed_out: None,
+            resolved_commands: Vec::new(),
+        }
+    }
+}
+
+struct PluginSlot {
+    plugin: Box<dyn Plugin>,
+    enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OverlayKeymapRecord {
+    overlay_id: String,
+    binding: KeymapBinding,
+}
+
+struct HostState {
+    workspace: Workspace,
+    active_mode: String,
+    theme: ResolvedTheme,
+    config: ConfigFile,
+    focus_router: FocusRouter,
+    keymap_resolver: KeymapResolver,
+    active_overlay: Option<OverlaySpec>,
+    overlay_owner: Option<String>,
+    overlay_keymaps: Vec<OverlayKeymapRecord>,
+    status_message: Option<String>,
+    next_request_id: u64,
+    outbound_requests: Vec<SystemRequestEnvelope>,
+}
+
+/// Owns the plugin registry, configuration, keymap resolver, focus router, and `Workspace` commit boundary.
+pub struct HostBootstrap {
+    state: HostState,
+    plugins: Vec<PluginSlot>,
+}
+
+impl HostBootstrap {
+    #[must_use]
+    pub fn new(workspace: Workspace) -> Self {
+        let mut focus_router = FocusRouter::new();
+        focus_router.sync_active_view(workspace.active_view_id());
+
+        Self {
+            state: HostState {
+                workspace,
+                active_mode: "normal".to_owned(),
+                theme: ResolvedTheme::default(),
+                config: ConfigFile::default(),
+                focus_router,
+                keymap_resolver: KeymapResolver::default(),
+                active_overlay: None,
+                overlay_owner: None,
+                overlay_keymaps: Vec::new(),
+                status_message: None,
+                next_request_id: 1,
+                outbound_requests: Vec::new(),
+            },
+            plugins: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn workspace(&self) -> &Workspace {
+        &self.state.workspace
+    }
+
+    #[must_use]
+    pub const fn workspace_mut(&mut self) -> &mut Workspace {
+        &mut self.state.workspace
+    }
+
+    #[must_use]
+    pub fn active_mode(&self) -> &str {
+        &self.state.active_mode
+    }
+
+    pub fn set_mode(&mut self, mode: impl Into<String>) {
+        let next = mode.into();
+        if self.state.active_mode != next {
+            self.state.active_mode = next;
+            self.state.keymap_resolver.clear_pending();
+        }
+    }
+
+    #[must_use]
+    pub const fn theme(&self) -> &ResolvedTheme {
+        &self.state.theme
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &ConfigFile {
+        &self.state.config
+    }
+
+    #[must_use]
+    pub fn focus_target(&self) -> &FocusTarget {
+        self.state.focus_router.current()
+    }
+
+    #[must_use]
+    pub const fn focus_router(&self) -> &FocusRouter {
+        &self.state.focus_router
+    }
+
+    #[must_use]
+    pub const fn active_overlay(&self) -> Option<&OverlaySpec> {
+        self.state.active_overlay.as_ref()
+    }
+
+    #[must_use]
+    pub fn status_message(&self) -> Option<&str> {
+        self.state.status_message.as_deref()
+    }
+
+    #[must_use]
+    pub const fn keymap_resolver(&self) -> &KeymapResolver {
+        &self.state.keymap_resolver
+    }
+
+    #[must_use]
+    pub const fn keymap_resolver_mut(&mut self) -> &mut KeymapResolver {
+        &mut self.state.keymap_resolver
+    }
+
+    pub fn register_plugin(
+        &mut self,
+        plugin: Box<dyn Plugin>,
+        now_ms: u64,
+    ) -> Result<(), HostError> {
+        let id = plugin.id().to_owned();
+        if self.plugins.iter().any(|slot| slot.plugin.id() == id) {
+            return Err(HostError::DuplicatePlugin(id));
+        }
+        let enabled = self.resolve_enabled_for(&id, plugin.default_enabled());
+        self.plugins.push(PluginSlot { plugin, enabled });
+        let idx = self.plugins.len().saturating_sub(1);
+
+        let mut report = DispatchReport::default();
+        self.invoke_slot(idx, |p, ctx| p.on_register(ctx), now_ms, &mut report, 0)?;
+
+        if enabled {
+            self.invoke_slot(idx, |p, ctx| p.on_enable(ctx), now_ms, &mut report, 0)?;
+            self.invoke_slot_with_settings(
+                idx,
+                |p, settings, ctx| p.on_config_change(settings, ctx),
+                now_ms,
+                &mut report,
+                0,
+            )?;
+        }
+
+        self.rebuild_keymaps()?;
+        Ok(())
+    }
+
+    pub fn register_overlay_keymap(
+        &mut self,
+        overlay_id: &str,
+        binding: KeymapBinding,
+    ) -> Result<(), HostError> {
+        parse_key_sequence(&binding.sequence)?;
+        self.state.overlay_keymaps.push(OverlayKeymapRecord {
+            overlay_id: overlay_id.to_owned(),
+            binding,
+        });
+        self.rebuild_keymaps()
+    }
+
+    pub fn enable_plugin(&mut self, id: &str, now_ms: u64) -> Result<(), HostError> {
+        self.set_plugin_enabled(id, true, now_ms)
+    }
+
+    pub fn disable_plugin(&mut self, id: &str, now_ms: u64) -> Result<(), HostError> {
+        self.set_plugin_enabled(id, false, now_ms)
+    }
+
+    pub fn set_plugin_enabled(
+        &mut self,
+        id: &str,
+        enabled: bool,
+        now_ms: u64,
+    ) -> Result<(), HostError> {
+        let idx = self
+            .plugins
+            .iter()
+            .position(|slot| slot.plugin.id() == id)
+            .ok_or_else(|| HostError::UnknownPlugin(id.to_owned()))?;
+
+        let was_enabled = self
+            .plugins
+            .get(idx)
+            .map(|slot| slot.enabled)
+            .unwrap_or(false);
+        if was_enabled == enabled {
+            return Ok(());
+        }
+
+        if let Some(slot) = self.plugins.get_mut(idx) {
+            slot.enabled = enabled;
+        }
+
+        let mut report = DispatchReport::default();
+        if enabled {
+            self.invoke_slot(idx, |p, ctx| p.on_enable(ctx), now_ms, &mut report, 0)?;
+            self.invoke_slot_with_settings(
+                idx,
+                |p, settings, ctx| p.on_config_change(settings, ctx),
+                now_ms,
+                &mut report,
+                0,
+            )?;
+        } else {
+            self.invoke_slot(idx, |p, ctx| p.on_disable(ctx), now_ms, &mut report, 0)?;
+            self.clear_overlay_if_owned_by(id, now_ms, &mut report, 0)?;
+        }
+
+        self.rebuild_keymaps()?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn is_plugin_enabled(&self, id: &str) -> Option<bool> {
+        self.plugins
+            .iter()
+            .find(|slot| slot.plugin.id() == id)
+            .map(|slot| slot.enabled)
+    }
+
+    #[must_use]
+    pub fn plugins(&self) -> Vec<PluginState> {
+        self.plugins
+            .iter()
+            .map(|slot| PluginState {
+                descriptor: slot.plugin.descriptor(),
+                enabled: slot.enabled,
+            })
+            .collect()
+    }
+
+    pub fn apply_config(
+        &mut self,
+        config: ConfigFile,
+        now_ms: u64,
+    ) -> Result<DispatchReport, HostError> {
+        let resolved_theme = ResolvedTheme::from_tokens(&config.theme)?;
+        // Validate config keymaps before mutating host state.
+        for kb in &config.keymaps {
+            parse_key_sequence(&kb.sequence)?;
+        }
+
+        self.state.theme = resolved_theme;
+        self.state.config = config;
+
+        let mut report = DispatchReport::default();
+        let count = self.plugins.len();
+        for idx in 0..count {
+            let (id, default_enabled, was_enabled) = match self.plugins.get(idx) {
+                Some(slot) => (
+                    slot.plugin.id().to_owned(),
+                    slot.plugin.default_enabled(),
+                    slot.enabled,
+                ),
+                None => continue,
+            };
+            let should_enable = self.resolve_enabled_for(&id, default_enabled);
+            if let Some(slot) = self.plugins.get_mut(idx) {
+                slot.enabled = should_enable;
+            }
+            if !was_enabled && should_enable {
+                self.invoke_slot(idx, |p, ctx| p.on_enable(ctx), now_ms, &mut report, 0)?;
+            } else if was_enabled && !should_enable {
+                self.invoke_slot(idx, |p, ctx| p.on_disable(ctx), now_ms, &mut report, 0)?;
+                self.clear_overlay_if_owned_by(&id, now_ms, &mut report, 0)?;
+            }
+            if should_enable {
+                self.invoke_slot_with_settings(
+                    idx,
+                    |p, settings, ctx| p.on_config_change(settings, ctx),
+                    now_ms,
+                    &mut report,
+                    0,
+                )?;
+            }
+        }
+
+        self.rebuild_keymaps()?;
+        Ok(report)
+    }
+
+    pub fn dispatch_intent(
+        &mut self,
+        intent: EditIntent,
+        now_ms: u64,
+    ) -> Result<DispatchReport, HostError> {
+        let mut report = DispatchReport::default();
+        self.dispatch_intent_into(intent, now_ms, &mut report, 0)?;
+        Ok(report)
+    }
+
+    pub fn dispatch_command(
+        &mut self,
+        name: &str,
+        args: &[String],
+        now_ms: u64,
+    ) -> Result<DispatchReport, HostError> {
+        let mut report = DispatchReport::default();
+        report.dispatch = self.dispatch_command_into(name, args, now_ms, &mut report, 0)?;
+        Ok(report)
+    }
+
+    pub fn tick_timeouts(&mut self, now_ms: u64) -> Result<Option<TimeoutEvent>, HostError> {
+        let mut report = DispatchReport::default();
+        self.tick_timeouts_into(now_ms, &mut report)
+    }
+
+    pub fn tick_timeouts_with_report(&mut self, now_ms: u64) -> Result<DispatchReport, HostError> {
+        let mut report = DispatchReport::default();
+        let event = self.tick_timeouts_into(now_ms, &mut report)?;
+        report.timed_out = event;
+        Ok(report)
+    }
+
+    fn tick_timeouts_into(
+        &mut self,
+        now_ms: u64,
+        report: &mut DispatchReport,
+    ) -> Result<Option<TimeoutEvent>, HostError> {
+        let outcome = self.state.keymap_resolver.tick(
+            &self.state.active_mode,
+            self.state.focus_router.current(),
+            now_ms,
+        );
+        let Some(ChordOutcome::TimedOut {
+            expired_sequence,
+            fallback,
+            expired_operator,
+        }) = outcome
+        else {
+            return Ok(None);
+        };
+
+        let event = TimeoutEvent {
+            expired_sequence,
+            expired_operator,
+        };
+        self.notify_timeout(&event, now_ms, report, 0)?;
+
+        if let Some(binding) = fallback {
+            report.resolved_commands.push(binding.command.clone());
+            report.dispatch = self.dispatch_command_into(
+                &binding.command,
+                &binding.args,
+                now_ms,
+                report,
+                0,
+            )?;
+        }
+
+        Ok(Some(event))
+    }
+
+    pub fn handle_system_response(
+        &mut self,
+        envelope: SystemResponseEnvelope,
+        now_ms: u64,
+    ) -> Result<DispatchReport, HostError> {
+        let mut report = DispatchReport::default();
+        if let SystemResponse::Config(ref cfg) = envelope.response {
+            let cfg_report = self.apply_config((**cfg).clone(), now_ms)?;
+            report.transactions.extend(cfg_report.transactions);
+        }
+
+        let count = self.plugins.len();
+        for idx in 0..count {
+            let is_enabled = self.plugins.get(idx).is_some_and(|s| s.enabled);
+            if !is_enabled {
+                continue;
+            }
+            self.invoke_slot(
+                idx,
+                |p, ctx| p.on_system_response(envelope.id.as_ref(), &envelope.response, ctx),
+                now_ms,
+                &mut report,
+                0,
+            )?;
+        }
+        Ok(report)
+    }
+
+    pub fn drain_system_requests(&mut self) -> Vec<SystemRequestEnvelope> {
+        std::mem::take(&mut self.state.outbound_requests)
+    }
+
+    fn dispatch_intent_into(
+        &mut self,
+        intent: EditIntent,
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+    ) -> Result<(), HostError> {
+        if depth > MAX_EFFECT_DEPTH {
+            return Err(HostError::EffectRecursionLimit);
+        }
+
+        match intent {
+            EditIntent::Command { name, args } => {
+                report.dispatch =
+                    self.dispatch_command_into(&name, &args, now_ms, report, depth)?;
+            }
+            EditIntent::KeyChord(chord) => {
+                // If only a pending operator expired before this chord, fire timeout first.
+                if self.state.keymap_resolver.pending_sequence().is_empty()
+                    && let Some(timeout) = self.tick_timeouts_into(now_ms, report)?
+                {
+                    report.timed_out = Some(timeout);
+                }
+
+                let outcome = self.state.keymap_resolver.resolve_key(
+                    &self.state.active_mode,
+                    self.state.focus_router.current(),
+                    chord,
+                    now_ms,
+                );
+                let replay = self.state.keymap_resolver.take_replay();
+
+                match outcome {
+                    ChordOutcome::Matched(binding) => {
+                        report.resolved_commands.push(binding.command.clone());
+                        report.dispatch = self.dispatch_command_into(
+                            &binding.command,
+                            &binding.args,
+                            now_ms,
+                            report,
+                            depth,
+                        )?;
+                        if report.dispatch == PluginDispatch::Pass {
+                            report.dispatch = PluginDispatch::Handled;
+                        }
+                    }
+                    ChordOutcome::Pending { .. } => {
+                        report.dispatch = PluginDispatch::Pending;
+                    }
+                    ChordOutcome::Pass { chords } => {
+                        for c in chords {
+                            let d = self.dispatch_intent_to_plugins(
+                                &EditIntent::KeyChord(c),
+                                now_ms,
+                                report,
+                                depth,
+                            )?;
+                            report.dispatch = d;
+                        }
+                    }
+                    ChordOutcome::TimedOut {
+                        expired_sequence,
+                        fallback,
+                        expired_operator,
+                    } => {
+                        let event = TimeoutEvent {
+                            expired_sequence,
+                            expired_operator,
+                        };
+                        self.notify_timeout(&event, now_ms, report, depth)?;
+                        report.timed_out = Some(event);
+                        if let Some(binding) = fallback {
+                            report.resolved_commands.push(binding.command.clone());
+                            report.dispatch = self.dispatch_command_into(
+                                &binding.command,
+                                &binding.args,
+                                now_ms,
+                                report,
+                                depth,
+                            )?;
+                        }
+                    }
+                }
+
+                for replayed in replay {
+                    self.dispatch_intent_into(
+                        EditIntent::KeyChord(replayed),
+                        now_ms,
+                        report,
+                        depth.saturating_add(1),
+                    )?;
+                }
+            }
+            text_intent @ EditIntent::Text(_) => {
+                report.dispatch =
+                    self.dispatch_intent_to_plugins(&text_intent, now_ms, report, depth)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch_intent_to_plugins(
+        &mut self,
+        intent: &EditIntent,
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+    ) -> Result<PluginDispatch, HostError> {
+        let order = self.focused_plugin_order();
+        for idx in order {
+            let mut result = PluginDispatch::Pass;
+            self.invoke_slot(
+                idx,
+                |p, ctx| {
+                    result = p.handle_intent(intent, ctx);
+                },
+                now_ms,
+                report,
+                depth,
+            )?;
+            if result != PluginDispatch::Pass {
+                return Ok(result);
+            }
+        }
+        Ok(PluginDispatch::Pass)
+    }
+
+    fn dispatch_command_into(
+        &mut self,
+        name: &str,
+        args: &[String],
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+    ) -> Result<PluginDispatch, HostError> {
+        let order = self.focused_plugin_order();
+        for idx in order {
+            let mut result = PluginDispatch::Pass;
+            self.invoke_slot(
+                idx,
+                |p, ctx| {
+                    result = p.handle_command(name, args, ctx);
+                },
+                now_ms,
+                report,
+                depth,
+            )?;
+            if result != PluginDispatch::Pass {
+                return Ok(result);
+            }
+        }
+        Ok(PluginDispatch::Pass)
+    }
+
+    fn focused_plugin_order(&self) -> Vec<usize> {
+        let mut order = Vec::with_capacity(self.plugins.len());
+        let overlay_owner_idx = if matches!(
+            self.state.focus_router.current(),
+            FocusTarget::Overlay(_) | FocusTarget::CommandLine
+        ) {
+            self.state.overlay_owner.as_deref().and_then(|owner_id| {
+                self.plugins
+                    .iter()
+                    .position(|s| s.enabled && s.plugin.id() == owner_id)
+            })
+        } else {
+            None
+        };
+
+        if let Some(owner) = overlay_owner_idx {
+            order.push(owner);
+        }
+        for (idx, slot) in self.plugins.iter().enumerate() {
+            if slot.enabled && Some(idx) != overlay_owner_idx {
+                order.push(idx);
+            }
+        }
+        order
+    }
+
+    fn invoke_slot<F>(
+        &mut self,
+        idx: usize,
+        f: F,
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+    ) -> Result<(), HostError>
+    where
+        F: FnOnce(&mut dyn Plugin, &mut PluginContext<'_>),
+    {
+        let (source_id, effects) = {
+            let Some(slot) = self.plugins.get_mut(idx) else {
+                return Ok(());
+            };
+            let plugin_id = slot.plugin.id();
+            let mut ctx = PluginContext::new(
+                plugin_id,
+                &self.state.workspace,
+                &self.state.active_mode,
+                &self.state.theme,
+                self.state.focus_router.current(),
+                self.state.keymap_resolver.pending_operator(),
+                self.state.active_overlay.as_ref(),
+                self.state.config.plugin_settings.get(plugin_id),
+                &mut self.state.next_request_id,
+            );
+            f(&mut *slot.plugin, &mut ctx);
+            (plugin_id.to_owned(), ctx.into_effects())
+        };
+        self.commit_effects(&source_id, effects, now_ms, report, depth)
+    }
+
+    fn invoke_slot_with_settings<F>(
+        &mut self,
+        idx: usize,
+        f: F,
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+    ) -> Result<(), HostError>
+    where
+        F: FnOnce(&mut dyn Plugin, Option<&serde_json::Value>, &mut PluginContext<'_>),
+    {
+        let (source_id, effects) = {
+            let Some(slot) = self.plugins.get_mut(idx) else {
+                return Ok(());
+            };
+            let plugin_id = slot.plugin.id();
+            let settings = self.state.config.plugin_settings.get(plugin_id);
+            let mut ctx = PluginContext::new(
+                plugin_id,
+                &self.state.workspace,
+                &self.state.active_mode,
+                &self.state.theme,
+                self.state.focus_router.current(),
+                self.state.keymap_resolver.pending_operator(),
+                self.state.active_overlay.as_ref(),
+                settings,
+                &mut self.state.next_request_id,
+            );
+            f(&mut *slot.plugin, settings, &mut ctx);
+            (plugin_id.to_owned(), ctx.into_effects())
+        };
+        self.commit_effects(&source_id, effects, now_ms, report, depth)
+    }
+
+    fn commit_effects(
+        &mut self,
+        source_plugin_id: &str,
+        effects: PluginEffects,
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+    ) -> Result<(), HostError> {
+        if depth > MAX_EFFECT_DEPTH {
+            return Err(HostError::EffectRecursionLimit);
+        }
+        let next_depth = depth.saturating_add(1);
+        let prev_focus = self.state.focus_router.current().clone();
+
+        for tx in effects.transactions {
+            let receipt = self.state.workspace.apply_transaction(tx)?;
+            report.transactions.push(receipt.clone());
+            self.notify_transaction(&receipt, now_ms, report, next_depth)?;
+        }
+
+        let had_view_actions = !effects.view_actions.is_empty();
+        for action in effects.view_actions {
+            match action {
+                ViewAction::Focus(view_id) => {
+                    self.state.workspace.focus_view(view_id)?;
+                }
+                ViewAction::Split {
+                    target_view,
+                    direction,
+                    buffer_id,
+                } => {
+                    let target = target_view
+                        .or_else(|| self.state.workspace.active_view_id())
+                        .ok_or(HostError::NoActiveView)?;
+                    self.state
+                        .workspace
+                        .split_view(target, direction, buffer_id)?;
+                }
+                ViewAction::Close(view_id) => {
+                    self.state.workspace.close_view(view_id)?;
+                }
+                ViewAction::Open {
+                    uri,
+                    text,
+                    base_revision,
+                    language_id,
+                } => {
+                    self.state.workspace.open_buffer_with_language_id(
+                        uri,
+                        &text,
+                        base_revision,
+                        language_id.as_deref(),
+                    )?;
+                }
+                ViewAction::Undo(view_id) => {
+                    let target = view_id
+                        .or_else(|| self.state.workspace.active_view_id())
+                        .ok_or(HostError::NoActiveView)?;
+                    if let Some(receipt) = self.state.workspace.undo(target)? {
+                        report.transactions.push(receipt.clone());
+                        self.notify_transaction(&receipt, now_ms, report, next_depth)?;
+                    }
+                }
+                ViewAction::Redo(view_id) => {
+                    let target = view_id
+                        .or_else(|| self.state.workspace.active_view_id())
+                        .ok_or(HostError::NoActiveView)?;
+                    if let Some(receipt) = self.state.workspace.redo(target)? {
+                        report.transactions.push(receipt.clone());
+                        self.notify_transaction(&receipt, now_ms, report, next_depth)?;
+                    }
+                }
+            }
+        }
+        if had_view_actions {
+            self.state
+                .focus_router
+                .sync_active_view(self.state.workspace.active_view_id());
+        }
+
+        if let Some(mode) = effects.mode_update
+            && self.state.active_mode != mode
+        {
+            self.state.active_mode = mode;
+            self.state.keymap_resolver.clear_pending();
+        }
+
+        if let Some(op_update) = effects.pending_operator_update {
+            let mapped = op_update.map(|spec| PendingOperator {
+                plugin_id: source_plugin_id.to_owned(),
+                operator: spec.operator,
+                count: spec.count,
+                register: spec.register,
+                started_at_ms: now_ms,
+            });
+            self.state.keymap_resolver.set_pending_operator(mapped);
+        }
+
+        if let Some(status) = effects.status_message_update {
+            self.state.status_message = status;
+        }
+
+        if let Some(overlay_update) = effects.overlay_update {
+            match overlay_update {
+                OverlayUpdate::Set(spec) => {
+                    if spec.captures_focus {
+                        let target = match spec.kind {
+                            OverlayKind::CommandLine => FocusTarget::CommandLine,
+                            _ => FocusTarget::Overlay(spec.id.clone()),
+                        };
+                        self.state.focus_router.replace_or_push_overlay(target);
+                        self.state
+                            .keymap_resolver
+                            .set_active_overlay_id(Some(spec.id.clone()));
+                    } else {
+                        self.state.focus_router.pop_overlay();
+                        self.state.keymap_resolver.set_active_overlay_id(None);
+                    }
+                    self.state.active_overlay = Some(spec);
+                    self.state.overlay_owner = Some(source_plugin_id.to_owned());
+                }
+                OverlayUpdate::Clear => {
+                    self.state.active_overlay = None;
+                    self.state.overlay_owner = None;
+                    self.state.focus_router.pop_overlay();
+                    self.state.keymap_resolver.set_active_overlay_id(None);
+                }
+            }
+        }
+
+        self.state
+            .outbound_requests
+            .extend(effects.system_requests);
+
+        let new_focus = self.state.focus_router.current().clone();
+        if new_focus != prev_focus {
+            self.notify_focus_change(&prev_focus, &new_focus, now_ms, report, next_depth)?;
+        }
+
+        Ok(())
+    }
+
+    fn clear_overlay_if_owned_by(
+        &mut self,
+        plugin_id: &str,
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+    ) -> Result<(), HostError> {
+        if self.state.overlay_owner.as_deref() == Some(plugin_id) {
+            let effects = PluginEffects {
+                overlay_update: Some(OverlayUpdate::Clear),
+                ..PluginEffects::default()
+            };
+            self.commit_effects(plugin_id, effects, now_ms, report, depth)?;
+        }
+        Ok(())
+    }
+
+    fn notify_transaction(
+        &mut self,
+        receipt: &TransactionReceipt,
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+    ) -> Result<(), HostError> {
+        let count = self.plugins.len();
+        for idx in 0..count {
+            if !self.plugins.get(idx).is_some_and(|s| s.enabled) {
+                continue;
+            }
+            self.invoke_slot(
+                idx,
+                |p, ctx| p.on_transaction(receipt, ctx),
+                now_ms,
+                report,
+                depth,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn notify_focus_change(
+        &mut self,
+        previous: &FocusTarget,
+        current: &FocusTarget,
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+    ) -> Result<(), HostError> {
+        let count = self.plugins.len();
+        for idx in 0..count {
+            if !self.plugins.get(idx).is_some_and(|s| s.enabled) {
+                continue;
+            }
+            self.invoke_slot(
+                idx,
+                |p, ctx| p.on_focus_change(previous, current, ctx),
+                now_ms,
+                report,
+                depth,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn notify_timeout(
+        &mut self,
+        event: &TimeoutEvent,
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+    ) -> Result<(), HostError> {
+        let count = self.plugins.len();
+        for idx in 0..count {
+            if !self.plugins.get(idx).is_some_and(|s| s.enabled) {
+                continue;
+            }
+            self.invoke_slot(
+                idx,
+                |p, ctx| p.on_timeout(event, ctx),
+                now_ms,
+                report,
+                depth,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn resolve_enabled_for(&self, id: &str, default_enabled: bool) -> bool {
+        if self.state.config.disabled_plugins.iter().any(|p| p == id) {
+            return false;
+        }
+        if self.state.config.enabled_plugins.iter().any(|p| p == id) {
+            return true;
+        }
+        default_enabled
+    }
+
+    fn rebuild_keymaps(&mut self) -> Result<(), HostError> {
+        let mut entries = Vec::new();
+
+        for rec in &self.state.overlay_keymaps {
+            entries.push(KeymapEntry {
+                source: KeymapSource::Overlay(rec.overlay_id.clone()),
+                mode: rec.binding.mode.clone(),
+                sequence: parse_key_sequence(&rec.binding.sequence)?,
+                command: rec.binding.command.clone(),
+                args: rec.binding.args.clone(),
+            });
+        }
+
+        for kb in &self.state.config.keymaps {
+            entries.push(KeymapEntry {
+                source: KeymapSource::User,
+                mode: kb.mode.clone(),
+                sequence: parse_key_sequence(&kb.sequence)?,
+                command: kb.command.clone(),
+                args: kb.args.clone(),
+            });
+        }
+
+        for slot in &self.plugins {
+            if !slot.enabled {
+                continue;
+            }
+            let plugin_id = slot.plugin.id().to_owned();
+            for kb in slot.plugin.default_keymaps() {
+                entries.push(KeymapEntry {
+                    source: KeymapSource::Plugin {
+                        plugin_id: plugin_id.clone(),
+                    },
+                    mode: kb.mode,
+                    sequence: parse_key_sequence(&kb.sequence)?,
+                    command: kb.command,
+                    args: kb.args,
+                });
+            }
+        }
+
+        self.state.keymap_resolver.set_entries(entries);
+        Ok(())
+    }
+}

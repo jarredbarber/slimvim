@@ -203,6 +203,20 @@ impl Workspace {
     }
 
     /// Open a buffer by `Uri` (reusing any already-open buffer for that `Uri`)
+    /// and ensure an active view exists pointing to it, resolving `language_id`
+    /// via `SyntaxLanguage::from_id`.
+    pub fn open_buffer_with_language_id(
+        &mut self,
+        uri: Uri,
+        text: &str,
+        base_revision: Option<BaseRevision>,
+        language_id: Option<&str>,
+    ) -> Result<(BufferId, ViewId), CoreError> {
+        let language = language_id.and_then(SyntaxLanguage::from_id);
+        self.open_buffer(uri, text, base_revision, language)
+    }
+
+    /// Open a buffer by `Uri` (reusing any already-open buffer for that `Uri`)
     /// and ensure an active view exists pointing to it.
     pub fn open_buffer(
         &mut self,
