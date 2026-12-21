@@ -78,6 +78,26 @@ impl ActiveInsertSession {
     }
 }
 
+/// Visual Block non-insert operation recorded for dot-repeat (`.`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualBlockOp {
+    Delete { register: Option<char> },
+    Replace { ch: char },
+    ToggleCase,
+    Lowercase,
+    Uppercase,
+    Indent { count: usize },
+    Outdent { count: usize },
+}
+
+/// Visual Block insert/change variant recorded for dot-repeat (`.`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockInsertKind {
+    Insert,
+    Append,
+    Change { register: Option<char> },
+}
+
 /// Last repeatable Normal/Visual/Insert/Replace edit for `.`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepeatableEdit {
@@ -138,6 +158,19 @@ pub enum RepeatableEdit {
     AdjustNumber {
         increment: bool,
         count: usize,
+    },
+    VisualBlock {
+        op: VisualBlockOp,
+        line_count: usize,
+        col_count: usize,
+        dollar: bool,
+    },
+    VisualBlockInsert {
+        kind: BlockInsertKind,
+        line_count: usize,
+        col_count: usize,
+        dollar: bool,
+        text: String,
     },
 }
 

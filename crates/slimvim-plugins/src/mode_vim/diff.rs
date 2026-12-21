@@ -127,17 +127,51 @@ impl DiffState {
     }
 
     pub fn on_buffer_or_focus_event(&mut self, origin: EditOrigin, ctx: &mut PluginContext<'_>) {
-        if !self.pending_split_for_new_view {
+        let had_closed_view = self
+            .diff_views
+            .iter()
+            .any(|&vid| ctx.workspace().view(vid).is_none());
+        if self.pending_split_for_new_view {
+            let Some(active_vid) = ctx.active_view().map(|v| v.id) else {
+                if had_closed_view {
+                    self.refresh_diff(origin, ctx);
+                }
+                return;
+            };
+            self.pending_split_for_new_view = false;
+            if !self.diff_views.contains(&active_vid) {
+                self.diff_views.push(active_vid);
+            }
+            self.refresh_diff(origin, ctx);
             return;
         }
-        let Some(active_vid) = ctx.active_view().map(|v| v.id) else {
+        if had_closed_view {
+            self.refresh_diff(origin, ctx);
+        }
+    }
+
+    pub fn on_tab_only(&mut self, origin: EditOrigin, ctx: &mut PluginContext<'_>) {
+        if self.diff_views.is_empty() {
+            return;
+        }
+        let Some(active_tab) = ctx.workspace().active_tab() else {
             return;
         };
-        self.pending_split_for_new_view = false;
-        if !self.diff_views.contains(&active_vid) {
-            self.diff_views.push(active_vid);
+        let mut active_leaves = Vec::new();
+        if let Some(root) = &active_tab.root_split {
+            root.collect_leaves(&mut active_leaves);
+        } else if let Some(vid) = active_tab.active_view {
+            active_leaves.push(vid);
         }
-        self.refresh_diff(origin, ctx);
+        let prev_len = self.diff_views.len();
+        self.diff_views.retain(|vid| active_leaves.contains(vid));
+        if self.diff_views.len() != prev_len {
+            self.refresh_diff(origin, ctx);
+        }
+    }
+
+    pub fn on_buffer_close(&mut self, buffer_id: BufferId) {
+        self.decorated_buffers.remove(&buffer_id);
     }
 
     pub fn on_system_response(
@@ -162,6 +196,14 @@ impl DiffState {
                 let Some(pending) = self.pending_read.take() else {
                     return false;
                 };
+                if ctx.workspace().view(pending.orig_view_id).is_none() {
+                    self.diff_views
+                        .retain(|&vid| ctx.workspace().view(vid).is_some());
+                    ctx.set_status_message(Some(
+                        "Diff split aborted: original view closed".to_owned(),
+                    ));
+                    return true;
+                }
                 let language_id = infer_language_id(uri.path()).map(str::to_owned);
                 self.pending_split_for_new_view = true;
                 ctx.queue_view_action(ViewAction::Split {
@@ -281,6 +323,7 @@ impl DiffState {
         &self,
         forward: bool,
         count: usize,
+        scrolloff: usize,
         origin: EditOrigin,
         ctx: &mut PluginContext<'_>,
     ) {
@@ -337,7 +380,7 @@ impl DiffState {
         };
         let clamped_line = dest_line.min(total_lines.saturating_sub(1));
         let target_byte = first_non_blank_byte(rope, clamped_line, false);
-        let vp = ensure_cursor_visible(rope, active_view.viewport, target_byte);
+        let vp = ensure_cursor_visible(rope, active_view.viewport, target_byte, scrolloff);
         let mut builder = Transaction::builder(active_buf.id())
             .target_view(active_vid)
             .origin(origin)
@@ -430,7 +473,7 @@ impl DiffState {
             .diff_views
             .iter()
             .copied()
-            .find(|&id| id != active_vid)?;
+            .find(|&id| id != active_vid && ctx.workspace().view(id).is_some())?;
         Some((active_vid, partner))
     }
 

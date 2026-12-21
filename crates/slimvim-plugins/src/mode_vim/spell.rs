@@ -2,8 +2,8 @@ use crate::context::{OverlayItem, OverlayKind, OverlaySpec, PluginContext};
 use crate::mode_vim::motion::ensure_cursor_visible;
 use crate::plugin::PluginDispatch;
 use slimvim_core::{
-    BufferId, Decoration, DecorationId, DecorationKind, DecorationOp, EditIntent, EditOrigin,
-    KeyCode, MappingBias, Selection, SelectionSet, TextIntent, Transaction, ViewId,
+    BufferId, BufferRevision, Decoration, DecorationId, DecorationKind, DecorationOp, EditIntent,
+    EditOrigin, KeyCode, MappingBias, Selection, SelectionSet, TextIntent, Transaction, ViewId,
 };
 use std::collections::HashSet;
 
@@ -23,6 +23,7 @@ pub struct WordSpan {
 struct PendingSuggestion {
     buf_id: BufferId,
     view_id: ViewId,
+    revision: BufferRevision,
     start_byte: usize,
     end_byte: usize,
     original: String,
@@ -101,12 +102,10 @@ impl SpellState {
         if !self.enabled {
             return;
         }
-        let Some(buf) = ctx.active_buffer() else {
+        let Some(buf_id) = ctx.active_buffer().map(slimvim_core::Buffer::id) else {
             return;
         };
-        let buf_id = buf.id();
-        let text = buf.text();
-        self.refresh_buffer_text(buf_id, &text, origin, ctx);
+        self.refresh_buffer_id(buf_id, origin, ctx);
     }
 
     pub fn refresh_buffer_id(
@@ -122,38 +121,61 @@ impl SpellState {
             return;
         };
         let text = buf.text();
-        self.refresh_buffer_text(buf_id, &text, origin, ctx);
-    }
-
-    fn refresh_buffer_text(
-        &mut self,
-        buf_id: BufferId,
-        text: &str,
-        origin: EditOrigin,
-        ctx: &mut PluginContext<'_>,
-    ) {
-        let misspellings = self.find_misspellings(text);
-        self.decorated_buffers.insert(buf_id);
+        let misspellings = self.find_misspellings(&text);
+        let existing: Vec<(usize, usize, Option<&str>)> = buf
+            .decorations()
+            .iter()
+            .filter(|d| {
+                d.namespace == SPELL_DECORATION_NAMESPACE && d.kind == DecorationKind::Diagnostic
+            })
+            .map(|d| (d.start_byte, d.end_byte, d.label.as_deref()))
+            .collect();
+        let unchanged = existing.len() == misspellings.len()
+            && existing.iter().zip(&misspellings).all(|(&(es, ee, el), span)| {
+                es == span.start_byte
+                    && ee == span.end_byte
+                    && el.and_then(|s| s.strip_prefix("Unknown word: "))
+                        == Some(span.text.as_str())
+            });
+        if unchanged {
+            if misspellings.is_empty() {
+                self.decorated_buffers.remove(&buf_id);
+            } else {
+                self.decorated_buffers.insert(buf_id);
+            }
+            return;
+        }
+        let has_any_spell_dec = buf
+            .decorations()
+            .iter()
+            .any(|d| d.namespace == SPELL_DECORATION_NAMESPACE);
         let mut builder = Transaction::builder(buf_id)
             .origin(origin)
-            .record_undo(false)
-            .decoration_op(DecorationOp::ClearNamespace(
+            .record_undo(false);
+        if has_any_spell_dec {
+            builder = builder.decoration_op(DecorationOp::ClearNamespace(
                 SPELL_DECORATION_NAMESPACE.to_owned(),
             ));
-        for span in misspellings {
-            self.next_dec_seq = self.next_dec_seq.saturating_add(1);
-            let dec_id = DecorationId(SPELL_DECORATION_ID_BASE.saturating_add(self.next_dec_seq));
-            builder = builder.add_decoration(Decoration {
-                id: dec_id,
-                namespace: SPELL_DECORATION_NAMESPACE.to_owned(),
-                kind: DecorationKind::Diagnostic,
-                start_byte: span.start_byte,
-                end_byte: span.end_byte,
-                start_bias: MappingBias::Left,
-                end_bias: MappingBias::Right,
-                label: Some(format!("Unknown word: {}", span.text)),
-                style_token: Some("diagnostic.warning".to_owned()),
-            });
+        }
+        if misspellings.is_empty() {
+            self.decorated_buffers.remove(&buf_id);
+        } else {
+            self.decorated_buffers.insert(buf_id);
+            for span in misspellings {
+                self.next_dec_seq = self.next_dec_seq.saturating_add(1);
+                let dec_id = DecorationId(SPELL_DECORATION_ID_BASE.saturating_add(self.next_dec_seq));
+                builder = builder.add_decoration(Decoration {
+                    id: dec_id,
+                    namespace: SPELL_DECORATION_NAMESPACE.to_owned(),
+                    kind: DecorationKind::Diagnostic,
+                    start_byte: span.start_byte,
+                    end_byte: span.end_byte,
+                    start_bias: MappingBias::Left,
+                    end_bias: MappingBias::Right,
+                    label: Some(format!("Unknown word: {}", span.text)),
+                    style_token: Some("diagnostic.warning".to_owned()),
+                });
+            }
         }
         ctx.queue_transaction(builder.build());
     }
@@ -161,7 +183,12 @@ impl SpellState {
     fn clear_all_decorations(&mut self, origin: EditOrigin, ctx: &mut PluginContext<'_>) {
         let bufs: Vec<BufferId> = self.decorated_buffers.drain().collect();
         for buf_id in bufs {
-            if ctx.workspace().buffer(buf_id).is_some() {
+            if let Some(buf) = ctx.workspace().buffer(buf_id)
+                && buf
+                    .decorations()
+                    .iter()
+                    .any(|d| d.namespace == SPELL_DECORATION_NAMESPACE)
+            {
                 let tx = Transaction::builder(buf_id)
                     .origin(origin.clone())
                     .record_undo(false)
@@ -178,6 +205,7 @@ impl SpellState {
         &self,
         forward: bool,
         count: usize,
+        scrolloff: usize,
         origin: EditOrigin,
         ctx: &mut PluginContext<'_>,
     ) {
@@ -222,7 +250,7 @@ impl SpellState {
         let Some(span) = target else {
             return;
         };
-        let vp = ensure_cursor_visible(buf.rope(), view.viewport, span.start_byte);
+        let vp = ensure_cursor_visible(buf.rope(), view.viewport, span.start_byte, scrolloff);
         let mut builder = Transaction::builder(buf.id())
             .target_view(view.id)
             .origin(origin)
@@ -235,7 +263,7 @@ impl SpellState {
     }
 
     pub fn mark_good(&mut self, origin: EditOrigin, ctx: &mut PluginContext<'_>) {
-        let Some((_, _, span)) = word_under_cursor(ctx) else {
+        let Some((_, _, _, span)) = word_under_cursor(ctx) else {
             ctx.set_status_message(Some("No word under cursor".to_owned()));
             return;
         };
@@ -247,7 +275,7 @@ impl SpellState {
     }
 
     pub fn mark_bad(&mut self, origin: EditOrigin, ctx: &mut PluginContext<'_>) {
-        let Some((_, _, span)) = word_under_cursor(ctx) else {
+        let Some((_, _, _, span)) = word_under_cursor(ctx) else {
             ctx.set_status_message(Some("No word under cursor".to_owned()));
             return;
         };
@@ -259,7 +287,7 @@ impl SpellState {
     }
 
     pub fn open_suggestions(&mut self, ctx: &mut PluginContext<'_>) {
-        let Some((buf_id, view_id, span)) = word_under_cursor(ctx) else {
+        let Some((buf_id, revision, view_id, span)) = word_under_cursor(ctx) else {
             ctx.set_status_message(Some("No word under cursor".to_owned()));
             return;
         };
@@ -271,6 +299,7 @@ impl SpellState {
         self.pending_suggestion = Some(PendingSuggestion {
             buf_id,
             view_id,
+            revision,
             start_byte: span.start_byte,
             end_byte: span.end_byte,
             original: span.text,
@@ -299,6 +328,22 @@ impl SpellState {
         let Some(pending) = &self.pending_suggestion else {
             return PluginDispatch::Pass;
         };
+        let stale_reason = match ctx.workspace().buffer(pending.buf_id) {
+            None => Some("Spell suggestion aborted: buffer closed"),
+            Some(buf) if buf.revision() != pending.revision => {
+                Some("Spell suggestion aborted: buffer modified")
+            }
+            Some(_) if ctx.workspace().view(pending.view_id).is_none() => {
+                Some("Spell suggestion aborted: view closed")
+            }
+            Some(_) => None,
+        };
+        if let Some(msg) = stale_reason {
+            self.pending_suggestion = None;
+            ctx.clear_overlay();
+            ctx.set_status_message(Some(msg.to_owned()));
+            return PluginDispatch::Handled;
+        }
         match intent {
             EditIntent::KeyChord(chord) => {
                 if chord.modifiers.alt || chord.modifiers.meta {
@@ -408,6 +453,18 @@ impl SpellState {
             return;
         };
         ctx.clear_overlay();
+        let Some(buf) = ctx.workspace().buffer(pending.buf_id) else {
+            ctx.set_status_message(Some("Spell suggestion aborted: buffer closed".to_owned()));
+            return;
+        };
+        if buf.revision() != pending.revision {
+            ctx.set_status_message(Some("Spell suggestion aborted: buffer modified".to_owned()));
+            return;
+        }
+        if ctx.workspace().view(pending.view_id).is_none() {
+            ctx.set_status_message(Some("Spell suggestion aborted: view closed".to_owned()));
+            return;
+        }
         let Some((replacement, _)) = pending.suggestions.get(index) else {
             return;
         };
@@ -510,7 +567,7 @@ impl SpellState {
     }
 }
 
-fn word_under_cursor(ctx: &PluginContext<'_>) -> Option<(BufferId, ViewId, WordSpan)> {
+fn word_under_cursor(ctx: &PluginContext<'_>) -> Option<(BufferId, BufferRevision, ViewId, WordSpan)> {
     let view = ctx.active_view()?;
     let buf = ctx.workspace().buffer(view.buffer_id)?;
     let text = buf.text();
@@ -519,7 +576,7 @@ fn word_under_cursor(ctx: &PluginContext<'_>) -> Option<(BufferId, ViewId, WordS
     let found = spans
         .into_iter()
         .find(|s| head >= s.start_byte && head < s.end_byte)?;
-    Some((buf.id(), view.id, found))
+    Some((buf.id(), buf.revision(), view.id, found))
 }
 
 #[must_use]
