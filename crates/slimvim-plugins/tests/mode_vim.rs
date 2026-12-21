@@ -7,6 +7,7 @@ use slimvim_core::{
     TextIntent, Transaction, Workspace, rope_line_content_byte_len,
 };
 use slimvim_plugins::mode_vim::motion::line_bounds;
+use slimvim_plugins::mode_vim::regex::{Regex, RegexError, expand_replacement};
 use slimvim_plugins::mode_vim::search::find_next_match;
 use slimvim_plugins::mode_vim::{
     ExCommand, ModeVimPlugin, Motion, Operator, RegisterKind, RegisterStore, SearchDirection,
@@ -152,7 +153,7 @@ fn mode_transitions_insert_utf8_esc_clamp_and_undo_redo_with_sibling_split() {
     assert_eq!(active_text(&host), "  🦀hello!\nAB\nNEW\nworld");
 
     // Insert mode keys: Backspace, Delete, Tab, Enter, Arrow keys, and TextIntent
-    type_str(&mut host, "gg0i\t\x1b", 650);
+    type_str(&mut host, ":set noet\ngg0i\t\x1b", 650);
     assert!(active_text(&host).starts_with("\t  🦀hello!"));
     type_str(&mut host, "i", 700);
     feed_keys(
@@ -2790,4 +2791,518 @@ fn visual_block_insert_append_replace_case_and_indent() {
     feed_keys(&mut h_ind, &[chord_ctrl('v')], 40);
     type_str(&mut h_ind, "j<", 50);
     assert_eq!(active_text(&h_ind), "foo\nbar\nbaz");
+}
+
+fn active_search_decorations(host: &HostBootstrap) -> Vec<(usize, usize)> {
+    let Some(view) = host.workspace().active_view() else {
+        return Vec::new();
+    };
+    let Some(buf) = host.workspace().buffer(view.buffer_id) else {
+        return Vec::new();
+    };
+    buf.decorations()
+        .iter()
+        .filter(|d| d.kind == DecorationKind::Search)
+        .map(|d| (d.start_byte, d.end_byte))
+        .collect()
+}
+
+#[test]
+fn regex_engine_matching_captures_anchors_classes_and_replacement_backrefs() {
+    // Literals, `.`, `*`, `+`, `?`, `{m,n}`, alternation, captures
+    let re = Regex::compile(r"(foo|bar)+-(\d{2,3})-[a-z]+?", false)
+        .unwrap_or_else(|e| panic!("compile: {e}"));
+    let m = re.find("xx foobar-123-abc yy").unwrap_or_else(|| panic!("expected match"));
+    assert_eq!(m.group_str("xx foobar-123-abc yy", 0), Some("foobar-123-a"));
+    assert_eq!(m.group_str("xx foobar-123-abc yy", 1), Some("bar"));
+    assert_eq!(m.group_str("xx foobar-123-abc yy", 2), Some("123"));
+
+    // Replacement backrefs: &, \0, \1..\9, \n, \t, \\
+    let expanded = expand_replacement(r"[\0|\1|\2]\n\t&\\", "xx foobar-123-abc yy", &m);
+    assert_eq!(
+        expanded,
+        "[foobar-123-a|bar|123]\n\tfoobar-123-a\\"
+    );
+
+    // Word boundaries \<, \>, \b and shorthands \d, \D, \w, \W, \s, \S
+    let word_re = Regex::compile(r"\<foo\>", false).unwrap_or_else(|e| panic!("word_re: {e}"));
+    assert!(word_re.find("foobar").is_none());
+    assert_eq!(word_re.find("bar foo baz").map(|x| (x.start, x.end)), Some((4, 7)));
+
+    let b_re = Regex::compile(r"\b\w+\d+\b", false).unwrap_or_else(|e| panic!("b_re: {e}"));
+    assert_eq!(
+        b_re.find(".. a12 _x9!").map(|x| (x.start, x.end)),
+        Some((3, 6))
+    );
+
+    let neg_shorthand = Regex::compile(r"\D+\S\W", false).unwrap_or_else(|e| panic!("neg: {e}"));
+    assert!(neg_shorthand.is_match("ab! "));
+    assert!(!neg_shorthand.is_match("12! "));
+
+    // Character classes [...] and [^...] with ranges, escapes, leading ]
+    let cls = Regex::compile(r"[^a-z0-9]+", false).unwrap_or_else(|e| panic!("cls: {e}"));
+    assert_eq!(cls.find("abc🦀!xyz").map(|x| (x.start, x.end)), Some((3, 8)));
+
+    let bracket_cls = Regex::compile(r"[]a]+", false).unwrap_or_else(|e| panic!("bcls: {e}"));
+    assert_eq!(bracket_cls.find("zz]a]zz").map(|x| (x.start, x.end)), Some((2, 5)));
+
+    // Anchors ^ and $ including CRLF and empty lines
+    let line_re = Regex::compile(r"^foo$", false).unwrap_or_else(|e| panic!("line_re: {e}"));
+    assert_eq!(
+        line_re.find("bar\r\nfoo\r\nbaz").map(|x| (x.start, x.end)),
+        Some((5, 8))
+    );
+    let empty_line_re = Regex::compile(r"^$", false).unwrap_or_else(|e| panic!("empty: {e}"));
+    assert_eq!(
+        empty_line_re.find("a\n\nb").map(|x| (x.start, x.end)),
+        Some((2, 2))
+    );
+
+    // \c and \C case overrides + smartcase
+    let ic_override = Regex::compile_with_smartcase(r"Foo\c", false, false)
+        .unwrap_or_else(|e| panic!("ic_override: {e}"));
+    assert!(ic_override.is_match("foo"));
+
+    let cs_override = Regex::compile_with_smartcase(r"foo\C", true, false)
+        .unwrap_or_else(|e| panic!("cs_override: {e}"));
+    assert!(!cs_override.is_match("FOO"));
+    assert!(cs_override.is_match("foo"));
+
+    let scs_lower = Regex::compile_with_smartcase(r"foo", true, true)
+        .unwrap_or_else(|e| panic!("scs_lower: {e}"));
+    assert!(scs_lower.is_match("FOO"));
+
+    let scs_upper = Regex::compile_with_smartcase(r"Foo", true, true)
+        .unwrap_or_else(|e| panic!("scs_upper: {e}"));
+    assert!(!scs_upper.is_match("foo"));
+    assert!(scs_upper.is_match("Foo"));
+
+    // UTF-8 multibyte and invalid regex error handling
+    let utf8_re = Regex::compile(r"🦀.", false).unwrap_or_else(|e| panic!("utf8: {e}"));
+    assert_eq!(utf8_re.find("a🦀b").map(|x| (x.start, x.end)), Some((1, 6)));
+    assert!(Regex::compile(r"(unclosed", false).is_err());
+    assert!(Regex::compile(r"[unclosed", false).is_err());
+    assert!(Regex::compile(r"*bad", false).is_err());
+}
+
+#[test]
+fn search_regex_word_star_hash_ignorecase_smartcase_and_hlsearch_noh() {
+    let uri = Uri::mem("test/regex_search.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let text = "alpha Alpha ALPHABET\nfoo foobar foo_bar foo\n  beta gamma beta";
+    let mut host = setup_host_with_text(uri, text);
+
+    // Regex search `/` with `\<\w+\>` and `hlsearch` decorations
+    type_str(&mut host, "/\\<foo\\>\n", 10);
+    let line1_start = "alpha Alpha ALPHABET\n".len();
+    assert_eq!(active_sel(&host).head, line1_start);
+    let decs = active_search_decorations(&host);
+    assert_eq!(
+        decs,
+        vec![
+            (line1_start, line1_start + 3),
+            (line1_start + "foo foobar foo_bar ".len(), line1_start + "foo foobar foo_bar foo".len()),
+        ]
+    );
+
+    // `n` jumps to second `foo`, `N` jumps back to first `foo`
+    type_str(&mut host, "n", 20);
+    assert_eq!(active_sel(&host).head, line1_start + "foo foobar foo_bar ".len());
+    type_str(&mut host, "N", 30);
+    assert_eq!(active_sel(&host).head, line1_start);
+
+    // `:noh` clears Search decorations without forgetting last_search
+    type_str(&mut host, ":noh\n", 40);
+    assert!(active_search_decorations(&host).is_empty());
+    type_str(&mut host, "n", 50);
+    assert_eq!(active_sel(&host).head, line1_start + "foo foobar foo_bar ".len());
+    assert_eq!(active_search_decorations(&host).len(), 2);
+
+    // `:set ic` and `:set scs`
+    type_str(&mut host, "gg0:set ic\n", 60);
+    type_str(&mut host, "/alpha\n", 70);
+    // cursor was at 0 ("alpha"), so forward search lands on "Alpha" at byte 6
+    assert_eq!(active_sel(&host).head, 6);
+    assert_eq!(active_search_decorations(&host).len(), 3); // "alpha", "Alpha", and "ALPHA" in ALPHABET
+
+    // With smartcase on, uppercase in pattern becomes case-sensitive
+    type_str(&mut host, "gg0:set scs\n", 80);
+    type_str(&mut host, "/Alpha\n", 90);
+    assert_eq!(active_sel(&host).head, 6);
+    assert_eq!(active_search_decorations(&host).len(), 1); // only "Alpha"
+
+    // `\c` overrides smartcase to case-insensitive
+    type_str(&mut host, "gg0/Alpha\\c\n", 100);
+    assert_eq!(active_search_decorations(&host).len(), 3);
+
+    // `incsearch` previews matches before Enter and clears on Esc when hlsearch was cleared
+    type_str(&mut host, ":noh\n:set incsearch\n", 102);
+    assert!(active_search_decorations(&host).is_empty());
+    type_str(&mut host, "/gamma", 104);
+    assert_eq!(active_search_decorations(&host).len(), 1);
+    feed_keys(&mut host, &[chord_key(KeyCode::Escape)], 106);
+    assert!(active_search_decorations(&host).is_empty());
+
+    // `*` and `#` word search (whole word under or after cursor)
+    type_str(&mut host, "G0", 110); // line 2: "  beta gamma beta" (on leading space before "beta")
+    let line2_start = line1_start + "foo foobar foo_bar foo\n".len();
+    type_str(&mut host, "*", 120);
+    assert_eq!(active_sel(&host).head, line2_start + 2); // first "beta"
+    type_str(&mut host, "*", 130);
+    assert_eq!(active_sel(&host).head, line2_start + "  beta gamma ".len()); // second "beta"
+    type_str(&mut host, "#", 140);
+    assert_eq!(active_sel(&host).head, line2_start + 2); // back to first "beta"
+    type_str(&mut host, "n", 150); // `n` repeats `#` backward -> wraps to second "beta"
+    assert_eq!(active_sel(&host).head, line2_start + "  beta gamma ".len());
+
+    // `:set nohls` turns off search highlights immediately
+    type_str(&mut host, ":set nohls\n", 160);
+    assert!(active_search_decorations(&host).is_empty());
+}
+
+#[test]
+fn ex_ranges_substitute_global_normal_delete_yank_and_goto() {
+    let uri = Uri::mem("test/ex_ops.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let initial = "one foo\ntwo bar\nthree foo\nfour baz\nfive foo";
+    let mut host = setup_host_with_text(uri, initial);
+
+    // `:%s/foo/qux/g` replaces all `foo` across whole buffer; single `u` undoes all
+    type_str(&mut host, ":%s/foo/qux/g\n", 10);
+    assert_eq!(
+        active_text(&host),
+        "one qux\ntwo bar\nthree qux\nfour baz\nfive qux"
+    );
+    type_str(&mut host, "u", 20);
+    assert_eq!(active_text(&host), initial);
+
+    // `:'<,'>s/foo/CAP/` via VisualLine selection + `:` prefill
+    type_str(&mut host, "ggjVjj:s/foo/CAP/\n", 30);
+    // lines 1..=3 ("two bar", "three foo", "four baz") -> only line 2 has "foo"
+    assert_eq!(
+        active_text(&host),
+        "one foo\ntwo bar\nthree CAP\nfour baz\nfive foo"
+    );
+    type_str(&mut host, "u", 40);
+    assert_eq!(active_text(&host), initial);
+
+    // `:'<,'>s/...` after `<Esc>` uses saved visual marks
+    type_str(&mut host, "ggVj\x1b:'<,'>s/$/!/\n", 50);
+    assert_eq!(
+        active_text(&host),
+        "one foo!\ntwo bar!\nthree foo\nfour baz\nfive foo"
+    );
+    type_str(&mut host, "u", 60);
+
+    // Mark `'a` + `/pat/` + `+N`/`-N` offsets + alternate delimiter `#` + backrefs `\1`
+    type_str(&mut host, "ggjma", 70); // mark 'a' on line 2 ("two bar")
+    type_str(&mut host, ":'a,/four/-1s#(\\w+)#[\\1]#g\n", 80); // lines 2..=3 ("two bar", "three foo")
+    assert_eq!(
+        active_text(&host),
+        "one foo\n[two] [bar]\n[three] [foo]\nfour baz\nfive foo"
+    );
+    type_str(&mut host, "u", 90);
+
+    // `:s` with `i`/`I` flags and repeat `:&`
+    type_str(&mut host, "gg:s/ONE/1/i\n", 100);
+    assert!(active_text(&host).starts_with("1 foo\n"));
+    type_str(&mut host, "u", 110);
+
+    type_str(&mut host, "gg:s/foo/X/\n", 120);
+    type_str(&mut host, "3G:&", 130);
+    // Wait: need Enter after `:&`
+    type_str(&mut host, "\n", 140);
+    assert_eq!(
+        active_text(&host),
+        "one X\ntwo bar\nthree X\nfour baz\nfive foo"
+    );
+    type_str(&mut host, "uu", 150);
+    assert_eq!(active_text(&host), initial);
+
+    // `:g/foo/d` and `:g//d` (reusing last_search) delete matching lines atomically
+    type_str(&mut host, "/foo\n:g//d\n", 160);
+    assert_eq!(active_text(&host), "two bar\nfour baz");
+    type_str(&mut host, "u", 170);
+    assert_eq!(active_text(&host), initial);
+
+    // `:v//norm I# ` (reusing last_search) prepends `# ` to lines NOT matching `foo`
+    type_str(&mut host, ":v//norm I# \n", 180);
+    assert_eq!(
+        active_text(&host),
+        "one foo\n# two bar\nthree foo\n# four baz\nfive foo"
+    );
+    type_str(&mut host, "u", 190);
+
+    // `:g/foo/s/foo/BAR/` runs substitute on matching lines
+    type_str(&mut host, ":g/foo/s/foo/BAR/\n", 192);
+    assert_eq!(
+        active_text(&host),
+        "one BAR\ntwo bar\nthree BAR\nfour baz\nfive BAR"
+    );
+    type_str(&mut host, "u", 195);
+
+    // `:.,$norm A;` and `:%norm A;` append `;` across range
+    type_str(&mut host, ":%norm A;\n", 200);
+    assert_eq!(
+        active_text(&host),
+        "one foo;\ntwo bar;\nthree foo;\nfour baz;\nfive foo;"
+    );
+    type_str(&mut host, "u", 210);
+
+    // `:2,3d` and `:1,2y` and `:{line}` jump and `:?pat?` backward address
+    type_str(&mut host, ":1,2y a\n", 220);
+    type_str(&mut host, ":2,3d\n", 230);
+    assert_eq!(active_text(&host), "one foo\nfour baz\nfive foo");
+    type_str(&mut host, ":3\n", 240);
+    assert_eq!(
+        active_sel(&host).head,
+        "one foo\nfour baz\n".len()
+    );
+    type_str(&mut host, ":?four?\n", 250);
+    assert_eq!(active_sel(&host).head, "one foo\n".len());
+}
+
+#[test]
+fn ex_bang_exec_and_range_filter_via_system_request_exec() {
+    let uri = Uri::file("/workspace/list.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "cherry\napple\nbanana");
+
+    // `:!echo hello` dispatches SystemRequest::Exec
+    type_str(&mut host, ":!echo hello\n", 10);
+    let reqs = host.drain_system_requests();
+    assert_eq!(reqs.len(), 1);
+    let req0 = reqs.first().unwrap_or_else(|| panic!("exec req"));
+    assert!(matches!(
+        &req0.request,
+        SystemRequest::Exec { command, args, .. }
+            if command == "sh" && args.len() == 2 && args.get(1).is_some_and(|s| s.contains("echo hello"))
+    ));
+
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(req0.id.clone()),
+            SystemResponse::ExecOutput {
+                stdout: "hello\n".to_owned(),
+                stderr: String::new(),
+            },
+        ),
+        20,
+    )
+    .unwrap_or_else(|e| panic!("exec out: {e}"));
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(req0.id.clone()),
+            SystemResponse::ExecDone { exit_code: Some(0) },
+        ),
+        30,
+    )
+    .unwrap_or_else(|e| panic!("exec done: {e}"));
+    assert!(
+        host.status_message()
+            .is_some_and(|msg| msg.contains("hello"))
+    );
+    assert_eq!(active_text(&host), "cherry\napple\nbanana");
+
+    // `:%!sort` filters entire buffer via SystemRequest::Exec and replaces range on ExecDone(0)
+    type_str(&mut host, ":%!sort\n", 40);
+    let filter_reqs = host.drain_system_requests();
+    assert_eq!(filter_reqs.len(), 1);
+    let freq = filter_reqs.first().unwrap_or_else(|| panic!("filter req"));
+    assert!(matches!(
+        &freq.request,
+        SystemRequest::Exec { command, args, .. }
+            if command == "sh"
+                && args.get(1).is_some_and(|s| s.contains("cherry") && s.contains("sort"))
+    ));
+
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(freq.id.clone()),
+            SystemResponse::ExecOutput {
+                stdout: "apple\nbanana\ncherry\n".to_owned(),
+                stderr: String::new(),
+            },
+        ),
+        50,
+    )
+    .unwrap_or_else(|e| panic!("filter out: {e}"));
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(freq.id.clone()),
+            SystemResponse::ExecDone { exit_code: Some(0) },
+        ),
+        60,
+    )
+    .unwrap_or_else(|e| panic!("filter done: {e}"));
+    assert_eq!(active_text(&host), "apple\nbanana\ncherry");
+
+    // Non-zero exit code preserves buffer and surfaces error
+    type_str(&mut host, ":1,2!false\n", 70);
+    let bad_reqs = host.drain_system_requests();
+    let breq = bad_reqs.first().unwrap_or_else(|| panic!("bad req"));
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(breq.id.clone()),
+            SystemResponse::ExecOutput {
+                stdout: String::new(),
+                stderr: "filter failed\n".to_owned(),
+            },
+        ),
+        80,
+    )
+    .unwrap_or_else(|e| panic!("bad out: {e}"));
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(breq.id.clone()),
+            SystemResponse::ExecDone { exit_code: Some(1) },
+        ),
+        90,
+    )
+    .unwrap_or_else(|e| panic!("bad done: {e}"));
+    assert_eq!(active_text(&host), "apple\nbanana\ncherry");
+    assert!(
+        host.status_message()
+            .is_some_and(|msg| msg.contains("filter failed") || msg.contains("1"))
+    );
+}
+
+#[test]
+fn set_options_parsing_querying_toggling_and_expandtab_behavior() {
+    let uri = Uri::mem("test/opts.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "hello");
+
+    // Multi-option set with short aliases: nu, rnu, et, ts=4, sw=2, so=5, cul, spell, is
+    type_str(&mut host, ":set nu rnu et ts=4 sw=2 so=5 cul spell incsearch\n", 10);
+    type_str(&mut host, ":set ts?\n", 20);
+    assert_eq!(host.status_message(), Some("tabstop=4"));
+    type_str(&mut host, ":set number?\n", 30);
+    assert_eq!(host.status_message(), Some("number"));
+
+    // Toggle `!` and `no<opt>`
+    type_str(&mut host, ":set nonumber rnu!\n", 40);
+    type_str(&mut host, ":set number?\n", 50);
+    assert_eq!(host.status_message(), Some("nonumber"));
+    type_str(&mut host, ":set relativenumber?\n", 60);
+    assert_eq!(host.status_message(), Some("norelativenumber"));
+
+    // `expandtab` + `tabstop=4` inserts 4 spaces on `<Tab>` in Insert mode
+    type_str(&mut host, "0i\t\x1b", 70);
+    assert_eq!(active_text(&host), "    hello");
+
+    // `:set noet` inserts literal `\t`
+    type_str(&mut host, ":set noet\n", 80);
+    type_str(&mut host, "0i\t\x1b", 90);
+    assert_eq!(active_text(&host), "\t    hello");
+
+    // Unknown option surfaces E518
+    type_str(&mut host, ":set nonexistent\n", 100);
+    assert!(
+        host.status_message()
+            .is_some_and(|msg| msg.contains("E518"))
+    );
+
+    // Unified `:set spell` / `:set nospell` / `:set spell?` syncs with SpellState
+    type_str(&mut host, ":set spell?\n", 110);
+    assert_eq!(host.status_message(), Some("spell"));
+    type_str(&mut host, ":set nospell\n", 120);
+    type_str(&mut host, ":set spell?\n", 130);
+    assert_eq!(host.status_message(), Some("nospell"));
+}
+
+#[test]
+fn review_fixes_empty_group_repeat_bounds_async_filter_revision_and_delete_last_line() {
+    // 1. Empty-group and huge repeat bounds return TooComplex immediately (no hang)
+    assert_eq!(
+        Regex::compile(r"(?:){1000000000}", false).err(),
+        Some(RegexError::TooComplex)
+    );
+    assert_eq!(
+        Regex::compile(r"(){1000000}", false).err(),
+        Some(RegexError::TooComplex)
+    );
+    assert_eq!(
+        Regex::compile(r"a{1000000}", false).err(),
+        Some(RegexError::TooComplex)
+    );
+    // Small empty-group repeat compiles cleanly without spinning
+    assert!(Regex::compile(r"(?:){3}foo", false).is_ok_and(|re| re.is_match("foo")));
+
+    // 2. `:g` deleting trailing line without trailing newline clamps cursor cleanly
+    let mut host_del = setup_host_with_text(
+        Uri::mem("test/del_last.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "alpha\nbeta\ngamma",
+    );
+    type_str(&mut host_del, ":g/gamma/d\n", 10);
+    assert_eq!(active_text(&host_del), "alpha\nbeta");
+    assert!(active_sel(&host_del).head < active_text(&host_del).len());
+
+    // 3. Async `:{range}!{cmd}` maps non-overlapping concurrent edits and rejects stale overlapping edits
+    let mut host_exec = setup_host_with_text(
+        Uri::file("/workspace/filter_async.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "top\nc\na\nb",
+    );
+    // Filter lines 2..=4 ("c\na\nb")
+    type_str(&mut host_exec, ":2,4!sort\n", 10);
+    let reqs1 = host_exec.drain_system_requests();
+    let req1 = reqs1.first().unwrap_or_else(|| panic!("req1"));
+
+    // Concurrent edit on line 1 (outside lines 2..=4) inserts multibyte UTF-8 before filter completes
+    type_str(&mut host_exec, "ggA🦀\x1b", 20);
+    assert_eq!(active_text(&host_exec), "top🦀\nc\na\nb");
+
+    host_exec
+        .handle_system_response(
+            SystemResponseEnvelope::new(
+                Some(req1.id.clone()),
+                SystemResponse::ExecOutput {
+                    stdout: "a\nb\nc\n".to_owned(),
+                    stderr: String::new(),
+                },
+            ),
+            30,
+        )
+        .unwrap_or_else(|e| panic!("out1: {e}"));
+    host_exec
+        .handle_system_response(
+            SystemResponseEnvelope::new(
+                Some(req1.id.clone()),
+                SystemResponse::ExecDone { exit_code: Some(0) },
+            ),
+            40,
+        )
+        .unwrap_or_else(|e| panic!("done1: {e}"));
+    assert_eq!(active_text(&host_exec), "top🦀\na\nb\nc");
+
+    // Concurrent edit INSIDE the filtered range aborts cleanly without corrupting buffer
+    type_str(&mut host_exec, ":2,4!sort\n", 50);
+    let reqs2 = host_exec.drain_system_requests();
+    let req2 = reqs2.first().unwrap_or_else(|| panic!("req2"));
+    type_str(&mut host_exec, "2GccMODIFIED\x1b", 60);
+    assert_eq!(active_text(&host_exec), "top🦀\nMODIFIED\nb\nc");
+
+    host_exec
+        .handle_system_response(
+            SystemResponseEnvelope::new(
+                Some(req2.id.clone()),
+                SystemResponse::ExecOutput {
+                    stdout: "a\nb\nc\n".to_owned(),
+                    stderr: String::new(),
+                },
+            ),
+            70,
+        )
+        .unwrap_or_else(|e| panic!("out2: {e}"));
+    host_exec
+        .handle_system_response(
+            SystemResponseEnvelope::new(
+                Some(req2.id.clone()),
+                SystemResponse::ExecDone { exit_code: Some(0) },
+            ),
+            80,
+        )
+        .unwrap_or_else(|e| panic!("done2: {e}"));
+    assert_eq!(active_text(&host_exec), "top🦀\nMODIFIED\nb\nc");
+    assert!(
+        host_exec
+            .status_message()
+            .is_some_and(|msg| msg.contains("Filter aborted"))
+    );
 }
