@@ -1,46 +1,54 @@
-# slimvim: Design Philosophy and Architecture
+# slimvim Philosophy
 
-`slimvim` is a local-first, scriptable editor structured around four strictly decoupled layers (`core`, `scripting`, `render`, and `system`).
+`slimvim` is an editor that feels local wherever your files live and feels native on whatever device you hold, available in a browser with zero install and adaptable to native targets.
 
-## High-Level Decoupling Architecture
+It divides the world along one hard boundary: a synchronous local **`editor`** (buffers, layout, modes, compiled plugins, and device views) and an asynchronous **`system`** layer (files, search, and command execution, whether local or remote).
 
-1. **`core`**
-   A thin, mode-agnostic, local-first editing kernel (Rust/WASM). It owns buffer storage (rope), undo history, atomic transactions, selections, decorations/extmarks, and incremental syntax parsing. It contains zero UI, rendering, keybinding, or blocking I/O logic.
+## Tenets
 
-2. **`scripting`**
-   A thick TypeScript layer implementing modes, keymaps, commands, and workflows over narrow, data-driven seams into `core`, `render`, and `system`. Keeping these seams data-driven lets an alternative runtime (such as Lua) bind to the same interfaces later without rewriting `core`. The plugin interface cleanly separates capabilities by layer:
-   - **Buffer and state (`core`):** Atomic transactions, selections, extmarks/decorations, syntax queries, and buffer lifecycle events.
-   - **View and input (`render`):** Input/keymap routing, viewport control, overlays and panels, custom view registration, and UI chrome hooks.
-   - **Environment (`system`):** Async URI resource reads/writes/watches, listing collections, command and PTY execution, and host integrations (such as clipboard).
+1. **The keystroke loop is sacred.** Editing never waits on a network, a subprocess, or unbounded background work. Slow operations run beside the edit loop, never inside it.
 
-3. **`render`**
-   Swappable input and presentation frontends bound to `core` and `scripting`, with multiple human and programmatic frontends supported over the same editing state. Examples include a WebGL2 canvas with text shaping for desktops and hardware keyboards, a native DOM text surface for touch-only phones preserving OS autocorrect and selection handles, future native views, and headless agent interfaces (such as an MCP server or CLI exposing `slimvim` state and operations to external agents, rather than running agents from inside `slimvim`).
+2. **Synchronous `editor`, asynchronous `system`.** Editing state, layout, and active mode logic update synchronously in one place with no races. Asynchrony lives strictly across the `system` boundary for files, processes, and networks.
 
-4. **`system`**
-   A general, asynchronous abstraction layer that can run locally or remotely. It abstracts two primitives:
-   - **Editable resources:** A "file" is anything that can be edited, addressed via pluggable URL schemes (such as `file://`, `ssh://...`, `mem://...`).
-   - **System execution:** Running shell commands, subprocesses, and PTY sessions across the target environment.
+3. **Local durability and explicit conflict resolution over silent overwrite.** Unsaved local edits survive disconnects, crashes, and closed sessions. When local and external versions diverge, the user resolves the conflict explicitly rather than losing work to last-write-wins or invisible auto-merging.
 
-## Core Tenets
+4. **Small core, modular compiled plugins.** Core holds only fundamental mechanisms for text, selections, transactions, and syntax. Editing models (modal or modeless), commands, pickers, and workflows live in isolated, configurable plugin modules compiled into the binary for v1 behind one public extension boundary. Any built-in plugin can be disabled or reconfigured without touching core, preserving a clean seam for dynamic scripting later.
 
-- **Local-First Editing (0 ms Truth):** All typing, selections, undo, and local view updates execute on the client. `system` I/O is strictly asynchronous and never sits in the keystroke loop. Unsaved local edits remain durable across flaky or offline links, and sync conflicts surface explicitly instead of silently overwriting work.
-- **Modular Plugins Above `core`:** Built-in editing modes and workflows ship as toggleable TypeScript plugins using the exact same `core`, `render`, and `system` seams available to user scripts, with no privileged kernel backdoors and each module able to be enabled, disabled, or replaced independently.
-- **Strict Layer Boundaries:** Buffer truth (`core`), presentation and input capture (`render`), behavior and workflows (`scripting`), and resource or process I/O (`system`) never bypass their declared data-driven interfaces.
+5. **Design for remote first, treat local as the fast case.** Every `system` file and command contract is asynchronous, fallible, and cancelable. Extensions never assume local disk latency or reliability, so remote hosts work as first-class targets rather than fragile add-ons.
+
+6. **Respect the device.** Keyboard devices get keyboard-first editing; touch devices use the operating system's native text input (autocorrect, swipe typing, selection handles) translated into semantic editing intents rather than raw keystrokes. No device gets a port of another device's interface.
+
+7. **Programmatic parity.** Any editing state change or command a person can trigger, an external script, CLI, or AI agent can trigger through a structured command and state interface.
+
+8. **Latency and size budgets beat feature creep.** Responsiveness, memory use, and startup speed are enforced by measurable budgets that fail builds when exceeded.
 
 ## Anti-Patterns
 
-- Thin-client remote UI streaming (round-tripping keystrokes to a remote editor process).
-- Terminal-over-web rendering (`xterm.js` or VT100 escape streams) as the primary UI.
-- Privileged built-in features that bypass the public plugin seams.
+- Putting file, process, or network I/O inside the synchronous edit loop.
+- Splitting layout or modal editing state across asynchronous IPC boundaries.
+- Constraining the UI model to a terminal character grid.
+- Porting a desktop keyboard UI onto a phone touchscreen.
+- Giving built-in plugins backdoor access around the extension boundary.
+- Resolving conflicting edits silently.
 
 ## Non-Goals
 
-- Drop-in compatibility with host-coupled Neovim or Emacs plugins.
+- Runtime user scripting VM in v1 (deferred in favor of compiled Rust plugin modules and declarative configuration).
+- Running existing Neovim or Emacs plugins unmodified.
+- Real-time multiplayer co-editing (CRDT collaboration).
+- WYSIWYG rich-text document editing.
+- Hosting or orchestrating AI agents inside the editor (agents connect as external clients).
 
-## Why Not Existing Editors?
+## Why Not an Existing Editor?
 
-- **Thin-client remote Neovim (`ext_multigrid` over WebSocket):** Unavoidable WAN RTT makes modal commands, scrolling, and plugin popups sluggish outside localhost. Speculative local echo only hides latency for basic typing and `h/j/k/l`.
-- **Dual Neovim (local WASM shadow + remote Neovim):** Adds ~5.9 MB raw (~2.35 MB gzip), requires COOP/COEP headers for `SharedArrayBuffer`, hits ~27 ms WASI redraw latency and ~93 ms `safe_vgetc()` stalls on multi-key commands, and suffers split-brain rollbacks whenever remote plugins or keymaps diverge.
-- **100% browser WASM Neovim + remote backend:** Loses unmodified Neovim configs anyway because WASM lacks LuaJIT `ffi` and dynamic `.so` loading, and host-coupled plugins (`telescope.nvim`, `oil.nvim`, `lazy.nvim`) fail over async remote I/O. It also retains a terminal-grid UI model that fights phone touch input.
-- **Modding GNU Emacs or `wasmacs`:** Elisp and TRAMP solve pure scripting and remote resources cleanly, but GNU Emacs has no decoupled GUI protocol (`wasmacs` renders `emacs -nw` inside `xterm.js`). Supporting both a WebGL2 desktop canvas and a touch-native mobile surface requires writing a new C display backend inside Emacs itself, alongside Elisp and COOP/COEP constraints.
-- **VS Code Web or standalone CodeMirror-vim:** Provide native DOM input and remote FS protocols, but couple tightly to DOM/CSS rendering and lack a thin, mode-agnostic Rust/WASM kernel paired with Emacs-level live hackability across both a GPU modal canvas and a mobile touch surface.
+Each of these editors does something well. None combines a synchronous local edit loop, remote-first file and process access, zero-install browser reach, and native ergonomics across both keyboard and touch devices:
+
+- **Neovim or Emacs over the network (thin client):** The editor runs remotely, so modal commands, scrolling, and UI plugins pay full network round-trip latency. Speculative local echo only hides plain character insertion.
+- **Neovim or Emacs compiled to WebAssembly:** Moves the engine local without the ecosystem, because most plugins assume synchronous local POSIX files and subprocesses. Both retain a terminal-grid display model unsuited to mobile touch input, and GNU Emacs lacks a decoupled GUI protocol.
+- **VS Code Web and Codespaces:** Matches the local-editor, remote-host split, but isolates extensions in an asynchronous host that cannot cleanly own synchronous modal editing policies, and uses desktop textarea input workarounds that fight mobile touch OS features.
+- **Zed:** Shares the compiled-Rust, synchronous local core and remote editing model, which validates this direction. It targets native desktop OSes only, with no browser or mobile touch surface.
+- **Helix:** Demonstrates a clean Rust core and selection-first modal design, built strictly as a local terminal application without browser, touch, or first-class remote host abstractions.
+- **CodeMirror 6:** Provides a clean synchronous transaction state model and works well on mobile DOM input, making it useful prior art (or a touch-surface reference), though it is a browser DOM component rather than a cross-surface editor and `system` architecture.
+- **Xi Editor:** Pursued a Rust core with decoupled frontends and plugins over asynchronous RPC, and stalled because splitting line-wrap layout and modal edits across async boundaries made basic editing fragile. `slimvim` treats Xi as a direct warning, keeping layout, modes, and plugins synchronous inside `editor` and placing the async seam strictly at `system`.
+
+Background experiments informing this philosophy live in [jarredbarber/webnvim](https://github.com/jarredbarber/webnvim).
