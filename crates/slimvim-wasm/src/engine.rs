@@ -6,8 +6,10 @@ use slimvim_core::wal::{
 use slimvim_core::{
     Buffer, BufferId, BufferRevision, CoreError, DeleteDirection, EditIntent, EditOrigin, KeyCode,
     Selection, SelectionSet, TextIntent, Transaction, TransactionReceipt, ViewId, Workspace,
-    clamp_byte_to_char_boundary,
+    clamp_byte_to_char_boundary, diff_utf8_strings, line_content_col_utf16_to_utf8_byte,
+    rope_line_content_byte_len,
 };
+use slimvim_plugins::ResolvedTheme;
 use slimvim_protocol::{BaseRevision, ThemeTokens, Uri, UriError};
 use slimvim_render::RenderError;
 use slimvim_render::atlas::GlyphAtlas;
@@ -15,7 +17,7 @@ use slimvim_render::frame::{
     GLYPH_STRIDE_FLOATS, QUAD_STRIDE_FLOATS, RenderFrame, cursor_line_and_display_col,
 };
 use slimvim_render::primitives::PRIMITIVE_STRIDE_FLOATS;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use thiserror::Error;
 
 #[cfg(feature = "syntax")]
@@ -48,6 +50,45 @@ struct PendingWalOp {
     frame_bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DomTouchRow {
+    pub line: usize,
+    pub text: String,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub utf16_start: usize,
+    pub utf16_end: usize,
+    pub pinned: bool,
+    pub has_selection: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DomTouchSelectionUtf16 {
+    pub anchor_line: usize,
+    pub anchor_col_utf16: usize,
+    pub head_line: usize,
+    pub head_col_utf16: usize,
+    pub anchor_utf16: usize,
+    pub head_utf16: usize,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DomTouchSnapshot {
+    pub revision: u64,
+    pub total_lines: usize,
+    pub scroll_line: usize,
+    pub height_rows: usize,
+    pub dirty: bool,
+    pub read_only: bool,
+    pub undo_depth: usize,
+    pub undo_node_count: usize,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub rows: Vec<DomTouchRow>,
+    pub selections: Vec<DomTouchSelectionUtf16>,
+}
+
 /// Pure-Rust synchronous editor engine combining `Workspace`, `GlyphAtlas`, and `RenderFrame`.
 pub struct EditorEngine {
     workspace: Workspace,
@@ -56,6 +97,7 @@ pub struct EditorEngine {
     theme: ThemeTokens,
     width_px: u32,
     height_px: u32,
+    touch_viewport_rows: Option<usize>,
     read_only: bool,
     next_wal_seq: u64,
     pending_wal_ops: VecDeque<PendingWalOp>,
@@ -78,6 +120,7 @@ impl EditorEngine {
             theme: ThemeTokens::default(),
             width_px: 800,
             height_px: 600,
+            touch_viewport_rows: None,
             read_only: false,
             next_wal_seq: 1,
             pending_wal_ops: VecDeque::new(),
@@ -311,11 +354,245 @@ impl EditorEngine {
 
         if tx_outcome.changed {
             self.sync_active_viewport_dimensions();
-            self.ensure_cursor_visible(view_id);
+            if tx_outcome.scroll_to_cursor {
+                self.ensure_cursor_visible(view_id);
+            }
             self.record_post_wal_state(buffer_id, pre_state, tx_outcome.wal_tx)?;
             self.rebuild_frame();
         }
         Ok(tx_outcome.changed)
+    }
+
+    pub fn set_touch_viewport_rows(&mut self, height_rows: Option<usize>, keep_cursor_visible: bool) {
+        self.touch_viewport_rows = height_rows.map(|r| r.max(1));
+        self.sync_active_viewport_dimensions();
+        if keep_cursor_visible && let Some(view_id) = self.workspace.active_view_id() {
+            self.ensure_cursor_visible(view_id);
+        }
+        self.rebuild_frame();
+    }
+
+    pub fn set_scroll_line(&mut self, scroll_line: usize) {
+        let Some(view_id) = self.workspace.active_view_id() else {
+            return;
+        };
+        let total_lines = self
+            .workspace
+            .view(view_id)
+            .and_then(|v| self.workspace.buffer(v.buffer_id))
+            .map_or(1, Buffer::len_lines)
+            .max(1);
+        let clamped = scroll_line.min(total_lines.saturating_sub(1));
+        if let Some(view) = self.workspace.view_mut(view_id) {
+            view.viewport.scroll_line = clamped;
+        }
+        self.rebuild_frame();
+    }
+
+    pub fn set_selections_utf16(
+        &mut self,
+        anchor_line: usize,
+        anchor_col_utf16: usize,
+        head_line: usize,
+        head_col_utf16: usize,
+    ) -> Result<bool, EngineError> {
+        let Some(view) = self.workspace.active_view() else {
+            return Ok(false);
+        };
+        let Some(buf) = self.workspace.buffer(view.buffer_id) else {
+            return Ok(false);
+        };
+        let rope = buf.rope();
+        let anchor = line_content_col_utf16_to_utf8_byte(rope, anchor_line, anchor_col_utf16);
+        let head = line_content_col_utf16_to_utf8_byte(rope, head_line, head_col_utf16);
+        self.apply_edit_intent(EditIntent::Text(TextIntent::SetSelections {
+            selections: vec![Selection::new(anchor, head)],
+            primary_index: 0,
+        }))
+    }
+
+    pub fn reconcile_dom_block(
+        &mut self,
+        start_line: usize,
+        end_line_inclusive: usize,
+        new_block_text: &str,
+        is_composition_commit: bool,
+    ) -> Result<bool, EngineError> {
+        let Some(view) = self.workspace.active_view() else {
+            return Ok(false);
+        };
+        let Some(buf) = self.workspace.buffer(view.buffer_id) else {
+            return Ok(false);
+        };
+        let total_lines = buf.len_lines();
+        if total_lines == 0 || start_line >= total_lines {
+            return Ok(false);
+        }
+        let end_line = end_line_inclusive.min(total_lines.saturating_sub(1));
+        if start_line > end_line {
+            return Ok(false);
+        }
+
+        let rope = buf.rope();
+        let block_start_byte = rope.line_to_byte(start_line);
+        let end_line_start = rope.line_to_byte(end_line);
+        let end_line_content_len = buf.line_content_byte_len(end_line).unwrap_or(0);
+        let block_end_byte = end_line_start.saturating_add(end_line_content_len);
+        let start_char = rope.byte_to_char(block_start_byte);
+        let end_char = rope.byte_to_char(block_end_byte);
+        let old_block_text = rope.slice(start_char..end_char).to_string();
+
+        let cursor_hint = view
+            .selections()
+            .primary()
+            .head
+            .checked_sub(block_start_byte)
+            .filter(|&rel| rel <= old_block_text.len());
+
+        let Some((rel_start, rel_end, text)) =
+            diff_utf8_strings(&old_block_text, new_block_text, cursor_hint)
+        else {
+            return Ok(false);
+        };
+
+        let abs_start = block_start_byte.saturating_add(rel_start);
+        let abs_end = block_start_byte.saturating_add(rel_end);
+
+        let intent = if is_composition_commit {
+            EditIntent::Text(TextIntent::CompositionCommit {
+                start_byte: abs_start,
+                end_byte: abs_end,
+                text,
+            })
+        } else {
+            let start_utf16 = buf.utf8_byte_to_utf16(abs_start);
+            let end_utf16 = buf.utf8_byte_to_utf16(abs_end);
+            EditIntent::Text(TextIntent::ReplaceRangeUtf16 {
+                start_utf16,
+                end_utf16,
+                text,
+            })
+        };
+
+        self.apply_edit_intent(intent)
+    }
+
+    #[must_use]
+    pub fn dom_touch_snapshot(&self) -> Option<DomTouchSnapshot> {
+        let view = self.workspace.active_view()?;
+        let buf = self.workspace.buffer(view.buffer_id)?;
+        let rope = buf.rope();
+
+        let projection = view.project_viewport(buf);
+        let mut visible_lines = BTreeSet::new();
+        for row in &projection.rows {
+            if row.virtual_line.is_none() {
+                visible_lines.insert(row.logical_line);
+            }
+        }
+
+        let mut selection_lines = BTreeSet::new();
+        let primary_index = view.selections().primary_index();
+        let mut selections = Vec::with_capacity(view.selections().selections().len());
+        for (idx, sel) in view.selections().selections().iter().enumerate() {
+            let (anchor_line, anchor_col_utf16) = buf.utf8_byte_to_line_col_utf16(sel.anchor);
+            let (head_line, head_col_utf16) = buf.utf8_byte_to_line_col_utf16(sel.head);
+            selection_lines.insert(anchor_line);
+            selection_lines.insert(head_line);
+            selections.push(DomTouchSelectionUtf16 {
+                anchor_line,
+                anchor_col_utf16,
+                head_line,
+                head_col_utf16,
+                anchor_utf16: buf.utf8_byte_to_utf16(sel.anchor),
+                head_utf16: buf.utf8_byte_to_utf16(sel.head),
+                is_primary: idx == primary_index,
+            });
+        }
+
+        let mut all_lines = BTreeSet::new();
+        all_lines.extend(visible_lines.iter().copied());
+        all_lines.extend(selection_lines.iter().copied());
+
+        let mut rows = Vec::with_capacity(all_lines.len());
+        for line in all_lines {
+            let Some(line_slice) = rope.get_line(line) else {
+                continue;
+            };
+            let byte_start = rope.line_to_byte(line);
+            let content_len = rope_line_content_byte_len(line_slice);
+            let byte_end = byte_start.saturating_add(content_len);
+            let start_char = rope.line_to_char(line);
+            let end_char = rope.byte_to_char(byte_end);
+            let text = rope.slice(start_char..end_char).to_string();
+            let utf16_start = buf.utf8_byte_to_utf16(byte_start);
+            let utf16_end = buf.utf8_byte_to_utf16(byte_end);
+            let pinned = !visible_lines.contains(&line);
+            let has_selection = selection_lines.contains(&line);
+            rows.push(DomTouchRow {
+                line,
+                text,
+                byte_start,
+                byte_end,
+                utf16_start,
+                utf16_end,
+                pinned,
+                has_selection,
+            });
+        }
+
+        let undo_tree = buf.undo_tree();
+        Some(DomTouchSnapshot {
+            revision: buf.revision().0,
+            total_lines: buf.len_lines().max(1),
+            scroll_line: view.viewport.scroll_line,
+            height_rows: view.viewport.height_rows,
+            dirty: buf.is_dirty(),
+            read_only: self.read_only,
+            undo_depth: undo_tree.current_node_id(),
+            undo_node_count: undo_tree.node_count(),
+            can_undo: undo_tree.can_undo(),
+            can_redo: undo_tree.can_redo(),
+            rows,
+            selections,
+        })
+    }
+
+    #[must_use]
+    pub fn dom_touch_snapshot_json(&self) -> String {
+        self.dom_touch_snapshot()
+            .and_then(|snap| serde_json::to_string(&snap).ok())
+            .unwrap_or_else(|| "null".to_owned())
+    }
+
+    #[must_use]
+    pub fn theme_css_vars_json(&self) -> String {
+        let resolved = ResolvedTheme::from_tokens(&self.theme).unwrap_or_default();
+        serde_json::to_string(&resolved.to_css_vars()).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    #[must_use]
+    pub fn utf8_byte_to_utf16(&self, byte_offset: usize) -> usize {
+        self.workspace
+            .active_view()
+            .and_then(|v| self.workspace.buffer(v.buffer_id))
+            .map_or(0, |b| b.utf8_byte_to_utf16(byte_offset))
+    }
+
+    #[must_use]
+    pub fn utf16_to_utf8_byte(&self, utf16_offset: usize) -> usize {
+        self.workspace
+            .active_view()
+            .and_then(|v| self.workspace.buffer(v.buffer_id))
+            .map_or(0, |b| b.utf16_to_utf8_byte(utf16_offset))
+    }
+
+    #[must_use]
+    pub fn undo_node_count(&self) -> usize {
+        self.workspace
+            .active_view()
+            .and_then(|v| self.workspace.buffer(v.buffer_id))
+            .map_or(0, |b| b.undo_tree().node_count())
     }
 
     pub fn mark_saved(&mut self, base_revision: Option<BaseRevision>) -> Result<(), EngineError> {
@@ -658,13 +935,19 @@ impl EditorEngine {
                 selections,
                 primary_index,
             } => {
-                let sel_set = SelectionSet::from_vec(selections, primary_index);
+                let mut sel_set = SelectionSet::from_vec(selections, primary_index);
+                sel_set.clamp_to_buffer(buf);
+                if &sel_set == view.selections() {
+                    return Ok(IntentOutcome::no_change());
+                }
                 let tx = Transaction::builder(buffer_id)
                     .target_view(view_id)
                     .record_undo(false)
                     .set_selections(sel_set)
                     .build();
-                self.commit_tx_with_wal(tx)
+                let mut outcome = self.commit_tx_with_wal(tx)?;
+                outcome.scroll_to_cursor = false;
+                Ok(outcome)
             }
             TextIntent::Undo => self.apply_undo_with_wal(view_id),
             TextIntent::Redo => self.apply_redo_with_wal(view_id),
@@ -868,7 +1151,9 @@ impl EditorEngine {
             self.atlas.cell_width,
             self.atlas.cell_height,
         );
-        let text_rows = RenderFrame::text_rows_for_total_rows(total_rows);
+        let text_rows = self
+            .touch_viewport_rows
+            .unwrap_or_else(|| RenderFrame::text_rows_for_total_rows(total_rows));
 
         if let Some(view_id) = self.workspace.active_view_id() {
             let line_count = self
@@ -933,6 +1218,7 @@ struct CapturedWalTx {
 
 struct IntentOutcome {
     changed: bool,
+    scroll_to_cursor: bool,
     wal_tx: Option<CapturedWalTx>,
 }
 
@@ -940,6 +1226,7 @@ impl IntentOutcome {
     const fn no_change() -> Self {
         Self {
             changed: false,
+            scroll_to_cursor: false,
             wal_tx: None,
         }
     }
@@ -947,6 +1234,7 @@ impl IntentOutcome {
     fn changed(receipt: TransactionReceipt, kind: WalTxKind) -> Self {
         Self {
             changed: true,
+            scroll_to_cursor: true,
             wal_tx: Some(CapturedWalTx {
                 from_rev: receipt.from_rev,
                 to_rev: receipt.to_rev,

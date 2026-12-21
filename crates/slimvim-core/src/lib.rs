@@ -31,7 +31,8 @@ pub use syntax::SyntaxEngine;
 pub use transaction::{Transaction, TransactionBuilder, TransactionReceipt};
 pub use undo::{UndoStep, UndoTree};
 pub use utf16::{
-    clamp_byte_to_char_boundary, line_col_utf16_to_utf8_byte, rope_line_content_byte_len,
+    clamp_byte_to_char_boundary, diff_utf8_strings, line_col_utf16_to_utf8_byte,
+    line_content_col_utf16_to_utf8_byte, line_content_utf16_len, rope_line_content_byte_len,
     str_utf8_to_utf16, str_utf16_to_utf8, utf8_byte_to_line_col_utf8,
     utf8_byte_to_line_col_utf16, utf8_byte_to_utf16_offset, utf16_offset_to_utf8_byte,
 };

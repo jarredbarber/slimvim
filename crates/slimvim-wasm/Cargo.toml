@@ -16,6 +16,7 @@ syntax = ["dep:slimvim-syntax"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 slimvim-core = { path = "../slimvim-core" }
+slimvim-plugins = { path = "../slimvim-plugins" }
 slimvim-protocol = { path = "../slimvim-protocol" }
 slimvim-render = { path = "../slimvim-render" }
 slimvim-syntax = { path = "../slimvim-syntax", optional = true }

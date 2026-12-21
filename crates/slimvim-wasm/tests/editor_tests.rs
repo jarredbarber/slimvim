@@ -396,3 +396,78 @@ fn editor_engine_set_theme_json_applies_short_and_alpha_hex_tokens() {
     assert!(engine.set_theme_json("{not json").is_err());
     assert!((engine.default_bg_r() - 1.0).abs() < 1e-6);
 }
+
+#[test]
+fn editor_engine_dom_touch_snapshot_pins_selection_rows_and_reconciles_utf16_and_ime() {
+    let font = load_primary_font();
+    let mut engine = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(390, 844);
+    engine.set_touch_viewport_rows(Some(10), false);
+
+    let large_doc = (0..600)
+        .map(|i| {
+            if i == 2 {
+                "line 2 a🦀b".to_owned()
+            } else {
+                format!("line {i}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    engine
+        .open_document("file:///tmp/touch_large.txt", &large_doc, None, None)
+        .unwrap();
+
+    // Place selection after '🦀' on line 2 (UTF-16 col: "line 2 a🦀" = 8 + 2 = 10)
+    assert!(engine.set_selections_utf16(2, 10, 2, 10).unwrap());
+    // Scroll down to line 120: viewport mounts lines 120..130 plus pinned row 2
+    engine.set_scroll_line(120);
+    let snap = engine.dom_touch_snapshot().unwrap();
+    assert_eq!(snap.total_lines, 600);
+    assert_eq!(snap.scroll_line, 120);
+    assert_eq!(snap.rows.len(), 11);
+    assert_eq!(snap.rows[0].line, 2);
+    assert!(snap.rows[0].pinned);
+    assert!(snap.rows[0].has_selection);
+    assert_eq!(snap.rows[1].line, 120);
+    assert!(!snap.rows[1].pinned);
+
+    // Reconcile emoji swap on pinned row 2 via ReplaceRangeUtf16 path
+    assert!(
+        engine
+            .reconcile_dom_block(2, 2, "line 2 a😁b!", false)
+            .unwrap()
+    );
+    assert!(engine.active_text().contains("line 2 a😁b!"));
+
+    // CompositionCommit records one atomic UndoStep; Undo reverts it without growing node_count
+    let nodes_before_comp = engine.undo_node_count();
+    assert!(
+        engine
+            .reconcile_dom_block(2, 2, "line 2 a😁b!你好", true)
+            .unwrap()
+    );
+    assert_eq!(engine.undo_node_count(), nodes_before_comp + 1);
+    assert!(engine.active_text().contains("line 2 a😁b!你好"));
+
+    let nodes_before_undo = engine.undo_node_count();
+    let undo_json = serde_json::to_string(&EditIntent::Text(TextIntent::Undo)).unwrap();
+    assert!(engine.apply_edit_intent_json(&undo_json).unwrap());
+    assert_eq!(engine.undo_node_count(), nodes_before_undo);
+    assert!(engine.active_text().contains("line 2 a😁b!"));
+    assert!(!engine.active_text().contains("你好"));
+
+    let redo_json = serde_json::to_string(&EditIntent::Text(TextIntent::Redo)).unwrap();
+    assert!(engine.apply_edit_intent_json(&redo_json).unwrap());
+    assert_eq!(engine.undo_node_count(), nodes_before_undo);
+    assert!(engine.active_text().contains("line 2 a😁b!你好"));
+
+    // Theme CSS vars reflect ThemeTokens
+    let css_vars: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&engine.theme_css_vars_json()).unwrap();
+    assert_eq!(css_vars.get("--slimvim-bg").map(String::as_str), Some("#16181d"));
+    assert_eq!(
+        css_vars.get("--slimvim-cursor").map(String::as_str),
+        Some("#f6c177")
+    );
+}
