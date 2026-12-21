@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "baselineCommit": "b19c6b2",
+  "payload": {
+    "wasm": {
+      "baselineRawBytes": 11118276,
+      "baselineGzipBytes": 2113094,
+      "rawBytesCeiling": 12000000,
+      "gzipBytesCeiling": 2300000
+    },
+    "webDistExternalFontFree": {
+      "baselineRawBytes": 11270079,
+      "baselineGzipBytes": 2181109,
+      "rawBytesCeiling": 12200000,
+      "gzipBytesCeiling": 2380000
+    }
+  },
+  "swiftshader": {
+    "iterations": 60,
+    "warmupIterations": 10,
+    "documentLines": 2000,
+    "keystrokeCommit": {
+      "baselineP50Ms": 2.8,
+      "baselineP95Ms": 3.1,
+      "p50MsCeiling": 12.0,
+      "p95MsCeiling": 20.0
+    },
+    "framePrepare": {
+      "baselineP50Ms": 0.8,
+      "baselineP95Ms": 0.8,
+      "p50MsCeiling": 5.0,
+      "p95MsCeiling": 10.0
+    }
+  }
+}

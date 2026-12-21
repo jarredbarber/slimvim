@@ -64,6 +64,11 @@ fi
 
 npm run typecheck
 npm run build
+
+echo "=== 3b. Verifying WASM/web payload size budgets ==="
+node "$ROOT_DIR/scripts/check-budgets.mjs"
+node --test "$ROOT_DIR/tests/budgets/verify_budgets.mjs"
+
 npx playwright test
 
 cd "$ROOT_DIR"
