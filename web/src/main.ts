@@ -2,6 +2,11 @@ import initWasm, { SlimVimEditor } from './wasm-pkg/slimvim_wasm';
 import { encodeKeyboardEventToIntent } from './input/keyEncode';
 import { SystemClient, type BaseRevision } from './net/systemClient';
 import { normalizeDpr, WebGL2View } from './renderer/webgl2';
+import {
+  DomTouchView,
+  shouldPreferDomTouchView,
+  type DomTouchSnapshot,
+} from './views/domTouchView';
 import { SessionLockManager } from './wal/sessionLock';
 import { WalClient } from './wal/walClient';
 import type {
@@ -41,6 +46,11 @@ export interface SlimVimDebugHandle {
   getRowText: (row: number) => string;
   cursorRow: () => number | null;
   cursorCol: () => number | null;
+  viewKind: () => 'webgl2' | 'dom-touch';
+  setViewKind: (kind: 'webgl2' | 'dom-touch') => void;
+  setThemeJson: (themeJson: string) => void;
+  domTouchSnapshot: () => DomTouchSnapshot | null;
+  undoNodeCount: () => number;
   fontUrlsFetched: () => string[];
   save: () => Promise<boolean>;
   flushWal: () => Promise<void>;
@@ -100,6 +110,8 @@ function parseBackendPreference(raw: string | null): WalBackendPreference {
 
 async function bootstrap(): Promise<void> {
   const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
+  const domTouchRoot = document.getElementById('dom-touch-root');
+  const viewToggleBtn = document.getElementById('view-toggle-btn') as HTMLButtonElement | null;
   const fileUriEl = document.getElementById('file-uri');
   const dirtyBadgeEl = document.getElementById('dirty-badge');
   const readonlyBadgeEl = document.getElementById('readonly-badge');
@@ -121,6 +133,15 @@ async function bootstrap(): Promise<void> {
   const offline = params.get('offline') === '1';
   const sessionId = params.get('session') ?? 'default';
   const preferredBackend = parseBackendPreference(params.get('walBackend'));
+  const viewParam = params.get('view');
+  let activeViewKind: 'webgl2' | 'dom-touch' =
+    viewParam === 'touch'
+      ? 'dom-touch'
+      : viewParam === 'webgl'
+        ? 'webgl2'
+        : shouldPreferDomTouchView()
+          ? 'dom-touch'
+          : 'webgl2';
 
   const fetchedFontUrls: string[] = [];
   const [wasmOut, primaryFont, fallbackFont] = await Promise.all([
@@ -148,6 +169,26 @@ async function bootstrap(): Promise<void> {
   );
 
   const view = new WebGL2View(canvas, wasmOut.memory);
+  const domTouchEl = domTouchRoot ?? document.createElement('div');
+  if (!domTouchRoot && canvas.parentElement) {
+    domTouchEl.id = 'dom-touch-root';
+    domTouchEl.className = 'dom-touch-root';
+    domTouchEl.hidden = true;
+    canvas.parentElement.appendChild(domTouchEl);
+  }
+  const domTouchView = new DomTouchView(domTouchEl, {
+    fontSizeCss: DEFAULT_FONT_SIZE_CSS,
+    lineHeight: DEFAULT_LINE_HEIGHT,
+    onMutate: () => {
+      if (!editor.is_read_only()) {
+        void drainWalOps(false);
+      }
+      updateToolbar();
+    },
+    onSaveShortcut: () => {
+      void saveActiveDocument();
+    },
+  });
   const walClient = new WalClient();
   let rafScheduled = false;
   let recoveryActive = false;
@@ -162,6 +203,9 @@ async function bootstrap(): Promise<void> {
     if (readonlyBadgeEl) readonlyBadgeEl.hidden = !readOnly;
     if (readonlyBannerEl) readonlyBannerEl.hidden = !readOnly;
     if (recoveryBannerEl) recoveryBannerEl.hidden = !recoveryActive;
+    if (viewToggleBtn) {
+      viewToggleBtn.textContent = activeViewKind === 'dom-touch' ? 'Desktop' : 'Touch';
+    }
     if (saveBtn) {
       const canSave = !readOnly && uri.startsWith('file://') && client.isConnected() && dirty;
       saveBtn.disabled = !canSave;
@@ -170,7 +214,11 @@ async function bootstrap(): Promise<void> {
 
   const renderNow = (): void => {
     rafScheduled = false;
-    view.render(editor);
+    if (activeViewKind === 'dom-touch') {
+      domTouchView.render(editor);
+    } else {
+      view.render(editor);
+    }
     updateToolbar();
   };
 
@@ -181,8 +229,27 @@ async function bootstrap(): Promise<void> {
   };
 
   const syncLayout = (): void => {
+    if (activeViewKind === 'dom-touch') {
+      domTouchView.syncLayout(editor, false);
+      updateToolbar();
+      return;
+    }
     view.measureAndResizeCanvas(editor, DEFAULT_FONT_SIZE_CSS, DEFAULT_LINE_HEIGHT);
     renderNow();
+  };
+
+  const setActiveViewKind = (kind: 'webgl2' | 'dom-touch'): void => {
+    activeViewKind = kind;
+    if (kind === 'dom-touch') {
+      canvas.hidden = true;
+      domTouchView.attach(editor);
+    } else {
+      domTouchView.detach();
+      canvas.hidden = false;
+      view.measureAndResizeCanvas(editor, DEFAULT_FONT_SIZE_CSS, DEFAULT_LINE_HEIGHT);
+      view.render(editor);
+    }
+    updateToolbar();
   };
 
   const drainWalOps = (awaitWrites: boolean): Promise<void> => {
@@ -318,7 +385,12 @@ async function bootstrap(): Promise<void> {
         editor.set_read_only(!sessionLock.isOwner());
         syncLayout();
       }
-      canvas.focus();
+      canvas.hidden = activeViewKind === 'dom-touch';
+      if (activeViewKind === 'dom-touch') {
+        domTouchView.focus();
+      } else {
+        canvas.focus();
+      }
       return true;
     } finally {
       if (takeoverBtn) takeoverBtn.disabled = false;
@@ -390,7 +462,8 @@ async function bootstrap(): Promise<void> {
     const report = JSON.parse(editor.replay_wal_bytes(initialWalBytes)) as WalReplayReport;
     showRecoveryBanner(report);
   }
-  syncLayout();
+  domTouchView.applyThemeVars(editor);
+  setActiveViewKind(activeViewKind);
 
   // Expose synchronous inspection & test hooks before async WS connect
   window.__slimvim = {
@@ -413,6 +486,20 @@ async function bootstrap(): Promise<void> {
     getRowText: (row: number) => editor.get_row_text(row),
     cursorRow: () => editor.cursor_row() ?? null,
     cursorCol: () => editor.cursor_col() ?? null,
+    viewKind: () => activeViewKind,
+    setViewKind: (kind: 'webgl2' | 'dom-touch') => {
+      setActiveViewKind(kind);
+    },
+    setThemeJson: (themeJson: string) => {
+      editor.set_theme_json(themeJson);
+      domTouchView.applyThemeVars(editor);
+      renderNow();
+    },
+    domTouchSnapshot: () =>
+      activeViewKind === 'dom-touch'
+        ? (JSON.parse(editor.dom_touch_snapshot_json()) as DomTouchSnapshot | null)
+        : null,
+    undoNodeCount: () => editor.undo_node_count(),
     fontUrlsFetched: () => [...fetchedFontUrls],
     save: saveActiveDocument,
     flushWal: async () => {
@@ -435,6 +522,9 @@ async function bootstrap(): Promise<void> {
 
   saveBtn?.addEventListener('click', () => {
     void saveActiveDocument();
+  });
+  viewToggleBtn?.addEventListener('click', () => {
+    setActiveViewKind(activeViewKind === 'dom-touch' ? 'webgl2' : 'dom-touch');
   });
   takeoverBtn?.addEventListener('click', () => {
     void performTakeOver();
@@ -469,6 +559,7 @@ async function bootstrap(): Promise<void> {
     syncLayout();
   });
   resizeObserver.observe(canvas);
+  resizeObserver.observe(domTouchEl);
   window.addEventListener('resize', syncLayout);
   window.addEventListener('beforeunload', () => {
     void sessionLock.dispose();

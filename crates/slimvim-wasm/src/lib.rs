@@ -297,6 +297,68 @@ impl SlimVimEditor {
             .base_revision()
             .and_then(|rev| serde_json::to_string(&rev).ok())
     }
+
+    pub fn set_touch_viewport_rows(&mut self, height_rows: usize, keep_cursor_visible: bool) {
+        let rows = if height_rows == 0 {
+            None
+        } else {
+            Some(height_rows)
+        };
+        self.inner.set_touch_viewport_rows(rows, keep_cursor_visible);
+    }
+
+    pub fn set_scroll_line(&mut self, scroll_line: usize) {
+        self.inner.set_scroll_line(scroll_line);
+    }
+
+    pub fn dom_touch_snapshot_json(&self) -> String {
+        self.inner.dom_touch_snapshot_json()
+    }
+
+    pub fn set_selections_utf16(
+        &mut self,
+        anchor_line: usize,
+        anchor_col_utf16: usize,
+        head_line: usize,
+        head_col_utf16: usize,
+    ) -> Result<bool, JsValue> {
+        self.inner
+            .set_selections_utf16(anchor_line, anchor_col_utf16, head_line, head_col_utf16)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn reconcile_dom_block(
+        &mut self,
+        start_line: usize,
+        end_line_inclusive: usize,
+        new_block_text: &str,
+        is_composition_commit: bool,
+    ) -> Result<bool, JsValue> {
+        self.inner
+            .reconcile_dom_block(
+                start_line,
+                end_line_inclusive,
+                new_block_text,
+                is_composition_commit,
+            )
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn theme_css_vars_json(&self) -> String {
+        self.inner.theme_css_vars_json()
+    }
+
+    pub fn utf8_byte_to_utf16(&self, byte_offset: usize) -> usize {
+        self.inner.utf8_byte_to_utf16(byte_offset)
+    }
+
+    pub fn utf16_to_utf8_byte(&self, utf16_offset: usize) -> usize {
+        self.inner.utf16_to_utf8_byte(utf16_offset)
+    }
+
+    pub fn undo_node_count(&self) -> usize {
+        self.inner.undo_node_count()
+    }
 }
 
 fn parse_optional_base_revision(

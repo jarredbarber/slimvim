@@ -115,3 +115,118 @@ pub fn rope_line_content_byte_len(line: ropey::RopeSlice<'_>) -> usize {
 pub(crate) fn rope_line_content_char_len(line: ropey::RopeSlice<'_>) -> usize {
     line.len_chars().saturating_sub(trailing_eol_len(line))
 }
+
+/// UTF-16 code unit length of `line` excluding any trailing `\n` or `\r\n`.
+#[must_use]
+pub fn line_content_utf16_len(rope: &Rope, line: usize) -> usize {
+    let Some(line_slice) = rope.get_line(line) else {
+        return 0;
+    };
+    let content_chars = rope_line_content_char_len(line_slice);
+    line_slice.slice(..content_chars).len_utf16_cu()
+}
+
+/// Convert `(0-based line, 0-based UTF-16 column)` to a UTF-8 byte offset clamped
+/// to that line's content (never spilling past a trailing `\n` or `\r\n`).
+#[must_use]
+pub fn line_content_col_utf16_to_utf8_byte(rope: &Rope, line: usize, utf16_col: usize) -> usize {
+    if rope.len_lines() == 0 {
+        return 0;
+    }
+    if line >= rope.len_lines() {
+        return rope.len_bytes();
+    }
+    let line_slice = rope.line(line);
+    let content_chars = rope_line_content_char_len(line_slice);
+    let content_slice = line_slice.slice(..content_chars);
+    let clamped_col = utf16_col.min(content_slice.len_utf16_cu());
+    let col_char = content_slice.utf16_cu_to_char(clamped_col);
+    let line_start_char = rope.line_to_char(line);
+    rope.char_to_byte(line_start_char.saturating_add(col_char))
+}
+
+/// Compute the minimal `(start_byte, end_byte, replacement)` diff transforming `old` into `new`
+/// on valid UTF-8 `char` boundaries (preserving UTF-16 surrogate pairs).
+///
+/// When `old_cursor_byte_hint` is provided and an edit is ambiguous across repeated characters,
+/// shifts the edit window toward `old_cursor_byte_hint`.
+#[must_use]
+pub fn diff_utf8_strings(
+    old: &str,
+    new: &str,
+    old_cursor_byte_hint: Option<usize>,
+) -> Option<(usize, usize, String)> {
+    if old == new {
+        return None;
+    }
+
+    let mut prefix_bytes = 0usize;
+    for (oc, nc) in old.chars().zip(new.chars()) {
+        if oc != nc {
+            break;
+        }
+        prefix_bytes = prefix_bytes.saturating_add(oc.len_utf8());
+    }
+
+    let old_tail = old.get(prefix_bytes..)?;
+    let new_tail = new.get(prefix_bytes..)?;
+    let mut suffix_bytes = 0usize;
+    for (oc, nc) in old_tail.chars().rev().zip(new_tail.chars().rev()) {
+        if oc != nc {
+            break;
+        }
+        suffix_bytes = suffix_bytes.saturating_add(oc.len_utf8());
+    }
+
+    let mut start_byte = prefix_bytes;
+    let mut end_byte = old.len().saturating_sub(suffix_bytes);
+    let mut new_end = new.len().saturating_sub(suffix_bytes);
+
+    if let Some(hint) = old_cursor_byte_hint {
+        let clamped_hint = hint.min(old.len());
+        if start_byte == end_byte && start_byte > clamped_hint {
+            while start_byte > clamped_hint {
+                let Some(prev_old_ch) = old.get(..start_byte).and_then(|s| s.chars().next_back())
+                else {
+                    break;
+                };
+                let Some(last_new_ch) = new
+                    .get(start_byte..new_end)
+                    .and_then(|s| s.chars().next_back())
+                else {
+                    break;
+                };
+                if prev_old_ch != last_new_ch {
+                    break;
+                }
+                let step = prev_old_ch.len_utf8();
+                start_byte = start_byte.saturating_sub(step);
+                end_byte = end_byte.saturating_sub(step);
+                new_end = new_end.saturating_sub(step);
+            }
+        } else if start_byte == new_end && end_byte > clamped_hint {
+            while end_byte > clamped_hint {
+                let Some(prev_old_ch) = old.get(..start_byte).and_then(|s| s.chars().next_back())
+                else {
+                    break;
+                };
+                let Some(last_del_ch) = old
+                    .get(start_byte..end_byte)
+                    .and_then(|s| s.chars().next_back())
+                else {
+                    break;
+                };
+                if prev_old_ch != last_del_ch {
+                    break;
+                }
+                let step = prev_old_ch.len_utf8();
+                start_byte = start_byte.saturating_sub(step);
+                end_byte = end_byte.saturating_sub(step);
+                new_end = new_end.saturating_sub(step);
+            }
+        }
+    }
+
+    let replacement = new.get(start_byte..new_end)?.to_owned();
+    Some((start_byte, end_byte, replacement))
+}

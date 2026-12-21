@@ -4,7 +4,8 @@ use slimvim_core::{
     Buffer, BufferId, BufferRevision, Decoration, DecorationId, DecorationKind, DecorationOp,
     DeleteDirection, EditIntent, EditOrigin, FoldRange, KeyChord, KeyCode, KeyModifiers,
     MappingBias, Selection, SelectionSet, SplitDirection, StaleRevisionError, SyntaxEngine,
-    TextChange, TextIntent, Transaction, Viewport, VirtualLine, Workspace, str_utf8_to_utf16,
+    TextChange, TextIntent, Transaction, Viewport, VirtualLine, Workspace, diff_utf8_strings,
+    line_content_col_utf16_to_utf8_byte, line_content_utf16_len, str_utf8_to_utf16,
     str_utf16_to_utf8,
 };
 use slimvim_protocol::{BaseRevision, Uri};
@@ -1067,4 +1068,58 @@ fn buffer_line_content_len_handles_lf_crlf_multibyte_and_out_of_bounds() {
     assert_eq!(buf.line_content_char_len(3), Some(4));
     assert_eq!(buf.line_content_byte_len(4), None);
     assert_eq!(buf.line_content_char_len(4), None);
+}
+
+#[test]
+fn line_content_utf16_clamps_to_line_content_without_spilling_across_newline() {
+    // Line 0: "a🦀" (1 + 2 = 3 utf16 cu, 5 bytes) + "\r\n"
+    // Line 1: "b😀" (1 + 2 = 3 utf16 cu, 5 bytes)
+    let uri = Uri::mem("line_u16").unwrap_or_else(|e| panic!("uri: {e}"));
+    let buf = Buffer::new(BufferId(1), uri, "a🦀\r\nb😀");
+    let rope = buf.rope();
+
+    assert_eq!(line_content_utf16_len(rope, 0), 3);
+    assert_eq!(line_content_utf16_len(rope, 1), 3);
+    assert_eq!(line_content_utf16_len(rope, 2), 0);
+
+    // Out-of-range UTF-16 column on line 0 clamps to byte 5 (before "\r\n"), NOT line 1
+    assert_eq!(line_content_col_utf16_to_utf8_byte(rope, 0, 99), 5);
+    // Mid-surrogate column 2 on line 0 clamps to start of '🦀' (byte 1)
+    assert_eq!(line_content_col_utf16_to_utf8_byte(rope, 0, 2), 1);
+    // Column 3 on line 1 resolves to end of "b😀"
+    assert_eq!(line_content_col_utf16_to_utf8_byte(rope, 1, 3), rope.len_bytes());
+    // Out-of-range line clamps to rope.len_bytes()
+    assert_eq!(line_content_col_utf16_to_utf8_byte(rope, 99, 0), rope.len_bytes());
+}
+
+#[test]
+fn diff_utf8_strings_preserves_surrogate_pairs_and_handles_splits_joins_and_repeated_chars() {
+    assert_eq!(diff_utf8_strings("hello", "hello", None), None);
+
+    // Swapping '😀' (F0 9F 98 80, UTF-16 D83D DE00) with '😁' (F0 9F 98 81, UTF-16 D83D DE01):
+    // must replace the full scalar value rather than splitting high/low UTF-16 surrogates.
+    assert_eq!(
+        diff_utf8_strings("a😀b", "a😁b", None),
+        Some((1, 5, "😁".to_owned()))
+    );
+
+    // Multi-line split and join
+    assert_eq!(
+        diff_utf8_strings("hello world", "hello\n world", None),
+        Some((5, 5, "\n".to_owned()))
+    );
+    assert_eq!(
+        diff_utf8_strings("hello\nworld", "helloworld", None),
+        Some((5, 6, String::new()))
+    );
+
+    // Repeated char tie-breaking respects cursor hint
+    assert_eq!(
+        diff_utf8_strings("aaa", "aaaa", Some(1)),
+        Some((1, 1, "a".to_owned()))
+    );
+    assert_eq!(
+        diff_utf8_strings("aaa", "aa", Some(1)),
+        Some((0, 1, String::new()))
+    );
 }
