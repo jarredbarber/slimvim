@@ -209,7 +209,23 @@ impl SyntaxSession {
         source: &str,
         max_progress_steps: Option<usize>,
     ) -> Result<ParseReport, SyntaxError> {
-        self.run_parse(source, None, max_progress_steps)
+        let bytes = source.as_bytes();
+        self.parse_with_reader(
+            |byte_offset, _position| bytes.get(byte_offset..).unwrap_or(&[]),
+            max_progress_steps,
+        )
+    }
+
+    pub fn parse_with_reader<T, F>(
+        &mut self,
+        read_chunk: F,
+        max_progress_steps: Option<usize>,
+    ) -> Result<ParseReport, SyntaxError>
+    where
+        T: AsRef<[u8]>,
+        F: FnMut(usize, Point) -> T,
+    {
+        self.run_parse(read_chunk, None, max_progress_steps)
     }
 
     pub fn apply_edit(&mut self, edit: &InputEdit) {
@@ -223,8 +239,24 @@ impl SyntaxSession {
         new_source: &str,
         max_progress_steps: Option<usize>,
     ) -> Result<ParseReport, SyntaxError> {
+        let bytes = new_source.as_bytes();
+        self.reparse_incremental_with_reader(
+            |byte_offset, _position| bytes.get(byte_offset..).unwrap_or(&[]),
+            max_progress_steps,
+        )
+    }
+
+    pub fn reparse_incremental_with_reader<T, F>(
+        &mut self,
+        read_chunk: F,
+        max_progress_steps: Option<usize>,
+    ) -> Result<ParseReport, SyntaxError>
+    where
+        T: AsRef<[u8]>,
+        F: FnMut(usize, Point) -> T,
+    {
         let prev_clone = self.tree.clone();
-        self.run_parse(new_source, prev_clone.as_ref(), max_progress_steps)
+        self.run_parse(read_chunk, prev_clone.as_ref(), max_progress_steps)
     }
 
     pub fn edit_and_reparse(
@@ -237,14 +269,17 @@ impl SyntaxSession {
         self.reparse_incremental(new_source, max_progress_steps)
     }
 
-    fn run_parse(
+    fn run_parse<T, F>(
         &mut self,
-        source: &str,
+        mut read_chunk: F,
         old_tree: Option<&Tree>,
         max_progress_steps: Option<usize>,
-    ) -> Result<ParseReport, SyntaxError> {
+    ) -> Result<ParseReport, SyntaxError>
+    where
+        T: AsRef<[u8]>,
+        F: FnMut(usize, Point) -> T,
+    {
         let mut progress_callbacks = 0usize;
-        let bytes = source.as_bytes();
         let mut callback = |_state: &tree_sitter::ParseState| -> ControlFlow<()> {
             progress_callbacks = progress_callbacks.saturating_add(1);
             match max_progress_steps {
@@ -254,11 +289,9 @@ impl SyntaxSession {
         };
 
         let options = ParseOptions::new().progress_callback(&mut callback);
-        let parsed = self.parser.parse_with_options(
-            &mut |byte_offset, _position| bytes.get(byte_offset..).unwrap_or(&[]),
-            old_tree,
-            Some(options),
-        );
+        let parsed = self
+            .parser
+            .parse_with_options(&mut read_chunk, old_tree, Some(options));
 
         let completed = parsed.is_some();
         if let Some(new_tree) = parsed {
@@ -289,12 +322,29 @@ impl SyntaxSession {
         start_byte: usize,
         end_byte: usize,
     ) -> Result<Vec<HighlightSpan>, SyntaxError> {
+        let bytes = source.as_bytes();
+        self.highlight_range_with_provider(bytes.len(), start_byte, end_byte, |range| {
+            core::iter::once(bytes.get(range).unwrap_or(&[]))
+        })
+    }
+
+    pub fn highlight_range_with_provider<F, Iter, Item>(
+        &self,
+        total_bytes: usize,
+        start_byte: usize,
+        end_byte: usize,
+        mut slice_provider: F,
+    ) -> Result<Vec<HighlightSpan>, SyntaxError>
+    where
+        F: FnMut(core::ops::Range<usize>) -> Iter,
+        Iter: Iterator<Item = Item>,
+        Item: AsRef<[u8]>,
+    {
         let Some(tree) = self.tree.as_ref() else {
             return Ok(Vec::new());
         };
-        let bytes = source.as_bytes();
-        let clamped_start = start_byte.min(bytes.len());
-        let clamped_end = end_byte.min(bytes.len()).max(clamped_start);
+        let clamped_start = start_byte.min(total_bytes);
+        let clamped_end = end_byte.min(total_bytes).max(clamped_start);
         if clamped_start == clamped_end {
             return Ok(Vec::new());
         }
@@ -302,9 +352,10 @@ impl SyntaxSession {
         let mut cursor = QueryCursor::new();
         cursor.set_byte_range(clamped_start..clamped_end);
         let capture_names = self.highlight_query.capture_names();
-        let mut matches = cursor.matches(&self.highlight_query, tree.root_node(), |node: Node<'_>| {
-            core::iter::once(bytes.get(node.byte_range()).unwrap_or(&[]))
-        });
+        let mut matches =
+            cursor.matches(&self.highlight_query, tree.root_node(), |node: Node<'_>| {
+                slice_provider(node.byte_range())
+            });
         let mut spans = Vec::new();
         while let Some(m) = matches.next() {
             for capture in m.captures() {
