@@ -648,10 +648,9 @@ impl WgpuRenderer {
             let row_end = row_start.saturating_add(unpadded_bpr as usize);
             if let Some(row_bytes) = mapped.get(row_start..row_end) {
                 if is_bgra {
-                    for px in row_bytes.chunks_exact(4) {
-                        if let [b, g, r, a] = px {
-                            rgba.extend_from_slice(&[*r, *g, *b, *a]);
-                        }
+                    let (pixels, _) = row_bytes.as_chunks::<4>();
+                    for &[b, g, r, a] in pixels {
+                        rgba.extend_from_slice(&[r, g, b, a]);
                     }
                 } else {
                     rgba.extend_from_slice(row_bytes);

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use slimvim_core::EditIntent;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, MouseButton, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
@@ -26,7 +26,6 @@ pub struct NativeApp {
     gpu: Option<GpuWindowState>,
     modifiers: ModifiersState,
     cursor_pos: Option<PhysicalPosition<f64>>,
-    preedit_range: Option<(usize, usize)>,
     start_instant: Instant,
 }
 
@@ -38,7 +37,6 @@ impl NativeApp {
             gpu: None,
             modifiers: ModifiersState::empty(),
             cursor_pos: None,
-            preedit_range: None,
             start_instant: Instant::now(),
         }
     }
@@ -187,13 +185,7 @@ impl ApplicationHandler for NativeApp {
                     .workspace()
                     .active_view()
                     .map_or(0, |v| v.selections().primary().head);
-                if let Ime::Preedit(ref text, _) = ime
-                    && text.is_empty()
-                {
-                    self.preedit_range = None;
-                }
-                if let Some(intent) = ime_to_intent(&ime, cursor_byte, self.preedit_range) {
-                    self.preedit_range = None;
+                if let Some(intent) = ime_to_intent(&ime, cursor_byte, None) {
                     match self.session.dispatch_intent(intent, now) {
                         Ok(changed) => {
                             if changed {

@@ -391,10 +391,9 @@ fn headless_offscreen_wgpu_renders_all_layers_and_detects_edit_delta() -> TestRe
 }
 
 fn count_differing_pixels(a: &[u8], b: &[u8]) -> usize {
-    a.chunks_exact(4)
-        .zip(b.chunks_exact(4))
-        .filter(|(pa, pb)| pa != pb)
-        .count()
+    let (a_px, _) = a.as_chunks::<4>();
+    let (b_px, _) = b.as_chunks::<4>();
+    a_px.iter().zip(b_px.iter()).filter(|(pa, pb)| pa != pb).count()
 }
 
 fn active_buffer_text(session: &EditorSession) -> String {
