@@ -481,8 +481,11 @@ fn search_and_ex_commands_integrate_with_plugin_context_and_system_protocol() {
             .is_some_and(|b| b.is_dirty())
     );
 
-    // `:sp` creates second split, `:q` refuses to close dirty buffer
+    // `:sp` creates second split on `lib.rs`, so `:q` refuses to close the sole view of dirty `main.rs`
     type_str(&mut host, ":sp\n", 200);
+    feed_keys(&mut host, &[chord_ctrl('w'), chord_char('w')], 205);
+    type_str(&mut host, ":bn\n", 210);
+    feed_keys(&mut host, &[chord_ctrl('w'), chord_char('w')], 215);
     let mut leaves = Vec::new();
     if let Some(root) = host.workspace().root_split() {
         root.collect_leaves(&mut leaves);
@@ -3927,4 +3930,649 @@ fn macros_record_append_count_replay_dot_dot_and_recursion_guard() {
     // Macro recording & replay must still work (replay_depth did not leak)
     type_str(&mut host3, "qbA!\x1bq@b", 60);
     assert_eq!(active_text(&host3), "xyz!!");
+}
+
+#[test]
+fn diff_close_clears_surviving_decorations_virtual_lines_and_guards_closed_orig_view() {
+    let setup_diff_pair = || {
+        let uri_a = Uri::mem("test/diff_close_a.txt").unwrap_or_else(|e| panic!("uri_a: {e}"));
+        let uri_b = Uri::mem("test/diff_close_b.txt").unwrap_or_else(|e| panic!("uri_b: {e}"));
+        let mut host = setup_host_with_text(uri_a, "keep\nonly_a\nchanged_a\n");
+        let v_a = host.workspace().active_view_id().unwrap_or_else(|| panic!("v_a"));
+        let buf_a = host.workspace().view(v_a).map(|v| v.buffer_id).unwrap_or_else(|| panic!("buf_a"));
+
+        type_str(&mut host, ":vsp\n", 10);
+        let v_b = host.workspace().active_view_id().unwrap_or_else(|| panic!("v_b"));
+        let (buf_b, _) = host
+            .open_buffer(uri_b, "keep\nchanged_b\n", None, None, 20)
+            .unwrap_or_else(|e| panic!("open b: {e}"));
+
+        type_str(&mut host, ":diffthis\n", 30);
+        feed_keys(&mut host, &[chord_ctrl('w'), chord_char('h')], 40);
+        type_str(&mut host, ":diffthis\n", 50);
+        assert!(
+            host.workspace().buffer(buf_a).is_some_and(|b| !b.decorations().is_empty()),
+            "precondition: buf_a should have diff decorations"
+        );
+        assert!(
+            host.workspace().view(v_b).is_some_and(|v| !v.virtual_lines().is_empty()),
+            "precondition: v_b should have filler virtual lines for only_a"
+        );
+        (host, v_a, buf_a, v_b, buf_b)
+    };
+
+    // 1. `:q` on v_a clears decorations on buf_a and buf_b, and virtual lines on surviving v_b
+    let (mut host1, v_a1, buf_a1, v_b1, buf_b1) = setup_diff_pair();
+    type_str(&mut host1, ":q\n", 60);
+    assert!(host1.workspace().view(v_a1).is_none());
+    assert!(
+        host1.workspace().buffer(buf_a1).is_some_and(|b| b.decorations().is_empty()),
+        "buf_a decorations must be cleared after closing diff view via :q"
+    );
+    assert!(
+        host1.workspace().buffer(buf_b1).is_some_and(|b| b.decorations().is_empty()),
+        "buf_b decorations must be cleared after closing partner diff view via :q"
+    );
+    assert!(
+        host1.workspace().view(v_b1).is_some_and(|v| v.virtual_lines().is_empty()),
+        "surviving v_b virtual lines must be cleared after :q"
+    );
+
+    // 2. `<C-w>c` on v_a clears decorations & virtual lines on surviving v_b
+    let (mut host2, v_a2, buf_a2, v_b2, buf_b2) = setup_diff_pair();
+    feed_keys(&mut host2, &[chord_ctrl('w'), chord_char('c')], 60);
+    assert!(host2.workspace().view(v_a2).is_none());
+    assert!(host2.workspace().buffer(buf_a2).is_some_and(|b| b.decorations().is_empty()));
+    assert!(host2.workspace().buffer(buf_b2).is_some_and(|b| b.decorations().is_empty()));
+    assert!(host2.workspace().view(v_b2).is_some_and(|v| v.virtual_lines().is_empty()));
+
+    // 3. `:tabc` and `:tabo` across tabs clear decorations & virtual lines on surviving view/buffer
+    let uri_t1 = Uri::mem("test/diff_tab1.txt").unwrap_or_else(|e| panic!("uri_t1: {e}"));
+    let uri_t2 = Uri::mem("test/diff_tab2.txt").unwrap_or_else(|e| panic!("uri_t2: {e}"));
+    let mut host_tab = setup_host_with_text(uri_t1, "same\nleft_extra\n");
+    let vt1 = host_tab.workspace().active_view_id().unwrap_or_else(|| panic!("vt1"));
+    let bt1 = host_tab.workspace().view(vt1).map(|v| v.buffer_id).unwrap_or_else(|| panic!("bt1"));
+    type_str(&mut host_tab, ":diffthis\n:tabnew\n", 10);
+    let (bt2, _) = host_tab
+        .open_buffer(uri_t2, "same\n", None, None, 20)
+        .unwrap_or_else(|e| panic!("open t2: {e}"));
+    let vt2 = host_tab.workspace().active_view_id().unwrap_or_else(|| panic!("vt2"));
+    type_str(&mut host_tab, ":diffthis\n", 30);
+    assert!(host_tab.workspace().view(vt2).is_some_and(|v| !v.virtual_lines().is_empty()));
+    // `:tabo` while vt2 is active closes tab 1 (vt1) without changing active_view_id
+    type_str(&mut host_tab, ":tabo\n", 40);
+    assert!(host_tab.workspace().view(vt1).is_none());
+    assert!(
+        host_tab.workspace().buffer(bt1).is_some_and(|b| b.decorations().is_empty()),
+        "bt1 decorations must clear after :tabo"
+    );
+    assert!(
+        host_tab.workspace().buffer(bt2).is_some_and(|b| b.decorations().is_empty()),
+        "bt2 decorations must clear after :tabo"
+    );
+    assert!(
+        host_tab.workspace().view(vt2).is_some_and(|v| v.virtual_lines().is_empty()),
+        "surviving vt2 virtual lines must clear after :tabo"
+    );
+
+    // 4. `:diffsplit` when orig_view_id closes before SystemResponse::Read returns safely aborts
+    let uri_file_a = Uri::file("/tmp/diff_guard/a.txt").unwrap_or_else(|e| panic!("fa: {e}"));
+    let uri_file_b = Uri::file("/tmp/diff_guard/b.txt").unwrap_or_else(|e| panic!("fb: {e}"));
+    let mut host_ds = setup_host_with_text(uri_file_a, "alpha\n");
+    let orig_vid = host_ds.workspace().active_view_id().unwrap_or_else(|| panic!("orig_vid"));
+    type_str(&mut host_ds, ":vsp\n", 10);
+    feed_keys(&mut host_ds, &[chord_ctrl('w'), chord_char('h')], 20);
+    assert_eq!(host_ds.workspace().active_view_id(), Some(orig_vid));
+    type_str(&mut host_ds, ":diffsplit b.txt\n", 30);
+    let reqs = host_ds.drain_system_requests();
+    let read_id = reqs
+        .iter()
+        .find_map(|env| match &env.request {
+            SystemRequest::Read { uri } if uri == &uri_file_b => Some(env.id.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected Read for b.txt"));
+    // Close orig_vid before Read arrives
+    type_str(&mut host_ds, ":q\n", 40);
+    assert!(host_ds.workspace().view(orig_vid).is_none());
+    let rev_b = BaseRevision::new(5, "hb");
+    host_ds
+        .handle_system_response(
+            SystemResponseEnvelope::new(
+                Some(read_id),
+                SystemResponse::Read {
+                    uri: uri_file_b.clone(),
+                    content: "beta\n".to_owned(),
+                    base_revision: rev_b.clone(),
+                    metadata: FileMetadata {
+                        uri: uri_file_b.clone(),
+                        byte_len: 5,
+                        modified_unix_ms: None,
+                        base_revision: Some(rev_b),
+                        is_dir: false,
+                        readonly: false,
+                    },
+                },
+            ),
+            50,
+        )
+        .unwrap_or_else(|e| panic!("stale diffsplit response should not fail: {e}"));
+    assert!(
+        host_ds.workspace().buffer_id_for_uri(&uri_file_b).is_none(),
+        "aborted diffsplit must not open b.txt after orig_view_id closed"
+    );
+}
+
+#[test]
+fn hlsearch_and_spell_lifecycle_across_noh_transactions_and_cycle_buffer() {
+    let uri_a = Uri::mem("test/hls_a.txt").unwrap_or_else(|e| panic!("uri_a: {e}"));
+    let uri_b = Uri::mem("test/hls_b.txt").unwrap_or_else(|e| panic!("uri_b: {e}"));
+    let mut host = setup_host_with_text(uri_a, "test helo test\n");
+    let buf_a = host.workspace().active_view().map(|v| v.buffer_id).unwrap_or_else(|| panic!("buf_a"));
+    let (buf_b, _) = host
+        .open_buffer(uri_b, "world test wrld test\n", None, None, 10)
+        .unwrap_or_else(|e| panic!("open b: {e}"));
+
+    // Switch to A, search `/test`, enable `:set spell`
+    type_str(&mut host, ":bp\n", 20);
+    assert_eq!(host.workspace().active_view().map(|v| v.buffer_id), Some(buf_a));
+    type_str(&mut host, "/test\n:set spell\n", 30);
+
+    let search_decs = |h: &HostBootstrap, bid: BufferId| -> Vec<(usize, usize)> {
+        h.workspace()
+            .buffer(bid)
+            .map(|b| {
+                b.decorations()
+                    .iter()
+                    .filter(|d| d.namespace == "mode_vim.search")
+                    .map(|d| (d.start_byte, d.end_byte))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let spell_decs = |h: &HostBootstrap, bid: BufferId| -> usize {
+        h.workspace()
+            .buffer(bid)
+            .map(|b| b.decorations().iter().filter(|d| d.namespace == "mode_vim.spell").count())
+            .unwrap_or(0)
+    };
+
+    assert_eq!(search_decs(&host, buf_a).len(), 2);
+    assert_eq!(spell_decs(&host, buf_a), 1); // `helo`
+
+    // `:bn` to B updates BOTH hlsearch and spell on B immediately
+    type_str(&mut host, ":bn\n", 50);
+    assert_eq!(host.workspace().active_view().map(|v| v.buffer_id), Some(buf_b));
+    assert_eq!(search_decs(&host, buf_b).len(), 2, ":bn must refresh hlsearch on B");
+    assert_eq!(spell_decs(&host, buf_b), 1, ":bn must refresh spell on B (`wrld`)");
+
+    // `:noh` from B clears `mode_vim.search` across ALL open buffers (both A and B)
+    type_str(&mut host, ":noh\n", 70);
+    assert!(search_decs(&host, buf_b).is_empty(), ":noh must clear B");
+    assert!(search_decs(&host, buf_a).is_empty(), ":noh must also clear non-active A");
+
+    // Search again, then `:set nohls` from B also clears both A and B
+    type_str(&mut host, "/test\n:bp\n:bn\n", 90);
+    assert_eq!(search_decs(&host, buf_a).len(), 2);
+    assert_eq!(search_decs(&host, buf_b).len(), 2);
+    type_str(&mut host, ":set nohls\n", 110);
+    assert!(search_decs(&host, buf_b).is_empty());
+    assert!(search_decs(&host, buf_a).is_empty(), ":set nohls must clear non-active A");
+
+    // `on_transaction` refreshes `receipt.buffer_id` even when it is NOT active_buffer()
+    type_str(&mut host, ":set hls\n/test\n:bp\n:bn\n", 130);
+    assert_eq!(search_decs(&host, buf_b).len(), 2);
+    assert_eq!(search_decs(&host, buf_a).len(), 2);
+    // While B is active, edit non-active A to add another `test`
+    let tx_a = Transaction::builder(buf_a)
+        .origin(EditOrigin::Plugin("external".to_owned()))
+        .replace(0, 0, "test ")
+        .build();
+    host.apply_transaction(tx_a, 150)
+        .unwrap_or_else(|e| panic!("apply_transaction on non-active buf_a: {e}"));
+    assert_eq!(
+        search_decs(&host, buf_a).len(),
+        3,
+        "on_transaction must refresh hlsearch on receipt.buffer_id (buf_a)"
+    );
+}
+
+#[test]
+fn visual_block_and_global_clipboard_macros_readonly_marks_and_dot_repeat() {
+    let uri = Uri::mem("test/vblock_all.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut ws = Workspace::new();
+    ws.open_buffer(uri, "abcd\nefgh\nijkl\n", None, None)
+        .unwrap_or_else(|e| panic!("open: {e}"));
+    let mut host = HostBootstrap::new(ws);
+    host.register_plugin(Box::new(ModeVimPlugin::new()), 0)
+        .unwrap_or_else(|e| panic!("register mode_vim: {e}"));
+    host.register_plugin(Box::new(slimvim_plugins::ClipboardPlugin::new()), 0)
+        .unwrap_or_else(|e| panic!("register clipboard: {e}"));
+
+    // 1. Visual Block `"+y` and `"+d` sync clipboard outbox
+    feed_keys(&mut host, &[chord_ctrl('v')], 10);
+    type_str(&mut host, "jl\"+y", 20);
+    assert_eq!(host.take_clipboard_outbox(), vec!["ab\nef".to_owned()]);
+    assert_eq!(host.clipboard_text(), "ab\nef");
+
+    type_str(&mut host, "gg0", 30);
+    feed_keys(&mut host, &[chord_ctrl('v')], 40);
+    type_str(&mut host, "jl\"+d", 50);
+    assert_eq!(active_text(&host), "cd\ngh\nijkl\n");
+    assert_eq!(host.take_clipboard_outbox(), vec!["ab\nef".to_owned()]);
+
+    // Undo, test Visual Block `"ay` clears macro slot `a`, and `".y` triggers E354
+    type_str(&mut host, "u", 60);
+    assert_eq!(active_text(&host), "abcd\nefgh\nijkl\n");
+
+    let mut h_mac = setup_host_with_text(
+        Uri::mem("test/vblock_macro_clear.txt").unwrap_or_else(|e| panic!("uri_mac: {e}")),
+        "0123\n4567\n",
+    );
+    type_str(&mut h_mac, "qa$q0", 10);
+    // `<C-v>j"ay` yanks `"0\n4"` into `"a` and clears recorded macro `$`
+    feed_keys(&mut h_mac, &[chord_ctrl('v')], 20);
+    type_str(&mut h_mac, "j\"ayll", 30);
+    assert_eq!(active_sel(&h_mac).head, 2);
+    // Replaying `@a` runs `"0\n4"` (moves to col 0 via `0`, NOT col 3 via old `$` macro)
+    type_str(&mut h_mac, "@a", 40);
+    assert_eq!(active_sel(&h_mac).head, 0);
+
+    feed_keys(&mut host, &[chord_ctrl('v')], 100);
+    type_str(&mut host, "\".y", 110);
+    assert!(host.status_message().is_some_and(|m| m.contains("E354")));
+
+    // 2. `:g/pat/y +` and `:g/pat/d +` sync clipboard outbox, and `:g/pat/d a` clears macro `a`
+    type_str(&mut host, ":g/cd/y +\n", 120);
+    assert_eq!(host.take_clipboard_outbox(), vec!["abcd\n".to_owned()]);
+    type_str(&mut host, ":g/gh/d +\n", 130);
+    assert_eq!(host.take_clipboard_outbox(), vec!["efgh\n".to_owned()]);
+    assert_eq!(active_text(&host), "abcd\nijkl\n");
+    type_str(&mut host, "qa$q0:g/ijkl/d a\n", 140);
+    assert_eq!(active_text(&host), "abcd\n");
+    // Replaying `@a` runs `"ijkl\n"` (instead of old `$` macro), proving `:g/ijkl/d a` cleared macro `a`
+    type_str(&mut host, "@a", 150);
+    assert_ne!(active_sel(&host).head, 3);
+
+    // 3. `vim.escape` from Visual Block records `'<` and `'>` marks
+    let uri_m = Uri::mem("test/vblock_marks.txt").unwrap_or_else(|e| panic!("uri_m: {e}"));
+    let mut h_marks = setup_host_with_text(uri_m, "1234\n5678\n90ab");
+    type_str(&mut h_marks, "ggl", 10);
+    feed_keys(&mut h_marks, &[chord_ctrl('v')], 20);
+    type_str(&mut h_marks, "jl", 30);
+    h_marks
+        .dispatch_command("vim.escape", &[], 40)
+        .unwrap_or_else(|e| panic!("vim.escape: {e}"));
+    assert_eq!(h_marks.active_mode(), "normal");
+    type_str(&mut h_marks, "G$`<", 50);
+    assert_eq!(active_sel(&h_marks).head, 1); // row 0 col 1
+    type_str(&mut h_marks, "`>", 60);
+    assert_eq!(active_sel(&h_marks).head, 7); // row 1 col 2 ('7')
+
+    // 4. Charwise Visual `zf` does NOT overwrite dot-repeat `.`
+    let uri_zf = Uri::mem("test/v_zf.txt").unwrap_or_else(|e| panic!("uri_zf: {e}"));
+    let mut h_zf = setup_host_with_text(uri_zf, "hello world\nfoo\n");
+    type_str(&mut h_zf, "x", 10);
+    assert_eq!(active_text(&h_zf), "ello world\nfoo\n");
+    type_str(&mut h_zf, "vllzf", 20);
+    type_str(&mut h_zf, "0.", 30);
+    assert_eq!(active_text(&h_zf), "llo world\nfoo\n");
+
+    // 5. Dot-repeat `.` works for Visual Block `d`, `x`, `c`, `s`, `r`, `~`, `u`, `U`, `>`, `<`, `I`, `A`
+    let uri_r = Uri::mem("test/vblock_dot.txt").unwrap_or_else(|e| panic!("uri_r: {e}"));
+    // `d` and `x`
+    let mut h_d = setup_host_with_text(uri_r.clone(), "123456\nabcdef\n");
+    feed_keys(&mut h_d, &[chord_ctrl('v')], 10);
+    type_str(&mut h_d, "jldll.", 20);
+    assert_eq!(active_text(&h_d), "34\ncd\n");
+    let mut h_x = setup_host_with_text(uri_r.clone(), "123456\nabcdef\n");
+    feed_keys(&mut h_x, &[chord_ctrl('v')], 10);
+    type_str(&mut h_x, "jlxll.", 20);
+    assert_eq!(active_text(&h_x), "34\ncd\n");
+    // `r`
+    let mut h_rep = setup_host_with_text(uri_r.clone(), "123456\nabcdef\n");
+    feed_keys(&mut h_rep, &[chord_ctrl('v')], 10);
+    type_str(&mut h_rep, "jlrzll.", 20);
+    assert_eq!(active_text(&h_rep), "zzzz56\nzzzzef\n");
+    // `~`, `U`, `u`
+    let mut h_case = setup_host_with_text(uri_r.clone(), "aBcDeF\nGhIjKl\n");
+    feed_keys(&mut h_case, &[chord_ctrl('v')], 10);
+    type_str(&mut h_case, "jl~ll.", 20);
+    assert_eq!(active_text(&h_case), "AbCdeF\ngHiJKl\n");
+    type_str(&mut h_case, "gg0", 30);
+    feed_keys(&mut h_case, &[chord_ctrl('v')], 40);
+    type_str(&mut h_case, "jlUll.", 50);
+    assert_eq!(active_text(&h_case), "ABCDeF\nGHIJKl\n");
+    type_str(&mut h_case, "gg0", 60);
+    feed_keys(&mut h_case, &[chord_ctrl('v')], 70);
+    type_str(&mut h_case, "jlull.", 80);
+    assert_eq!(active_text(&h_case), "abcdeF\nghijKl\n");
+    // `>`, `<`
+    let mut h_ind = setup_host_with_text(uri_r.clone(), "one\ntwo\nthree\nfour\n");
+    feed_keys(&mut h_ind, &[chord_ctrl('v')], 10);
+    type_str(&mut h_ind, "j>2j0.", 20);
+    assert_eq!(active_text(&h_ind), "    one\n    two\n    three\n    four\n");
+    type_str(&mut h_ind, "gg0", 30);
+    feed_keys(&mut h_ind, &[chord_ctrl('v')], 40);
+    type_str(&mut h_ind, "j<2j0.", 50);
+    assert_eq!(active_text(&h_ind), "one\ntwo\nthree\nfour\n");
+    // `I` and `A` and `c` and `s`
+    let mut h_ins = setup_host_with_text(uri_r.clone(), "aa bb\ncc dd\n");
+    feed_keys(&mut h_ins, &[chord_ctrl('v')], 10);
+    type_str(&mut h_ins, "jI[\x1b4l.", 20);
+    assert_eq!(active_text(&h_ins), "[aa [bb\n[cc [dd\n");
+
+    let mut h_app = setup_host_with_text(uri_r.clone(), "aa bb\ncc dd\n");
+    feed_keys(&mut h_app, &[chord_ctrl('v')], 10);
+    type_str(&mut h_app, "jlA]\x1b2l.", 20);
+    assert_eq!(active_text(&h_app), "aa] bb]\ncc] dd]\n");
+
+    let mut h_chg = setup_host_with_text(uri_r.clone(), "aa bb\ncc dd\n");
+    feed_keys(&mut h_chg, &[chord_ctrl('v')], 10);
+    type_str(&mut h_chg, "jlcX\x1b2l.", 20);
+    assert_eq!(active_text(&h_chg), "X X\nX X\n");
+
+    let mut h_s = setup_host_with_text(uri_r, "aa bb\ncc dd\n");
+    feed_keys(&mut h_s, &[chord_ctrl('v')], 10);
+    type_str(&mut h_s, "jlsX\x1b2l.", 20);
+    assert_eq!(active_text(&h_s), "X X\nX X\n");
+}
+
+#[test]
+fn loclist_targets_owning_view_and_guards_closed_view() {
+    // 1. Loclist for non-active view `v1` opens existing buffer into `v1`, NOT active `v2`
+    let uri_a = Uri::mem("test/loc_v1.txt").unwrap_or_else(|e| panic!("uri_a: {e}"));
+    let uri_b = Uri::mem("test/loc_v2.txt").unwrap_or_else(|e| panic!("uri_b: {e}"));
+    let uri_c = Uri::mem("test/loc_target.txt").unwrap_or_else(|e| panic!("uri_c: {e}"));
+
+    let mut host = setup_host_with_text(uri_a, "alpha needle\n");
+    let v1 = host.workspace().active_view_id().unwrap_or_else(|| panic!("v1"));
+    let (buf_c, _) = host
+        .open_buffer(uri_c.clone(), "other\nneedle here\n", None, None, 10)
+        .unwrap_or_else(|e| panic!("open c: {e}"));
+    // Switch v1 back to uri_a, then populate v1's loclist with `needle` (matches uri_a and uri_c)
+    type_str(&mut host, ":bp\n", 15);
+    type_str(&mut host, ":lgrep needle\n", 20);
+    // Open `:vsp` as v2 displaying uri_b
+    type_str(&mut host, ":vsp\n", 30);
+    let v2 = host.workspace().active_view_id().unwrap_or_else(|| panic!("v2"));
+    let (buf_b, _) = host
+        .open_buffer(uri_b, "untouched v2\n", None, None, 40)
+        .unwrap_or_else(|e| panic!("open b: {e}"));
+    assert_ne!(v1, v2);
+
+    // Open loclist on v1 (`:lopen`), then externally focus v2 while overlay is open, or select entry for uri_c
+    // Even simpler: open `:lopen` on v1, move to second item (uri_c), and press Enter — first verify v1 gets uri_c!
+    // Also test when v2 is active before jump: focus v1, :lopen, focus v2 via workspace? Let's test via SystemResponse::Read!
+    let uri_d = Uri::file("/tmp/loc_guard/d.txt").unwrap_or_else(|e| panic!("uri_d: {e}"));
+    // Use `:lgrep` on v_left with an unopened file:// URI via SearchMatch
+    let uri_e = Uri::file("/tmp/loc_guard/e.txt").unwrap_or_else(|e| panic!("uri_e: {e}"));
+    let mut ws3 = Workspace::new();
+    let (_, v_left) = ws3
+        .open_buffer(uri_d.clone(), "left\n", None, None)
+        .unwrap_or_else(|e| panic!("open d: {e}"));
+    let mut h3 = HostBootstrap::new(ws3);
+    h3.register_plugin(Box::new(ModeVimPlugin::new()), 0)
+        .unwrap_or_else(|e| panic!("reg: {e}"));
+    // Populate v_left's loclist with uri_e via :lgrep with workspace_root
+    let root = Uri::file("/tmp/loc_guard").unwrap_or_else(|e| panic!("root: {e}"));
+    let mut cfg = ConfigFile::default();
+    cfg.plugin_settings.insert(
+        "mode_vim".to_owned(),
+        serde_json::json!({ "workspace_root": root.as_str() }),
+    );
+    h3.apply_config(cfg, 5).unwrap_or_else(|e| panic!("cfg: {e}"));
+    type_str(&mut h3, ":lgrep target\n", 10);
+    let search_req = h3
+        .drain_system_requests()
+        .into_iter()
+        .find_map(|env| matches!(env.request, SystemRequest::Search { .. }).then_some(env.id))
+        .unwrap_or_else(|| panic!("expected Search request"));
+    h3.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(search_req.clone()),
+            SystemResponse::SearchMatch(SearchMatch {
+                uri: uri_e.clone(),
+                line_number: 2,
+                column: 0,
+                byte_offset: 5,
+                line_text: "target line 2".to_owned(),
+                submatches: vec![SearchSubmatch { start: 0, end: 6 }],
+            }),
+        ),
+        20,
+    )
+    .unwrap_or_else(|e| panic!("search match: {e}"));
+    h3.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(search_req),
+            SystemResponse::SearchDone {
+                total_matches: 1,
+                truncated: false,
+            },
+        ),
+        25,
+    )
+    .unwrap_or_else(|e| panic!("search done: {e}"));
+
+    // Jump to loclist item 1 (triggers Read for uri_e with target_view = Some(v_left)), then split & close v_left before Read arrives
+    type_str(&mut h3, ":ll 1\n", 30);
+    let read_id = h3
+        .drain_system_requests()
+        .into_iter()
+        .find_map(|env| match &env.request {
+            SystemRequest::Read { uri } if uri == &uri_e => Some(env.id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected Read for uri_e"));
+    type_str(&mut h3, ":vsp\n", 40);
+    let v_right = h3.workspace().active_view_id().unwrap_or_else(|| panic!("v_right"));
+    feed_keys(&mut h3, &[chord_ctrl('w'), chord_char('h')], 50);
+    assert_eq!(h3.workspace().active_view_id(), Some(v_left));
+    type_str(&mut h3, ":q\n", 60);
+    assert!(h3.workspace().view(v_left).is_none());
+    assert_eq!(h3.workspace().active_view_id(), Some(v_right));
+
+    // Read response arrives for closed v_left -> must NOT error with ViewNotFound or open into v_right
+    let rev_e = BaseRevision::new(14, "he");
+    h3.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(read_id),
+            SystemResponse::Read {
+                uri: uri_e.clone(),
+                content: "one\ntarget line 2\n".to_owned(),
+                base_revision: rev_e.clone(),
+                metadata: FileMetadata {
+                    uri: uri_e.clone(),
+                    byte_len: 18,
+                    modified_unix_ms: None,
+                    base_revision: Some(rev_e),
+                    is_dir: false,
+                    readonly: false,
+                },
+            },
+        ),
+        70,
+    )
+    .unwrap_or_else(|e| panic!("closed loclist target_view must not error: {e}"));
+    assert!(
+        h3.workspace().buffer_id_for_uri(&uri_e).is_none(),
+        "aborted loclist jump must not open uri_e into v_right"
+    );
+
+    // Also test non-active existing target_view: v_left has loclist pointing to already-open buf_c, while v_right is active
+    // Focus v1, open `:lopen` (which stores target = Loclist(v1)), then switch focus to v2 via host.workspace_mut().focus_view(v2), then press Down + Enter
+    feed_keys(&mut host, &[chord_ctrl('w'), chord_char('h')], 60);
+    assert_eq!(host.workspace().active_view_id(), Some(v1));
+    type_str(&mut host, ":lopen\n", 70);
+    // Select item 2 (uri_c)
+    feed_keys(&mut host, &[chord_char('j')], 80);
+    // Simulate focus changing to v2 behind the overlay before pressing Enter
+    host.workspace_mut()
+        .focus_view(v2)
+        .unwrap_or_else(|e| panic!("focus v2: {e}"));
+    feed_keys(&mut host, &[chord_key(KeyCode::Enter)], 90);
+    assert_eq!(
+        host.workspace().view(v1).map(|v| v.buffer_id),
+        Some(buf_c),
+        "loclist jump must open buf_c in owning view v1"
+    );
+    assert_eq!(
+        host.workspace().view(v2).map(|v| v.buffer_id),
+        Some(buf_b),
+        "loclist jump for v1 must NOT clobber v2's buffer"
+    );
+}
+
+#[test]
+fn quit_allows_closing_split_on_dirty_buffer_when_another_view_displays_it() {
+    let uri_a = Uri::mem("test/quit_a.txt").unwrap_or_else(|e| panic!("uri_a: {e}"));
+    let uri_b = Uri::mem("test/quit_b.txt").unwrap_or_else(|e| panic!("uri_b: {e}"));
+    let mut host = setup_host_with_text(uri_a, "hello\n");
+    let v1 = host.workspace().active_view_id().unwrap_or_else(|| panic!("v1"));
+
+    // Split on the same buffer and dirty it
+    type_str(&mut host, ":vsp\n", 10);
+    let v2 = host.workspace().active_view_id().unwrap_or_else(|| panic!("v2"));
+    assert_ne!(v1, v2);
+    type_str(&mut host, "x", 20);
+    assert!(
+        host.workspace()
+            .active_view()
+            .and_then(|v| host.workspace().buffer(v.buffer_id))
+            .is_some_and(Buffer::is_dirty)
+    );
+
+    // `:q` succeeds on v2 because v1 still displays the dirty buffer
+    type_str(&mut host, ":q\n", 30);
+    assert!(host.workspace().view(v2).is_none(), ":q must close split v2");
+    assert_eq!(host.workspace().active_view_id(), Some(v1));
+
+    // Open a second tab on the SAME dirty buffer -> `:q` on tab 2 closes tab 2's view cleanly
+    type_str(&mut host, ":tabnew\n", 40);
+    let v3 = host.workspace().active_view_id().unwrap_or_else(|| panic!("v3"));
+    assert_ne!(v1, v3);
+    type_str(&mut host, ":q\n", 50);
+    assert!(host.workspace().view(v3).is_none(), ":q must close v3 when v1 in another tab holds dirty buffer");
+
+    // Now v1 is the ONLY view holding the dirty buffer; split v4 with DIFFERENT buffer uri_b
+    type_str(&mut host, ":vsp\n", 60);
+    host.open_buffer(uri_b, "clean\n", None, None, 70)
+        .unwrap_or_else(|e| panic!("open b: {e}"));
+    feed_keys(&mut host, &[chord_ctrl('w'), chord_char('h')], 80);
+    assert_eq!(host.workspace().active_view_id(), Some(v1));
+    // `:q` on v1 MUST fail with E37 because no other view holds the dirty buffer
+    type_str(&mut host, ":q\n", 90);
+    assert!(host.workspace().view(v1).is_some(), ":q must refuse closing sole view of dirty buffer");
+    assert!(host.status_message().is_some_and(|m| m.contains("E37")));
+}
+
+#[test]
+fn spell_avoids_empty_clear_transactions_and_guards_suggestion_revision() {
+    let uri = Uri::mem("test/spell_opt.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "hello world\n");
+    let buf_id = host.workspace().active_view().map(|v| v.buffer_id).unwrap_or_else(|| panic!("buf_id"));
+
+    // Enable `:set spell` on a buffer with NO misspellings
+    type_str(&mut host, ":set spell\n", 10);
+    // Insert a space (still 0 misspellings): should produce ONLY 1 transaction (the edit), NOT an extra ClearNamespace tx!
+    let rep = host
+        .dispatch_intent(EditIntent::KeyChord(chord_char('i')), 20)
+        .unwrap_or_else(|e| panic!("enter insert: {e}"));
+    assert!(rep.transactions.is_empty());
+    let rep_char = host
+        .dispatch_intent(EditIntent::KeyChord(chord_char(' ')), 30)
+        .unwrap_or_else(|e| panic!("type space: {e}"));
+    assert_eq!(
+        rep_char.transactions.len(),
+        1,
+        "spell must not queue empty ClearNamespace tx when no spell decorations exist/changed: {:?}",
+        rep_char.transactions
+    );
+    feed_keys(&mut host, &[chord_key(KeyCode::Escape)], 40);
+
+    // Put a misspelling `helo`, open `z=`, mutate buffer underneath, then press `<Enter>` -> must abort cleanly!
+    type_str(&mut host, "cchelo world\x1b0", 50);
+    type_str(&mut host, "z=", 70);
+    assert!(host.active_overlay().is_some(), "z= overlay must be open");
+    let text_before_enter = active_text(&host);
+    // Mutate buffer underneath while suggestion overlay is open
+    let external_tx = Transaction::builder(buf_id)
+        .origin(EditOrigin::Plugin("external".to_owned()))
+        .replace(0, 0, "PREFIX ")
+        .build();
+    host.apply_transaction(external_tx, 80)
+        .unwrap_or_else(|e| panic!("external tx: {e}"));
+    assert_eq!(active_text(&host), format!("PREFIX {text_before_enter}"));
+
+    feed_keys(&mut host, &[chord_key(KeyCode::Enter)], 90);
+    assert!(host.active_overlay().is_none(), "stale suggestion overlay must close");
+    assert_eq!(
+        active_text(&host),
+        format!("PREFIX {text_before_enter}"),
+        "stale suggestion must NOT apply over modified buffer revision"
+    );
+    assert!(
+        host.status_message().is_some_and(|m| m.contains("aborted")),
+        "expected abort status message, got {:?}",
+        host.status_message()
+    );
+}
+
+#[test]
+fn set_scrolloff_keeps_viewport_margin() {
+    let uri = Uri::mem("test/scrolloff.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut text = String::new();
+    for i in 0..50 {
+        if i > 0 {
+            text.push('\n');
+        }
+        text.push_str(&format!("line_{i:02}"));
+    }
+    let mut host = setup_host_with_text(uri, &text);
+    let scroll_line = |h: &HostBootstrap| {
+        h.workspace()
+            .active_view()
+            .map(|v| v.viewport.scroll_line)
+            .unwrap_or(999)
+    };
+    let cursor_line = |h: &HostBootstrap| {
+        h.workspace()
+            .active_view()
+            .and_then(|v| {
+                h.workspace()
+                    .buffer(v.buffer_id)
+                    .map(|b| b.rope().byte_to_line(active_sel(h).head))
+            })
+            .unwrap_or(999)
+    };
+
+    // Default height_rows = 24. Set scrolloff=3.
+    type_str(&mut host, ":set scrolloff=3\n", 10);
+    assert_eq!(scroll_line(&host), 0);
+
+    // Move down to line 20 (24 - 1 - 3 = 20): scroll_line stays 0 (lines 21, 22, 23 visible below)
+    type_str(&mut host, "20j", 20);
+    assert_eq!(cursor_line(&host), 20);
+    assert_eq!(scroll_line(&host), 0);
+
+    // Move down 1 more line to line 21: scroll_line must advance to 1 to keep 3-line bottom margin
+    type_str(&mut host, "j", 30);
+    assert_eq!(cursor_line(&host), 21);
+    assert_eq!(scroll_line(&host), 1);
+
+    // Jump to EOF (`G`, line 49): scroll_line clamps at 50 - 24 = 26 (does not scroll past EOF)
+    type_str(&mut host, "G", 40);
+    assert_eq!(cursor_line(&host), 49);
+    assert_eq!(scroll_line(&host), 26);
+
+    // Move up to line 29 (26 + 3 = 29): scroll_line stays 26 (lines 26, 27, 28 visible above)
+    type_str(&mut host, "20k", 50);
+    assert_eq!(cursor_line(&host), 29);
+    assert_eq!(scroll_line(&host), 26);
+
+    // Move up 1 more line to line 28: scroll_line must move to 25 to keep 3-line top margin
+    type_str(&mut host, "k", 60);
+    assert_eq!(cursor_line(&host), 28);
+    assert_eq!(scroll_line(&host), 25);
 }

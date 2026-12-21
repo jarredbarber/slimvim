@@ -417,10 +417,21 @@ impl QuickfixState {
                 if id != Some(&pending.request_id) {
                     return false;
                 }
-                let pending = self.pending_jump.take();
-                let Some(pending) = pending else {
+                let Some(pending) = self.pending_jump.take() else {
                     return false;
                 };
+                if let Some(vid) = pending.target_view {
+                    if ctx.workspace().view(vid).is_none() {
+                        self.loclists.remove(&vid);
+                        ctx.set_status_message(Some(
+                            "Location list target view closed".to_owned(),
+                        ));
+                        return true;
+                    }
+                    if ctx.active_view().map(|v| v.id) != Some(vid) {
+                        ctx.queue_view_action(ViewAction::Focus(vid));
+                    }
+                }
                 let language_id = infer_language_id(uri.path()).map(str::to_owned);
                 ctx.queue_view_action(ViewAction::Open {
                     uri: uri.clone(),
@@ -531,13 +542,33 @@ impl QuickfixState {
         };
         let target_view = match target {
             ListTarget::Quickfix => None,
-            ListTarget::Loclist(vid) => Some(vid),
+            ListTarget::Loclist(vid) => {
+                if ctx.workspace().view(vid).is_none() {
+                    self.loclists.remove(&vid);
+                    ctx.set_status_message(Some(
+                        "Location list target view closed".to_owned(),
+                    ));
+                    return;
+                }
+                Some(vid)
+            }
         };
         if let Some(existing_buf_id) = ctx.workspace().buffer_id_for_uri(&entry.uri) {
-            let active_matches = ctx
-                .active_view()
-                .is_some_and(|v| v.buffer_id == existing_buf_id);
-            if !active_matches {
+            let target_matches = match target_view {
+                Some(vid) => ctx
+                    .workspace()
+                    .view(vid)
+                    .is_some_and(|v| v.buffer_id == existing_buf_id),
+                None => ctx
+                    .active_view()
+                    .is_some_and(|v| v.buffer_id == existing_buf_id),
+            };
+            if !target_matches {
+                if let Some(vid) = target_view
+                    && ctx.active_view().map(|v| v.id) != Some(vid)
+                {
+                    ctx.queue_view_action(ViewAction::Focus(vid));
+                }
                 ctx.queue_view_action(ViewAction::Open {
                     uri: entry.uri.clone(),
                     text: String::new(),

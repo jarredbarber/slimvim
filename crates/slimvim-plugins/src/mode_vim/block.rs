@@ -7,6 +7,7 @@ use super::motion::{
     byte_at_line_char_col, char_col_on_line, clamp_insert_cursor, clamp_normal_cursor,
     first_non_blank_byte, line_bounds,
 };
+use super::repeat::BlockInsertKind;
 
 const BLOCK_SHIFT_WIDTH: usize = 4;
 
@@ -54,11 +55,53 @@ impl BlockRect {
             dollar,
         }
     }
+
+    pub(crate) const fn dimensions(&self) -> (usize, usize) {
+        let line_count = self.bottom_line.saturating_sub(self.top_line).saturating_add(1);
+        let col_count = if self.dollar {
+            0
+        } else {
+            self.right_col.saturating_sub(self.left_col).saturating_add(1)
+        };
+        (line_count, col_count)
+    }
+}
+
+pub(crate) fn block_rect_from_repeat(
+    rope: &Rope,
+    head_byte: usize,
+    line_count: usize,
+    col_count: usize,
+    dollar: bool,
+) -> BlockRect {
+    let max_line = rope.len_lines().max(1).saturating_sub(1);
+    let head = clamp_normal_cursor(rope, head_byte);
+    let top_line = rope.byte_to_line(head);
+    let left_col = char_col_on_line(rope, top_line, head);
+    let bottom_line = top_line
+        .saturating_add(line_count.max(1).saturating_sub(1))
+        .min(max_line);
+    let right_col = if dollar {
+        usize::MAX
+    } else {
+        left_col.saturating_add(col_count.max(1).saturating_sub(1))
+    };
+    BlockRect {
+        top_line,
+        bottom_line,
+        left_col,
+        right_col,
+        dollar,
+    }
 }
 
 /// State captured when entering Insert mode via Visual Block `I`, `A`, `c`, or `s`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BlockInsertSession {
+    pub kind: BlockInsertKind,
+    pub line_count: usize,
+    pub col_count: usize,
+    pub dollar: bool,
     pub top_line: usize,
     pub bottom_line: usize,
     pub target_col: usize,
@@ -390,9 +433,14 @@ pub(crate) fn start_block_insert(
     rect: BlockRect,
     append: bool,
 ) -> (BlockInsertSession, usize) {
+    let (line_count, col_count) = rect.dimensions();
     if !append {
         let pos = byte_at_line_char_col(rope, rect.top_line, rect.left_col, true);
         let session = BlockInsertSession {
+            kind: BlockInsertKind::Insert,
+            line_count,
+            col_count,
+            dollar: rect.dollar,
             top_line: rect.top_line,
             bottom_line: rect.bottom_line,
             target_col: rect.left_col,
@@ -406,6 +454,10 @@ pub(crate) fn start_block_insert(
     if rect.dollar {
         let (_, content_end, _) = line_bounds(rope, rect.top_line);
         let session = BlockInsertSession {
+            kind: BlockInsertKind::Append,
+            line_count,
+            col_count,
+            dollar: true,
             top_line: rect.top_line,
             bottom_line: rect.bottom_line,
             target_col: usize::MAX,
@@ -421,6 +473,10 @@ pub(crate) fn start_block_insert(
     let top_line_pad = target_col.saturating_sub(top_chars);
     let pos = byte_at_line_char_col(rope, rect.top_line, target_col, true);
     let session = BlockInsertSession {
+        kind: BlockInsertKind::Append,
+        line_count,
+        col_count,
+        dollar: false,
         top_line: rect.top_line,
         bottom_line: rect.bottom_line,
         target_col,
@@ -432,8 +488,17 @@ pub(crate) fn start_block_insert(
 }
 
 /// Initialize a `BlockInsertSession` after Visual Block `c` / `s` has deleted the block.
-pub(crate) fn start_block_change_insert(rect: BlockRect, insert_pos: usize) -> BlockInsertSession {
+pub(crate) fn start_block_change_insert(
+    rect: BlockRect,
+    insert_pos: usize,
+    register: Option<char>,
+) -> BlockInsertSession {
+    let (line_count, col_count) = rect.dimensions();
     BlockInsertSession {
+        kind: BlockInsertKind::Change { register },
+        line_count,
+        col_count,
+        dollar: rect.dollar,
         top_line: rect.top_line,
         bottom_line: rect.bottom_line,
         target_col: rect.left_col,
@@ -448,7 +513,7 @@ pub(crate) fn finish_block_insert(
     rope: &Rope,
     head_byte: usize,
     session: &BlockInsertSession,
-) -> Option<(Vec<TextChange>, usize)> {
+) -> Option<(Vec<TextChange>, usize, String)> {
     let head = clamp_insert_cursor(rope, head_byte);
     if rope.byte_to_line(head) != session.top_line || head < session.insert_start_byte {
         return None;
@@ -496,7 +561,7 @@ pub(crate) fn finish_block_insert(
 
     if changes.is_empty() {
         let fallback = clamp_normal_cursor(rope, prev_char_byte(rope, head));
-        return Some((Vec::new(), fallback));
+        return Some((Vec::new(), fallback, inserted));
     }
 
     let preview = apply_changes_preview(rope, &changes);
@@ -504,7 +569,78 @@ pub(crate) fn finish_block_insert(
         &preview,
         session.insert_start_byte.saturating_add(session.top_line_pad),
     );
-    Some((changes, cursor_after))
+    Some((changes, cursor_after, inserted))
+}
+
+/// Replay a recorded Visual Block `I`, `A`, or `c`/`s` edit for `.`.
+pub(crate) fn compute_block_insert_repeat(
+    rope: &Rope,
+    rect: BlockRect,
+    kind: BlockInsertKind,
+    text: &str,
+) -> (Vec<TextChange>, usize, Option<String>) {
+    let mut changes = Vec::new();
+    match kind {
+        BlockInsertKind::Insert => {
+            if !text.is_empty() {
+                for line in rect.top_line..=rect.bottom_line {
+                    if line_char_len(rope, line) >= rect.left_col {
+                        let pos = byte_at_line_char_col(rope, line, rect.left_col, true);
+                        changes.push(TextChange::new(pos, pos, text.to_owned()));
+                    }
+                }
+            }
+            let preview = apply_changes_preview(rope, &changes);
+            let cursor_after = byte_at_line_char_col(&preview, rect.top_line, rect.left_col, false);
+            (changes, cursor_after, None)
+        }
+        BlockInsertKind::Append => {
+            if rect.dollar {
+                if !text.is_empty() {
+                    for line in rect.top_line..=rect.bottom_line {
+                        let (_, content_end, _) = line_bounds(rope, line);
+                        changes.push(TextChange::new(content_end, content_end, text.to_owned()));
+                    }
+                }
+                let preview = apply_changes_preview(rope, &changes);
+                let (_, top_end, _) = line_bounds(rope, rect.top_line);
+                let cursor_after = clamp_normal_cursor(&preview, top_end);
+                (changes, cursor_after, None)
+            } else {
+                let target_col = rect.right_col.saturating_add(1);
+                if !text.is_empty() {
+                    for line in rect.top_line..=rect.bottom_line {
+                        let line_chars = line_char_len(rope, line);
+                        let pad = target_col.saturating_sub(line_chars);
+                        let pos = byte_at_line_char_col(rope, line, target_col, true);
+                        let payload = if pad > 0 {
+                            format!("{}{}", " ".repeat(pad), text)
+                        } else {
+                            text.to_owned()
+                        };
+                        changes.push(TextChange::new(pos, pos, payload));
+                    }
+                }
+                let preview = apply_changes_preview(rope, &changes);
+                let cursor_after = byte_at_line_char_col(&preview, rect.top_line, target_col, false);
+                (changes, cursor_after, None)
+            }
+        }
+        BlockInsertKind::Change { .. } => {
+            let yanked = extract_block_text(rope, rect);
+            for line in rect.top_line..=rect.bottom_line {
+                if let Some((s, e)) = block_line_span(rope, line, rect) {
+                    changes.push(TextChange::new(s, e, text.to_owned()));
+                } else if !text.is_empty() && line_char_len(rope, line) == rect.left_col {
+                    let pos = byte_at_line_char_col(rope, line, rect.left_col, true);
+                    changes.push(TextChange::new(pos, pos, text.to_owned()));
+                }
+            }
+            let preview = apply_changes_preview(rope, &changes);
+            let cursor_after = byte_at_line_char_col(&preview, rect.top_line, rect.left_col, false);
+            (changes, cursor_after, Some(yanked))
+        }
+    }
 }
 
 /// Compute `(changes, cursor_after)` for blockwise `p` / `P` register put.

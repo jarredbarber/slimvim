@@ -204,18 +204,33 @@ pub fn ensure_cursor_visible(
     rope: &Rope,
     viewport: Viewport,
     cursor_byte: usize,
+    scrolloff: usize,
 ) -> Option<Viewport> {
     if viewport.height_rows == 0 {
         return None;
     }
     let line = rope.byte_to_line(clamp_byte_to_char_boundary(rope, cursor_byte));
+    let total_lines = rope.len_lines().max(1);
+    let margin = scrolloff.min(viewport.height_rows.saturating_sub(1) / 2);
     let mut updated = viewport;
-    if line < updated.scroll_line {
-        updated.scroll_line = line;
-    } else if line >= updated.scroll_line.saturating_add(updated.height_rows) {
+
+    let top_limit = updated.scroll_line.saturating_add(margin);
+    let bottom_limit = updated
+        .scroll_line
+        .saturating_add(viewport.height_rows.saturating_sub(1))
+        .saturating_sub(margin);
+
+    if line < top_limit {
+        updated.scroll_line = line.saturating_sub(margin);
+    } else if line > bottom_limit {
+        let max_scroll = total_lines
+            .saturating_sub(viewport.height_rows)
+            .max(viewport.scroll_line);
         updated.scroll_line = line
-            .saturating_sub(updated.height_rows)
-            .saturating_add(1);
+            .saturating_add(1)
+            .saturating_add(margin)
+            .saturating_sub(viewport.height_rows)
+            .min(max_scroll);
     }
     (updated != viewport).then_some(updated)
 }
@@ -231,6 +246,22 @@ pub fn resolve_motion(
     motion: Motion,
     count: usize,
     for_change: bool,
+) -> MotionOutcome {
+    resolve_motion_with_scrolloff(rope, head, goal_column, viewport, motion, count, for_change, 0)
+}
+
+/// Resolve a `Motion` while keeping `scrolloff` lines of viewport margin around the cursor.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn resolve_motion_with_scrolloff(
+    rope: &Rope,
+    head: usize,
+    goal_column: Option<usize>,
+    viewport: Viewport,
+    motion: Motion,
+    count: usize,
+    for_change: bool,
+    scrolloff: usize,
 ) -> MotionOutcome {
     let count = count.max(1);
     let head = clamp_normal_cursor(rope, head);
@@ -291,7 +322,7 @@ pub fn resolve_motion(
                 _ => cur_line,
             };
             let cursor = byte_at_line_char_col(rope, target_line, desired_col, false);
-            let vp = ensure_cursor_visible(rope, viewport, cursor);
+            let vp = ensure_cursor_visible(rope, viewport, cursor, scrolloff);
             let (s, e, _) = linewise_span(rope, cur_line, target_line);
             MotionOutcome {
                 cursor,
@@ -339,7 +370,7 @@ pub fn resolve_motion(
             MotionOutcome {
                 cursor,
                 goal_column: Some(usize::MAX),
-                viewport: ensure_cursor_visible(rope, viewport, cursor),
+                viewport: ensure_cursor_visible(rope, viewport, cursor, scrolloff),
                 op_range,
             }
         }
@@ -358,7 +389,7 @@ pub fn resolve_motion(
             MotionOutcome {
                 cursor,
                 goal_column: Some(col),
-                viewport: ensure_cursor_visible(rope, viewport, cursor),
+                viewport: ensure_cursor_visible(rope, viewport, cursor, scrolloff),
                 op_range: Some((s, e, true)),
             }
         }
@@ -389,21 +420,29 @@ pub fn resolve_motion(
                 op_range: Some((s, e, true)),
             }
         }
-        Motion::WordForward => resolve_word_forward(rope, head, viewport, count, for_change, false),
-        Motion::WordBackward => resolve_word_backward(rope, head, viewport, count, false),
-        Motion::WordEnd => resolve_word_end(rope, head, viewport, count, false),
-        Motion::WordEndBackward => resolve_word_end_backward(rope, head, viewport, count, false),
-        Motion::BigWordForward => {
-            resolve_word_forward(rope, head, viewport, count, for_change, true)
+        Motion::WordForward => {
+            resolve_word_forward(rope, head, viewport, count, for_change, false, scrolloff)
         }
-        Motion::BigWordBackward => resolve_word_backward(rope, head, viewport, count, true),
-        Motion::BigWordEnd => resolve_word_end(rope, head, viewport, count, true),
-        Motion::BigWordEndBackward => resolve_word_end_backward(rope, head, viewport, count, true),
-        Motion::MatchingBracket => resolve_matching_bracket(rope, head, cur_line, viewport),
-        Motion::ParagraphBackward => resolve_paragraph_backward(rope, head, viewport, count),
-        Motion::ParagraphForward => resolve_paragraph_forward(rope, head, viewport, count),
+        Motion::WordBackward => resolve_word_backward(rope, head, viewport, count, false, scrolloff),
+        Motion::WordEnd => resolve_word_end(rope, head, viewport, count, false, scrolloff),
+        Motion::WordEndBackward => {
+            resolve_word_end_backward(rope, head, viewport, count, false, scrolloff)
+        }
+        Motion::BigWordForward => {
+            resolve_word_forward(rope, head, viewport, count, for_change, true, scrolloff)
+        }
+        Motion::BigWordBackward => resolve_word_backward(rope, head, viewport, count, true, scrolloff),
+        Motion::BigWordEnd => resolve_word_end(rope, head, viewport, count, true, scrolloff),
+        Motion::BigWordEndBackward => {
+            resolve_word_end_backward(rope, head, viewport, count, true, scrolloff)
+        }
+        Motion::MatchingBracket => resolve_matching_bracket(rope, head, cur_line, viewport, scrolloff),
+        Motion::ParagraphBackward => {
+            resolve_paragraph_backward(rope, head, viewport, count, scrolloff)
+        }
+        Motion::ParagraphForward => resolve_paragraph_forward(rope, head, viewport, count, scrolloff),
         Motion::ViewportTop | Motion::ViewportMiddle | Motion::ViewportBottom => {
-            resolve_viewport_motion(rope, cur_line, viewport, motion, count)
+            resolve_viewport_motion(rope, cur_line, viewport, motion, count, scrolloff)
         }
         Motion::FindCharForward { ch, till } => {
             resolve_find_forward(rope, head, cur_line, ch, till, count, false)
@@ -436,13 +475,14 @@ fn resolve_word_forward(
     count: usize,
     for_change: bool,
     big_word: bool,
+    scrolloff: usize,
 ) -> MotionOutcome {
     if for_change {
         let head_char_idx = rope.byte_to_char(head);
         if let Some(ch) = rope.get_char(head_char_idx)
             && !ch.is_whitespace()
         {
-            return resolve_change_word_forward(rope, head, viewport, count, big_word);
+            return resolve_change_word_forward(rope, head, viewport, count, big_word, scrolloff);
         }
     }
 
@@ -539,7 +579,7 @@ fn resolve_word_forward(
     MotionOutcome {
         cursor,
         goal_column: Some(col),
-        viewport: ensure_cursor_visible(rope, viewport, cursor),
+        viewport: ensure_cursor_visible(rope, viewport, cursor, scrolloff),
         op_range,
     }
 }
@@ -550,6 +590,7 @@ fn resolve_change_word_forward(
     viewport: Viewport,
     count: usize,
     big_word: bool,
+    scrolloff: usize,
 ) -> MotionOutcome {
     let total_chars = rope.len_chars();
     let mut char_idx = rope.byte_to_char(head);
@@ -595,7 +636,7 @@ fn resolve_change_word_forward(
     MotionOutcome {
         cursor,
         goal_column: Some(col),
-        viewport: ensure_cursor_visible(rope, viewport, cursor),
+        viewport: ensure_cursor_visible(rope, viewport, cursor, scrolloff),
         op_range,
     }
 }
@@ -626,6 +667,7 @@ fn resolve_word_backward(
     viewport: Viewport,
     count: usize,
     big_word: bool,
+    scrolloff: usize,
 ) -> MotionOutcome {
     let mut char_idx = rope.byte_to_char(head);
     for _ in 0..count {
@@ -679,7 +721,7 @@ fn resolve_word_backward(
     MotionOutcome {
         cursor,
         goal_column: Some(col),
-        viewport: ensure_cursor_visible(rope, viewport, cursor),
+        viewport: ensure_cursor_visible(rope, viewport, cursor, scrolloff),
         op_range,
     }
 }
@@ -690,6 +732,7 @@ fn resolve_word_end(
     viewport: Viewport,
     count: usize,
     big_word: bool,
+    scrolloff: usize,
 ) -> MotionOutcome {
     let total_chars = rope.len_chars();
     let mut char_idx = rope.byte_to_char(head);
@@ -735,7 +778,7 @@ fn resolve_word_end(
     MotionOutcome {
         cursor,
         goal_column: Some(col),
-        viewport: ensure_cursor_visible(rope, viewport, cursor),
+        viewport: ensure_cursor_visible(rope, viewport, cursor, scrolloff),
         op_range,
     }
 }
@@ -746,6 +789,7 @@ fn resolve_word_end_backward(
     viewport: Viewport,
     count: usize,
     big_word: bool,
+    scrolloff: usize,
 ) -> MotionOutcome {
     let mut char_idx = rope.byte_to_char(head);
     for _ in 0..count {
@@ -794,7 +838,7 @@ fn resolve_word_end_backward(
     MotionOutcome {
         cursor,
         goal_column: Some(col),
-        viewport: ensure_cursor_visible(rope, viewport, cursor),
+        viewport: ensure_cursor_visible(rope, viewport, cursor, scrolloff),
         op_range,
     }
 }
@@ -818,6 +862,7 @@ fn resolve_matching_bracket(
     head: usize,
     cur_line: usize,
     viewport: Viewport,
+    scrolloff: usize,
 ) -> MotionOutcome {
     let head_char = rope.byte_to_char(head);
     let (_, content_end, _) = line_bounds(rope, cur_line);
@@ -903,7 +948,7 @@ fn resolve_matching_bracket(
     MotionOutcome {
         cursor,
         goal_column: Some(col),
-        viewport: ensure_cursor_visible(rope, viewport, cursor),
+        viewport: ensure_cursor_visible(rope, viewport, cursor, scrolloff),
         op_range,
     }
 }
@@ -913,6 +958,7 @@ fn resolve_paragraph_forward(
     head: usize,
     viewport: Viewport,
     count: usize,
+    scrolloff: usize,
 ) -> MotionOutcome {
     let total_lines = rope.len_lines().max(1);
     let mut line = rope.byte_to_line(head);
@@ -938,7 +984,7 @@ fn resolve_paragraph_forward(
         MotionOutcome {
             cursor: target,
             goal_column: Some(col),
-            viewport: ensure_cursor_visible(rope, viewport, target),
+            viewport: ensure_cursor_visible(rope, viewport, target, scrolloff),
             op_range,
         }
     } else {
@@ -950,7 +996,7 @@ fn resolve_paragraph_forward(
         MotionOutcome {
             cursor,
             goal_column: Some(col),
-            viewport: ensure_cursor_visible(rope, viewport, cursor),
+            viewport: ensure_cursor_visible(rope, viewport, cursor, scrolloff),
             op_range,
         }
     }
@@ -961,6 +1007,7 @@ fn resolve_paragraph_backward(
     head: usize,
     viewport: Viewport,
     count: usize,
+    scrolloff: usize,
 ) -> MotionOutcome {
     let mut line = rope.byte_to_line(head);
 
@@ -982,7 +1029,7 @@ fn resolve_paragraph_backward(
     MotionOutcome {
         cursor,
         goal_column: Some(col),
-        viewport: ensure_cursor_visible(rope, viewport, cursor),
+        viewport: ensure_cursor_visible(rope, viewport, cursor, scrolloff),
         op_range,
     }
 }
@@ -993,17 +1040,28 @@ fn resolve_viewport_motion(
     viewport: Viewport,
     motion: Motion,
     count: usize,
+    scrolloff: usize,
 ) -> MotionOutcome {
     let total_lines = rope.len_lines().max(1);
     let max_line = total_lines.saturating_sub(1);
     let top = viewport.scroll_line.min(max_line);
     let height = viewport.height_rows.max(1);
     let visible_end = top.saturating_add(height.saturating_sub(1)).min(max_line);
+    let margin = scrolloff.min(height.saturating_sub(1) / 2);
 
     let target_line = match motion {
-        Motion::ViewportTop => top.saturating_add(count.saturating_sub(1)).min(visible_end),
+        Motion::ViewportTop => {
+            let min_off = if top > 0 { margin } else { 0 };
+            top.saturating_add(count.saturating_sub(1).max(min_off))
+                .min(visible_end)
+        }
         Motion::ViewportMiddle => top.saturating_add(visible_end.saturating_sub(top) / 2),
-        Motion::ViewportBottom => visible_end.saturating_sub(count.saturating_sub(1)).max(top),
+        Motion::ViewportBottom => {
+            let min_off = if visible_end < max_line { margin } else { 0 };
+            visible_end
+                .saturating_sub(count.saturating_sub(1).max(min_off))
+                .max(top)
+        }
         _ => cur_line,
     };
 
@@ -1013,7 +1071,7 @@ fn resolve_viewport_motion(
     MotionOutcome {
         cursor,
         goal_column: Some(col),
-        viewport: ensure_cursor_visible(rope, viewport, cursor),
+        viewport: ensure_cursor_visible(rope, viewport, cursor, scrolloff),
         op_range: Some((s, e, true)),
     }
 }
