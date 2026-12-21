@@ -665,12 +665,13 @@ async function bootstrap(): Promise<void> {
     resp: SystemResponseEnvelope,
     requestMethod?: string,
     requestUri?: string | null,
+    persistConfig = true,
   ): Promise<void> => {
     const beforeNoticeId = getConflictSnapshot().notices.at(-1)?.id ?? 0;
     const changed = editor.handle_system_response_json(JSON.stringify(resp));
     if (resp.kind === 'config') {
       domTouchView.applyThemeVars(editor);
-      applyUiSettingsToViews(true);
+      applyUiSettingsToViews(persistConfig);
     } else if (changed) {
       applyUiSettingsToViews(false);
     }
@@ -1250,12 +1251,13 @@ async function bootstrap(): Promise<void> {
           Boolean(cfgObj.plugin_settings && 'ui' in cfgObj.plugin_settings) ||
           (cfgObj.enabled_plugins?.length ?? 0) > 0 ||
           (cfgObj.disabled_plugins?.length ?? 0) > 0;
-        await handleIncomingEnvelope({ ...cfgResp, id: null });
+        await applySystemResponse({ ...cfgResp, id: null }, undefined, undefined, hasDaemonOverrides);
+        await pumpOutboundRequests();
         if (!hasDaemonOverrides && storedLocalPrefsRaw) {
           try {
             editor.apply_local_ui_prefs_json(storedLocalPrefsRaw);
             domTouchView.applyThemeVars(editor);
-            applyUiSettingsToViews(false);
+            applyUiSettingsToViews(true);
             syncLayout();
           } catch {
             // Ignore malformed stored prefs

@@ -357,3 +357,44 @@ fn settings_save_creates_and_updates_slimvim_toml_via_write_cas() {
     };
     assert_eq!(base2, Some(BaseRevision::new(content.len() as u64, "rev-1")));
 }
+
+#[test]
+fn settings_adjust_handles_extreme_isize_deltas_without_overflow() {
+    let mut host = test_host_with_all_plugins("/workspace");
+    host.dispatch_command("settings.open", &[], 10)
+        .unwrap_or_else(|e| panic!("open: {e}"));
+
+    for (id, expected_max, expected_min) in [
+        ("font_size", 28_i64, 10_i64),
+        ("line_height", 200_i64, 100_i64),
+        ("floating_opacity", 100_i64, 40_i64),
+        ("scrolloff", 20_i64, 0_i64),
+    ] {
+        let idx = item_index(&host, id);
+        host.dispatch_command("settings.select_index", &[idx.to_string()], 11)
+            .unwrap_or_else(|e| panic!("select {id}: {e}"));
+        host.dispatch_command("settings.adjust", &[isize::MAX.to_string()], 12)
+            .unwrap_or_else(|e| panic!("max {id}: {e}"));
+        let ui_max = UiSettings::from_config(host.config());
+        let actual_max = match id {
+            "font_size" => i64::from(ui_max.font_size_px()),
+            "line_height" => i64::from(ui_max.line_height_hundredths()),
+            "floating_opacity" => i64::from(ui_max.floating_opacity_hundredths()),
+            "scrolloff" => i64::try_from(ui_max.scrolloff).unwrap_or(-1),
+            _ => -1,
+        };
+        assert_eq!(actual_max, expected_max, "max clamp for {id}");
+
+        host.dispatch_command("settings.adjust", &[isize::MIN.to_string()], 13)
+            .unwrap_or_else(|e| panic!("min {id}: {e}"));
+        let ui_min = UiSettings::from_config(host.config());
+        let actual_min = match id {
+            "font_size" => i64::from(ui_min.font_size_px()),
+            "line_height" => i64::from(ui_min.line_height_hundredths()),
+            "floating_opacity" => i64::from(ui_min.floating_opacity_hundredths()),
+            "scrolloff" => i64::try_from(ui_min.scrolloff).unwrap_or(-1),
+            _ => -1,
+        };
+        assert_eq!(actual_min, expected_min, "min clamp for {id}");
+    }
+}

@@ -424,11 +424,12 @@ impl SettingsPlugin {
             }
             SettingRow::FontSize => {
                 let cur = ui.font_size_px();
-                let step = i32::try_from(delta).unwrap_or(if delta > 0 { 1 } else { -1 });
+                let step = i32::try_from(delta).unwrap_or(if delta > 0 { i32::MAX } else { i32::MIN });
                 let next = if wrap_numeric && step > 0 && cur >= MAX_FONT_SIZE_PX {
                     MIN_FONT_SIZE_PX
                 } else {
-                    (cur + step).clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX)
+                    cur.saturating_add(step)
+                        .clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX)
                 };
                 ui.font_size = next as f32;
                 ui.apply_to_config(&mut cfg);
@@ -438,13 +439,13 @@ impl SettingsPlugin {
             SettingRow::LineHeight => {
                 let cur = ui.line_height_hundredths();
                 let step = i32::try_from(delta)
-                    .unwrap_or(if delta > 0 { 1 } else { -1 })
+                    .unwrap_or(if delta > 0 { i32::MAX } else { i32::MIN })
                     .saturating_mul(LINE_HEIGHT_STEP_HUNDREDTHS);
                 let next = if wrap_numeric && step > 0 && cur >= MAX_LINE_HEIGHT_HUNDREDTHS {
                     MIN_LINE_HEIGHT_HUNDREDTHS
                 } else {
                     snap_step(
-                        cur + step,
+                        cur.saturating_add(step),
                         MIN_LINE_HEIGHT_HUNDREDTHS,
                         MAX_LINE_HEIGHT_HUNDREDTHS,
                         LINE_HEIGHT_STEP_HUNDREDTHS,
@@ -458,13 +459,13 @@ impl SettingsPlugin {
             SettingRow::FloatingOpacity => {
                 let cur = ui.floating_opacity_hundredths();
                 let step = i32::try_from(delta)
-                    .unwrap_or(if delta > 0 { 1 } else { -1 })
+                    .unwrap_or(if delta > 0 { i32::MAX } else { i32::MIN })
                     .saturating_mul(FLOATING_OPACITY_STEP_HUNDREDTHS);
                 let next = if wrap_numeric && step > 0 && cur >= MAX_FLOATING_OPACITY_HUNDREDTHS {
                     MIN_FLOATING_OPACITY_HUNDREDTHS
                 } else {
                     snap_step(
-                        cur + step,
+                        cur.saturating_add(step),
                         MIN_FLOATING_OPACITY_HUNDREDTHS,
                         MAX_FLOATING_OPACITY_HUNDREDTHS,
                         FLOATING_OPACITY_STEP_HUNDREDTHS,
@@ -503,11 +504,11 @@ impl SettingsPlugin {
                 )));
             }
             SettingRow::Scrolloff => {
-                let cur = ui.scrolloff as isize;
-                let next = if wrap_numeric && delta > 0 && cur >= MAX_SCROLLOFF as isize {
+                let cur = ui.scrolloff;
+                let next = if wrap_numeric && delta > 0 && cur >= MAX_SCROLLOFF {
                     0
                 } else {
-                    (cur + delta).clamp(0, MAX_SCROLLOFF as isize) as usize
+                    cur.saturating_add_signed(delta).min(MAX_SCROLLOFF)
                 };
                 ui.scrolloff = next;
                 ui.apply_to_config(&mut cfg);

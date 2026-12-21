@@ -67,6 +67,26 @@ test('Desktop WebGL2 settings panel (<Space>,), live colorscheme/UI/viewport pre
     const tokyoGlyphColors = await page.evaluate(() => window.__slimvim!.sampleVisibleGlyphColors());
     expect(tokyoGlyphColors).toContain('#9d7cd8');
 
+    // Before saving `.slimvim.toml`, verify localStorage persists across multiple reloads when daemon has no config override
+    await page.reload();
+    await page.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.endsWith('main.rs'));
+    });
+    await page.waitForFunction(() => window.__slimvim?.uiSettings().theme === 'tokyonight-night');
+    await page.reload();
+    await page.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.endsWith('main.rs'));
+    });
+    await page.waitForFunction(() => window.__slimvim?.uiSettings().theme === 'tokyonight-night');
+
+    // Reopen settings panel via `<Space> ,`
+    await page.locator('#editor-canvas').click({ position: { x: 20, y: 20 } });
+    await page.keyboard.press(' ');
+    await page.keyboard.press(',');
+    await page.waitForFunction(() => window.__slimvim?.activeOverlay()?.id === 'settings.overlay');
+
     // Row 1: Font size (`j`, `l` -> 15)
     await page.keyboard.press('j');
     await page.keyboard.press('l');
