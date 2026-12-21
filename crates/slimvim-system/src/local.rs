@@ -28,6 +28,7 @@ const STREAM_CHANNEL_CAP: usize = 256;
 const CANCEL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct ActiveTask {
+    token: u64,
     cancel_tx: watch::Sender<bool>,
     done_rx: watch::Receiver<bool>,
     stream_tx: mpsc::Sender<Result<SystemResponse, SystemError>>,
@@ -42,6 +43,27 @@ impl Drop for DoneGuard {
     }
 }
 
+struct TaskCleanupGuard {
+    active_tasks: Arc<Mutex<HashMap<RequestId, ActiveTask>>>,
+    req_id: RequestId,
+    token: u64,
+}
+
+impl Drop for TaskCleanupGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .get(&self.req_id)
+            .is_some_and(|entry| entry.token == self.token)
+        {
+            guard.remove(&self.req_id);
+        }
+    }
+}
+
 /// In-process `SystemProvider` executing directly against the local filesystem and host processes.
 pub struct LocalSystem {
     file_service: FileService,
@@ -51,6 +73,7 @@ pub struct LocalSystem {
     watch_forwarder: tokio::task::AbortHandle,
     active_tasks: Arc<Mutex<HashMap<RequestId, ActiveTask>>>,
     next_id: AtomicU64,
+    next_task_token: AtomicU64,
     rg_bin: String,
 }
 
@@ -82,6 +105,7 @@ impl LocalSystem {
             watch_forwarder,
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
+            next_task_token: AtomicU64::new(1),
             rg_bin: "rg".to_owned(),
         })
     }
@@ -110,6 +134,14 @@ impl LocalSystem {
     #[must_use]
     pub const fn lsp_manager(&self) -> &LspStreamManager {
         &self.lsp_manager
+    }
+
+    #[must_use]
+    pub fn active_task_count(&self) -> usize {
+        self.active_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 
     fn next_request_id(&self) -> RequestId {
@@ -146,6 +178,7 @@ impl LocalSystem {
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         let req_id = self.next_request_id();
+        let token = self.next_task_token.fetch_add(1, Ordering::Relaxed);
         let (outbound_tx, mut outbound_rx) =
             mpsc::channel::<SystemResponseEnvelope>(STREAM_CHANNEL_CAP);
         let (stream_tx, stream_rx) =
@@ -157,9 +190,19 @@ impl LocalSystem {
         let active_tasks = Arc::clone(&self.active_tasks);
         let id_for_task = req_id.clone();
 
+        let mut guard = self
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
         let join_handle = tokio::spawn(async move {
             let _done = DoneGuard(done_tx);
-            let fut = make_future(id_for_task.clone(), outbound_tx, cancel_rx);
+            let _cleanup = TaskCleanupGuard {
+                active_tasks,
+                req_id: id_for_task.clone(),
+                token,
+            };
+            let fut = make_future(id_for_task, outbound_tx, cancel_rx);
             let forwarder = async move {
                 while let Some(env) = outbound_rx.recv().await {
                     if stream_tx_forward.send(Ok(env.response)).await.is_err() {
@@ -168,25 +211,19 @@ impl LocalSystem {
                 }
             };
             tokio::join!(fut, forwarder);
-            let mut guard = active_tasks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.remove(&id_for_task);
         });
 
-        let mut guard = self
-            .active_tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.insert(
             req_id.clone(),
             ActiveTask {
+                token,
                 cancel_tx,
                 done_rx,
                 stream_tx,
                 abort_handle: join_handle.abort_handle(),
             },
         );
+        drop(guard);
 
         SystemStream::new(req_id, stream_rx)
     }

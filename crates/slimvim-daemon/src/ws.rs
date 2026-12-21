@@ -31,6 +31,7 @@ const LSP_STDIN_CHANNEL_CAP: usize = 512;
 const CANCEL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct ActiveTask {
+    token: u64,
     cancel_tx: watch::Sender<bool>,
     done_rx: watch::Receiver<bool>,
     abort_handle: tokio::task::AbortHandle,
@@ -41,6 +42,72 @@ struct DoneGuard(watch::Sender<bool>);
 impl Drop for DoneGuard {
     fn drop(&mut self) {
         let _ = self.0.send(true);
+    }
+}
+
+struct RequestCleanupGuard {
+    active_requests: Arc<Mutex<HashMap<RequestId, ActiveTask>>>,
+    req_id: RequestId,
+    token: u64,
+}
+
+impl Drop for RequestCleanupGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .get(&self.req_id)
+            .is_some_and(|entry| entry.token == self.token)
+        {
+            guard.remove(&self.req_id);
+        }
+    }
+}
+
+fn spawn_tracked_request<F, Fut>(
+    active_requests: &Arc<Mutex<HashMap<RequestId, ActiveTask>>>,
+    next_token: &AtomicU64,
+    req_id: RequestId,
+    make_future: F,
+) where
+    F: FnOnce(RequestId, watch::Receiver<bool>) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let token = next_token.fetch_add(1, Ordering::Relaxed);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (done_tx, done_rx) = watch::channel(false);
+    let active_clone = Arc::clone(active_requests);
+    let id_for_task = req_id.clone();
+    let fut = make_future(id_for_task.clone(), cancel_rx);
+
+    let replaced = {
+        let mut guard = active_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let join_handle = tokio::spawn(async move {
+            let _done = DoneGuard(done_tx);
+            let _cleanup = RequestCleanupGuard {
+                active_requests: active_clone,
+                req_id: id_for_task,
+                token,
+            };
+            fut.await;
+        });
+        guard.insert(
+            req_id,
+            ActiveTask {
+                token,
+                cancel_tx,
+                done_rx,
+                abort_handle: join_handle.abort_handle(),
+            },
+        )
+    };
+    if let Some(prev) = replaced {
+        let _ = prev.cancel_tx.send(true);
+        prev.abort_handle.abort();
     }
 }
 
@@ -273,6 +340,7 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
 
     let active_requests: Arc<Mutex<HashMap<RequestId, ActiveTask>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let next_task_token = AtomicU64::new(1);
 
     while let Some(msg_res) = ws_receiver.next().await {
         let msg = match msg_res {
@@ -409,88 +477,40 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
                     SystemRequest::LspStreamCancel(cancel) => {
                         let lsp_clone = lsp_manager.clone();
                         let outbound_clone = outbound_tx.clone();
-                        let active_clone = Arc::clone(&active_requests);
-                        let id_for_task = req_id.clone();
-                        let (cancel_tx, _cancel_rx) = watch::channel(false);
-                        let (done_tx, done_rx) = watch::channel(false);
-
-                        let join_handle = tokio::spawn(async move {
-                            let _done = DoneGuard(done_tx);
-                            let response = match lsp_clone.cancel(cancel).await {
-                                Ok(stream_id) => SystemResponse::LspStreamCanceled { stream_id },
-                                Err(err) => SystemResponse::Error(err.to_protocol_error()),
-                            };
-                            {
-                                let mut guard = active_clone
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                guard.remove(&id_for_task);
-                            }
-                            let _ = outbound_clone
-                                .send(SystemResponseEnvelope::new(Some(id_for_task), response))
-                                .await;
-                        });
-
-                        let replaced = {
-                            let mut guard = active_requests
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard.insert(
-                                req_id,
-                                ActiveTask {
-                                    cancel_tx,
-                                    done_rx,
-                                    abort_handle: join_handle.abort_handle(),
-                                },
-                            )
-                        };
-                        if let Some(prev) = replaced {
-                            let _ = prev.cancel_tx.send(true);
-                            prev.abort_handle.abort();
-                        }
+                        spawn_tracked_request(
+                            &active_requests,
+                            &next_task_token,
+                            req_id,
+                            |id_for_task, _cancel_rx| async move {
+                                let response = match lsp_clone.cancel(cancel).await {
+                                    Ok(stream_id) => SystemResponse::LspStreamCanceled { stream_id },
+                                    Err(err) => SystemResponse::Error(err.to_protocol_error()),
+                                };
+                                let _ = outbound_clone
+                                    .send(SystemResponseEnvelope::new(Some(id_for_task), response))
+                                    .await;
+                            },
+                        );
                     }
                     request => {
                         let state_clone = state.clone();
                         let outbound_clone = outbound_tx.clone();
-                        let active_clone = Arc::clone(&active_requests);
-                        let id_for_task = req_id.clone();
-                        let (cancel_tx, cancel_rx) = watch::channel(false);
-                        let (done_tx, done_rx) = watch::channel(false);
-
-                        let join_handle = tokio::spawn(async move {
-                            let _done = DoneGuard(done_tx);
-                            dispatch_request(
-                                &state_clone,
-                                conn_id,
-                                id_for_task.clone(),
-                                request,
-                                outbound_clone,
-                                cancel_rx,
-                            )
-                            .await;
-                            let mut guard = active_clone
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard.remove(&id_for_task);
-                        });
-
-                        let replaced = {
-                            let mut guard = active_requests
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard.insert(
-                                req_id,
-                                ActiveTask {
-                                    cancel_tx,
-                                    done_rx,
-                                    abort_handle: join_handle.abort_handle(),
-                                },
-                            )
-                        };
-                        if let Some(prev) = replaced {
-                            let _ = prev.cancel_tx.send(true);
-                            prev.abort_handle.abort();
-                        }
+                        spawn_tracked_request(
+                            &active_requests,
+                            &next_task_token,
+                            req_id,
+                            |id_for_task, cancel_rx| async move {
+                                dispatch_request(
+                                    &state_clone,
+                                    conn_id,
+                                    id_for_task,
+                                    request,
+                                    outbound_clone,
+                                    cancel_rx,
+                                )
+                                .await;
+                            },
+                        );
                     }
                 }
             }
@@ -790,5 +810,88 @@ mod tests {
         assert_eq!(parse_origin("http://example.com /"), None);
         assert_eq!(parse_origin("http://example.com/path"), None);
         assert_eq!(parse_origin("http://user@example.com"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spawn_tracked_request_cleans_up_fast_and_replaced_tasks() {
+        let active_requests: Arc<Mutex<HashMap<RequestId, ActiveTask>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let next_task_token = AtomicU64::new(1);
+
+        let (tx, mut rx) = mpsc::channel::<u64>(256);
+        for i in 1..=200_u64 {
+            let tx_clone = tx.clone();
+            spawn_tracked_request(
+                &active_requests,
+                &next_task_token,
+                RequestId::Number(i),
+                move |_, _| async move {
+                    let _ = tx_clone.send(i).await;
+                },
+            );
+        }
+        drop(tx);
+        let mut completed = 0_usize;
+        while rx.recv().await.is_some() {
+            completed = completed.saturating_add(1);
+        }
+        assert_eq!(completed, 200);
+
+        for _ in 0..20 {
+            let len = active_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len();
+            if len == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            active_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            0
+        );
+
+        // Replacing an active RequestId must not allow the old task to remove the new one.
+        let (done_tx, mut done_rx) = mpsc::channel::<()>(2);
+        spawn_tracked_request(
+            &active_requests,
+            &next_task_token,
+            RequestId::Number(777),
+            |_, _| async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            },
+        );
+        spawn_tracked_request(
+            &active_requests,
+            &next_task_token,
+            RequestId::Number(777),
+            move |_, _| async move {
+                let _ = done_tx.send(()).await;
+            },
+        );
+        let _ = done_rx.recv().await;
+        for _ in 0..20 {
+            let len = active_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len();
+            if len == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            active_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            0
+        );
     }
 }

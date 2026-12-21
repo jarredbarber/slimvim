@@ -140,3 +140,76 @@ async fn system_bridge_dispatches_envelopes_streams_and_unsolicited_events() {
         }
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn system_bridge_fast_completing_and_replaced_tasks_leave_no_stale_entries() {
+    let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let local: Arc<dyn SystemProvider> = Arc::new(
+        LocalSystem::new(dir.path(), 1024 * 1024)
+            .unwrap_or_else(|e| panic!("LocalSystem: {e}")),
+    );
+    let mut bridge = SystemBridge::new(local);
+
+    // Rapid fast-completing invalid-version requests (no blocking work; finishes immediately)
+    for i in 1..=200_u64 {
+        let mut env = SystemRequestEnvelope::new(RequestId::Number(i), SystemRequest::GetConfig);
+        env.jsonrpc = "1.0".to_owned();
+        bridge.dispatch_envelope(env);
+    }
+
+    let mut responses = 0_usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while responses < 200 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for 200 fast responses");
+        let env = tokio::time::timeout(remaining, bridge.recv_response())
+            .await
+            .unwrap_or_else(|e| panic!("timeout: {e}"))
+            .unwrap_or_else(|| panic!("bridge closed"));
+        if env.id.is_some() {
+            responses = responses.saturating_add(1);
+        }
+    }
+
+    for _ in 0..20 {
+        if bridge.active_task_count() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        bridge.active_task_count(),
+        0,
+        "fast-completing bridge tasks must not leak entries in active_tasks"
+    );
+
+    // Replacing an active request with the same RequestId must not leak or clobber cleanup
+    bridge.dispatch_envelope(SystemRequestEnvelope::new(
+        RequestId::Number(999),
+        SystemRequest::Exec {
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), "sleep 5".to_owned()],
+            cwd: None,
+        },
+    ));
+    let mut replacement =
+        SystemRequestEnvelope::new(RequestId::Number(999), SystemRequest::GetConfig);
+    replacement.jsonrpc = "1.0".to_owned();
+    bridge.dispatch_envelope(replacement);
+
+    let r = recv_matching_envelope(&mut bridge, Duration::from_secs(5), |env| {
+        env.id == Some(RequestId::Number(999))
+    })
+    .await;
+    assert!(r.is_some());
+
+    for _ in 0..20 {
+        if bridge.active_task_count() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(bridge.active_task_count(), 0);
+}

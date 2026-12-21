@@ -6,17 +6,15 @@ use std::time::Duration;
 use slimvim_protocol::{
     ErrorCode, ProtocolError, RequestId, SystemResponse, SystemResponseEnvelope, Uri,
 };
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
 use crate::file_service::{FileService, FileServiceError};
 use crate::path_guard::resolve_candidate_within_canon_root;
-use crate::utf8_stream::{decode_utf8_chunk, flush_pending_lossy};
+use crate::utf8_stream::{PipeRead, Utf8Pipe};
 
 const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_EXEC_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
-const READ_CHUNK_SIZE: usize = 8 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ExecParams {
@@ -107,12 +105,8 @@ pub async fn run_exec(
         }
     };
 
-    let mut stdout_opt = child.stdout.take();
-    let mut stderr_opt = child.stderr.take();
-    let mut stdout_pending: Vec<u8> = Vec::new();
-    let mut stderr_pending: Vec<u8> = Vec::new();
-    let mut stdout_buf = [0u8; READ_CHUNK_SIZE];
-    let mut stderr_buf = [0u8; READ_CHUNK_SIZE];
+    let mut stdout: Utf8Pipe<_> = Utf8Pipe::new(child.stdout.take());
+    let mut stderr: Utf8Pipe<_> = Utf8Pipe::new(child.stderr.take());
     let mut total_bytes: usize = 0;
 
     let deadline = tokio::time::Instant::now() + DEFAULT_EXEC_TIMEOUT;
@@ -123,7 +117,7 @@ pub async fn run_exec(
     let mut timed_out = false;
     let mut output_capped = false;
 
-    while !canceled && (stdout_opt.is_some() || stderr_opt.is_some()) {
+    while !canceled && (stdout.is_open() || stderr.is_open()) {
         tokio::select! {
             changed = cancel_rx.changed() => {
                 if changed.is_err() || *cancel_rx.borrow() {
@@ -134,101 +128,23 @@ pub async fn run_exec(
                 timed_out = true;
                 break;
             }
-            res = read_stream(&mut stdout_opt, &mut stdout_buf), if stdout_opt.is_some() => {
-                match res {
-                    Ok(0) => {
-                        stdout_opt = None;
-                        let tail = flush_pending_lossy(&mut stdout_pending);
-                        if !tail.is_empty()
-                            && outbound_tx
-                                .send(SystemResponseEnvelope::new(
-                                    Some(req_id.clone()),
-                                    SystemResponse::ExecOutput {
-                                        stdout: tail,
-                                        stderr: String::new(),
-                                    },
-                                ))
-                                .await
-                                .is_err()
-                        {
-                            canceled = true;
-                        }
-                    }
-                    Ok(n) => {
-                        total_bytes = total_bytes.saturating_add(n);
-                        if total_bytes > MAX_EXEC_OUTPUT_BYTES {
-                            output_capped = true;
-                            break;
-                        }
-                        if let Some(chunk) = stdout_buf.get(..n) {
-                            let text = decode_utf8_chunk(&mut stdout_pending, chunk);
-                            if !text.is_empty()
-                                && outbound_tx
-                                    .send(SystemResponseEnvelope::new(
-                                        Some(req_id.clone()),
-                                        SystemResponse::ExecOutput {
-                                            stdout: text,
-                                            stderr: String::new(),
-                                        },
-                                    ))
-                                    .await
-                                    .is_err()
-                            {
-                                canceled = true;
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        stdout_opt = None;
+            read = stdout.next_chunk(), if stdout.is_open() => {
+                match handle_exec_pipe_read(read, &mut total_bytes, &req_id, &outbound_tx, false).await {
+                    ExecPipeStep::Continue => {}
+                    ExecPipeStep::Canceled => canceled = true,
+                    ExecPipeStep::OutputCapped => {
+                        output_capped = true;
+                        break;
                     }
                 }
             }
-            res = read_stream(&mut stderr_opt, &mut stderr_buf), if stderr_opt.is_some() => {
-                match res {
-                    Ok(0) => {
-                        stderr_opt = None;
-                        let tail = flush_pending_lossy(&mut stderr_pending);
-                        if !tail.is_empty()
-                            && outbound_tx
-                                .send(SystemResponseEnvelope::new(
-                                    Some(req_id.clone()),
-                                    SystemResponse::ExecOutput {
-                                        stdout: String::new(),
-                                        stderr: tail,
-                                    },
-                                ))
-                                .await
-                                .is_err()
-                        {
-                            canceled = true;
-                        }
-                    }
-                    Ok(n) => {
-                        total_bytes = total_bytes.saturating_add(n);
-                        if total_bytes > MAX_EXEC_OUTPUT_BYTES {
-                            output_capped = true;
-                            break;
-                        }
-                        if let Some(chunk) = stderr_buf.get(..n) {
-                            let text = decode_utf8_chunk(&mut stderr_pending, chunk);
-                            if !text.is_empty()
-                                && outbound_tx
-                                    .send(SystemResponseEnvelope::new(
-                                        Some(req_id.clone()),
-                                        SystemResponse::ExecOutput {
-                                            stdout: String::new(),
-                                            stderr: text,
-                                        },
-                                    ))
-                                    .await
-                                    .is_err()
-                            {
-                                canceled = true;
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        stderr_opt = None;
+            read = stderr.next_chunk(), if stderr.is_open() => {
+                match handle_exec_pipe_read(read, &mut total_bytes, &req_id, &outbound_tx, true).await {
+                    ExecPipeStep::Continue => {}
+                    ExecPipeStep::Canceled => canceled = true,
+                    ExecPipeStep::OutputCapped => {
+                        output_capped = true;
+                        break;
                     }
                 }
             }
@@ -314,12 +230,53 @@ fn resolve_exec_cwd(
     Ok(resolved)
 }
 
-async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
-    stream: &mut Option<R>,
-    buf: &mut [u8],
-) -> io::Result<usize> {
-    match stream.as_mut() {
-        Some(reader) => reader.read(buf).await,
-        None => Ok(0),
+enum ExecPipeStep {
+    Continue,
+    Canceled,
+    OutputCapped,
+}
+
+async fn handle_exec_pipe_read(
+    read: PipeRead,
+    total_bytes: &mut usize,
+    req_id: &RequestId,
+    outbound_tx: &mpsc::Sender<SystemResponseEnvelope>,
+    is_stderr: bool,
+) -> ExecPipeStep {
+    let text = match read {
+        PipeRead::Data { raw_bytes, text } => {
+            *total_bytes = total_bytes.saturating_add(raw_bytes);
+            if *total_bytes > MAX_EXEC_OUTPUT_BYTES {
+                return ExecPipeStep::OutputCapped;
+            }
+            let Some(text) = text else {
+                return ExecPipeStep::Continue;
+            };
+            text
+        }
+        PipeRead::Closed { tail: Some(tail) } => tail,
+        PipeRead::Closed { tail: None } => return ExecPipeStep::Continue,
+    };
+
+    let response = if is_stderr {
+        SystemResponse::ExecOutput {
+            stdout: String::new(),
+            stderr: text,
+        }
+    } else {
+        SystemResponse::ExecOutput {
+            stdout: text,
+            stderr: String::new(),
+        }
+    };
+
+    if outbound_tx
+        .send(SystemResponseEnvelope::new(Some(req_id.clone()), response))
+        .await
+        .is_err()
+    {
+        ExecPipeStep::Canceled
+    } else {
+        ExecPipeStep::Continue
     }
 }
