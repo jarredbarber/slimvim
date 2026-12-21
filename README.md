@@ -19,13 +19,13 @@ Local-first code editor built on a synchronous Rust engine, compiled to WebAssem
 ## Architecture & Features
 
 - **Core (`crates/slimvim-core`, `crates/slimvim-syntax`)**: Rope-backed UTF-8 buffers, atomic `Transaction` mutations, full undo tree, forward `(BufferRevision, EditDelta)` position mapping, per-view splits/soft-wrap (`ViewState`), and statically linked Tree-sitter highlighting across 7 grammar families (`markdown`, `rust`, `typescript`/`tsx`/`javascript`, `lua`, `python`, `json`/`toml`, `bash`).
-- **Compiled Plugins (`crates/slimvim-plugins`)**: Modular `Plugin` trait behind `PluginContext` and `HostBootstrap`: `mode_vim` (Normal/Insert/Visual/Command/Search), `mode_touch` (semantic intents), `picker` (fuzzy file and buffer picker), `lsp_client`, `clipboard`, and `conflict`.
-- **Shared GPU Renderer (`crates/slimvim-render`)**: Browser-free `rustybuzz` + `swash` glyph atlas and flat GPU instance buffers (`bg`, `glyph`, `primitive`, `overlay`) consumed identically by WebGL2 and `wgpu` Metal.
+- **Compiled Plugins (`crates/slimvim-plugins`)**: Modular `Plugin` trait behind `PluginContext` and `HostBootstrap`: `mode_vim` (Normal/Insert/Visual/Command/Search), `mode_touch` (semantic intents), `picker` (fuzzy file and buffer picker), `file_browser` (directory browser with create/rename/delete/splits via `<Space>e` / `:Ex`), `settings` (live UI, colorscheme, and plugin panel persisted to `.slimvim.toml` via `<Space>,` / `:Settings`), `lsp_client`, `clipboard`, and `conflict`.
+- **Shared GPU Renderer (`crates/slimvim-render`)**: Browser-free `rustybuzz` + `swash` glyph atlas supporting Regular, Bold, and Italic font faces and flat GPU instance buffers (`bg`, `glyph`, `primitive`, `overlay`) consumed identically by the WebGL2 and `wgpu` Metal translucent floating compositors (`backdropBlur`, `floatingOpacity`).
 - **Web Views & Durability (`crates/slimvim-wasm`, `web/`)**:
-  - `WebGL2View` for desktop and hardware-keyboard devices.
-  - `DomTouchView` for touch phones (`contenteditable` with post-mutation DOM-to-rope diffing, pinned selection rows, and `historyUndo`/`historyRedo` interception).
+  - `WebGL2View` for desktop and hardware-keyboard devices, with layered floating compositor (`backdropBlur`, `floatingOpacity`).
+  - `DomTouchView` for touch phones (`contenteditable` with post-mutation DOM-to-rope diffing, pinned selection rows, touch-friendly File Browser and Settings overlays, and `historyUndo`/`historyRedo` interception).
   - Local OPFS / IndexedDB WAL with `navigator.locks` single-tab session ownership and explicit `write_cas` conflict resolution.
-- **Host Daemon (`crates/slimvim-system`, `crates/slimvim-daemon`)**: Axum + Tokio server providing workspace-contained `file://` I/O, compare-and-swap writes, `notify` file watching, streaming `ripgrep` search, cancelable `exec`, and LSP stdio bridges.
+- **Host Daemon (`crates/slimvim-system`, `crates/slimvim-daemon`)**: Axum + Tokio server providing workspace-contained `file://` I/O, compare-and-swap writes, `notify` file watching, streaming `ripgrep` search, cancelable `exec`, LSP stdio bridges, and `slimvim-daemon import-theme` for importing Neovim colorschemes.
 - **Native macOS (`crates/slimvim-macos`)**: `winit` + `wgpu` Metal app running against in-process `LocalSystem` or `--remote ws://...`.
 
 See [`docs/PHILOSOPHY.md`](docs/PHILOSOPHY.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), and [`docs/SPEC.md`](docs/SPEC.md) for design details.
@@ -64,7 +64,7 @@ cargo run -p slimvim-macos --bin slimvim -- --remote ws://127.0.0.1:8086/ws path
 
 ### Configuration & Security
 
-- Configuration (`crates/slimvim-config`) uses declarative TOML or JSON (`ConfigFile`) for `enabled_plugins`, `disabled_plugins`, `plugin_settings`, `keymaps`, and semantic `theme` (`ThemeTokens`) shared across `WebGL2View`, `DomTouchView`, and `slimvim-macos`.
+- Configuration (`crates/slimvim-config`, `crates/slimvim-protocol`) uses declarative TOML or JSON (`ConfigFile`) for `enabled_plugins`, `disabled_plugins`, `plugin_settings`, `keymaps`, and semantic `theme` (`ThemeTokens`), with 12 built-in colorschemes switchable at runtime via `:colorscheme <name>` or `<Space>,`, Neovim theme import via `slimvim-daemon import-theme <name>`, and shared rendering across `WebGL2View`, `DomTouchView`, and `slimvim-macos`.
 - `slimvim-daemon` binds to `127.0.0.1:8086` by default and validates WebSocket `Origin` headers (`--origin` / `SLIMVIM_ORIGINS`). Authentication is intentionally left to the reverse-proxy or tunnel layer (such as Cloudflare Access or Caddy).
 
 ## Verification
