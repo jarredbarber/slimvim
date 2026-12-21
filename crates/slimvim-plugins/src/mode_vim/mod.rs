@@ -2,8 +2,10 @@ pub mod block;
 pub mod diff;
 pub mod edit;
 pub mod ex;
+pub mod ex_exec;
 pub mod motion;
 pub mod quickfix;
+pub mod regex;
 pub mod register;
 pub mod repeat;
 pub mod search;
@@ -16,7 +18,7 @@ use block::{
     extract_block_text, finish_block_insert, project_block_selections, start_block_change_insert,
     start_block_insert, swap_block_corners, top_left_cursor,
 };
-pub use ex::ExCommand;
+pub use ex::{ExCommand, VimOptions};
 pub use motion::Motion;
 pub use register::{RegisterEntry, RegisterKind, RegisterStore};
 pub use search::SearchDirection;
@@ -30,30 +32,42 @@ use crate::plugin::{
     queue_text_intent_outcome,
 };
 use edit::{
-    CaseTransform, IndentAction, IndentConfig, PlannedEdit, char_range_to_indent_lines,
+    CaseTransform, IndentAction, PlannedEdit, char_range_to_indent_lines,
     plan_adjust_number_normal, plan_adjust_number_visual, plan_case_range, plan_indent_lines,
     plan_join_lines, plan_replace_char_step, plan_replace_fixed_chars, plan_replace_range_step,
     plan_replace_text_step, plan_toggle_chars,
 };
-use ex::resolve_path_to_uri;
+use ex::{ExRange, SubstituteFlags, build_filter_shell_cmd, resolve_ex_range, resolve_path_to_uri};
+use ex_exec::{
+    build_atomic_edit_tx, collect_yank_lines, compute_delete_lines, compute_substitute,
+    execute_normal_on_lines, line_jump_cursor, matching_lines_in_range, post_commit_line_cursor,
+};
 use motion::{
     byte_at_line_char_col, char_col_on_line, char_len_at_byte, clamp_insert_cursor,
     clamp_normal_cursor, ensure_cursor_visible, first_non_blank_byte, line_bounds, linewise_span,
     resolve_motion,
 };
+use regex::Regex;
 use repeat::{ActiveInsertSession, InsertEntryKind, RepeatState, RepeatableEdit};
 use ropey::Rope;
-use search::{SearchQuery, find_next_match};
+use search::{
+    SearchQuery, effective_line_count, find_all_regex_matches, find_next_regex_match,
+    word_under_or_after_cursor,
+};
 use slimvim_core::{
-    Buffer, BufferId, DeleteDirection, EditIntent, EditOrigin, KeyChord, KeyCode, Selection,
+    Buffer, BufferId, BufferRevision, Decoration, DecorationId, DecorationKind, DecorationOp,
+    DeleteDirection, EditIntent, EditOrigin, KeyChord, KeyCode, MappingBias, Selection,
     SelectionSet, SplitDirection, SplitNode, TextChange, TextIntent, Transaction,
     TransactionReceipt, ViewId, Viewport, Workspace, clamp_byte_to_char_boundary, next_char_byte,
     prev_char_byte,
 };
 use slimvim_protocol::{RequestId, SystemRequest, SystemResponse, Uri};
+use std::collections::BTreeMap;
 use text_object::{resolve_paragraph_lines, resolve_text_object};
 
 const CMDLINE_OVERLAY_ID: &str = "mode_vim.cmdline";
+const SEARCH_DECORATION_NS: &str = "mode_vim.search";
+const MAX_SEARCH_HIGHLIGHTS: usize = 2000;
 
 /// Active modal state of `ModeVimPlugin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -154,6 +168,7 @@ impl Operator {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingPrefix {
     Register,
+    Mark,
     G,
     Z,
     Find { backward: bool, till: bool },
@@ -242,6 +257,7 @@ impl PendingState {
             (None, Some(PendingPrefix::G)) => "g".to_owned(),
             (None, Some(PendingPrefix::Z)) => "z".to_owned(),
             (None, Some(PendingPrefix::Register)) => "\"".to_owned(),
+            (None, Some(PendingPrefix::Mark)) => "m".to_owned(),
             (None, Some(PendingPrefix::Find { backward, till })) => {
                 find_char_code(backward, till).to_string()
             }
@@ -289,6 +305,34 @@ struct PendingWrite {
     close_on_ok: bool,
 }
 
+#[derive(Debug, Clone)]
+struct FilterRange {
+    buf_id: BufferId,
+    view_id: ViewId,
+    base_rev: BufferRevision,
+    orig_start: usize,
+    orig_end: usize,
+    start_byte: usize,
+    end_byte: usize,
+    had_trailing_nl: bool,
+    stale: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingExec {
+    request_id: RequestId,
+    filter_range: Option<FilterRange>,
+    stdout: String,
+    stderr: String,
+}
+
+#[derive(Debug, Clone)]
+struct LastSubstitute {
+    pattern: String,
+    replacement: String,
+    flags: SubstituteFlags,
+}
+
 #[derive(Clone)]
 struct ActiveSnapshot {
     buf_id: BufferId,
@@ -316,17 +360,23 @@ impl ActiveSnapshot {
 pub struct ModeVimPlugin {
     mode: VimMode,
     pending: PendingState,
-    registers: RegisterStore,
-    indent: IndentConfig,
+    pub(crate) registers: RegisterStore,
+    pub(crate) options: VimOptions,
     repeat: RepeatState,
     cmdline_input: String,
     search_direction: SearchDirection,
     pre_search_mode: VimMode,
     last_search: Option<SearchQuery>,
     last_char_find: Option<CharFind>,
+    hlsearch_active: bool,
+    next_search_dec_id: u64,
+    last_substitute: Option<LastSubstitute>,
+    marks: BTreeMap<BufferId, BTreeMap<char, usize>>,
+    visual_marks: BTreeMap<BufferId, (usize, usize)>,
     workspace_root: Option<Uri>,
     pending_reads: Vec<PendingRead>,
     pending_writes: Vec<PendingWrite>,
+    pending_execs: Vec<PendingExec>,
     quickfix: quickfix::QuickfixState,
     diff: diff::DiffState,
     spell: spell::SpellState,
@@ -348,16 +398,22 @@ impl ModeVimPlugin {
             mode: VimMode::Normal,
             pending: PendingState::default(),
             registers: RegisterStore::new(),
-            indent: IndentConfig::default(),
+            options: VimOptions::default(),
             repeat: RepeatState::default(),
             cmdline_input: String::new(),
             search_direction: SearchDirection::Forward,
             pre_search_mode: VimMode::Normal,
             last_search: None,
             last_char_find: None,
+            hlsearch_active: false,
+            next_search_dec_id: 1,
+            last_substitute: None,
+            marks: BTreeMap::new(),
+            visual_marks: BTreeMap::new(),
             workspace_root: None,
             pending_reads: Vec::new(),
             pending_writes: Vec::new(),
+            pending_execs: Vec::new(),
             quickfix: quickfix::QuickfixState::new(),
             diff: diff::DiffState::new(),
             spell: spell::SpellState::new(),
@@ -375,6 +431,17 @@ impl ModeVimPlugin {
     #[must_use]
     pub const fn registers(&self) -> &RegisterStore {
         &self.registers
+    }
+
+    #[must_use]
+    pub const fn options(&self) -> &VimOptions {
+        &self.options
+    }
+
+    fn record_visual_marks(&mut self, buf_id: BufferId, sel: Selection) {
+        let lo = sel.anchor.min(sel.head);
+        let hi = sel.anchor.max(sel.head);
+        self.visual_marks.insert(buf_id, (lo, hi));
     }
 
     fn origin(&self) -> EditOrigin {
@@ -450,25 +517,53 @@ impl ModeVimPlugin {
         }
     }
 
-    fn refresh_cmdline_overlay(&self, ctx: &mut PluginContext<'_>) {
+    fn refresh_cmdline_overlay(&mut self, ctx: &mut PluginContext<'_>) {
         match self.mode {
             VimMode::Command => self.open_cmdline_overlay(":", "Command", ctx),
             VimMode::Search => {
                 self.open_cmdline_overlay(self.search_direction.prompt(), "Search", ctx);
+                if self.options.incsearch {
+                    self.preview_incsearch(ctx);
+                }
             }
             _ => {}
         }
     }
 
+    fn preview_incsearch(&mut self, ctx: &mut PluginContext<'_>) {
+        let Some(buf) = ctx.active_buffer() else {
+            return;
+        };
+        let buf_id = buf.id();
+        let ops = if self.cmdline_input.is_empty() {
+            clear_search_decoration_ops(buf)
+        } else if let Ok(regex) = Regex::compile_with_smartcase(
+            &self.cmdline_input,
+            self.options.ignorecase,
+            self.options.smartcase,
+        ) {
+            sync_search_decoration_ops(buf, &regex, true, &mut self.next_search_dec_id)
+        } else {
+            Vec::new()
+        };
+        if !ops.is_empty() {
+            self.queue_decoration_tx(buf_id, ops, ctx);
+        }
+    }
+
     fn cancel_cmdline(&mut self, ctx: &mut PluginContext<'_>) {
+        let was_search = self.mode == VimMode::Search;
         self.cmdline_input.clear();
         ctx.clear_overlay();
-        let target = if self.mode == VimMode::Search {
+        let target = if was_search {
             self.pre_search_mode
         } else {
             VimMode::Normal
         };
         self.transition_mode(target, ctx);
+        if was_search && !self.hlsearch_active {
+            self.clear_search_highlights(ctx);
+        }
     }
 
     fn handle_cmdline_chord(
@@ -524,31 +619,49 @@ impl ModeVimPlugin {
     }
 
     fn run_search(
-        &self,
+        &mut self,
         direction: SearchDirection,
         count: usize,
         ctx: &mut PluginContext<'_>,
     ) {
-        let Some(query) = &self.last_search else {
-            ctx.set_status_message(Some("No previous search pattern".to_owned()));
-            return;
-        };
         let Some(snap) = ActiveSnapshot::capture(ctx) else {
             return;
         };
-        let Some(pos) = find_next_match(
-            &snap.rope,
+        self.run_search_from(snap.selection.head, direction, count, &snap, ctx);
+    }
+
+    fn run_search_from(
+        &mut self,
+        from_byte: usize,
+        direction: SearchDirection,
+        count: usize,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let Some(query) = self.last_search.clone() else {
+            ctx.set_status_message(Some("No previous search pattern".to_owned()));
+            return;
+        };
+        let regex = match Regex::compile_with_smartcase(
             &query.pattern,
-            snap.selection.head,
-            direction,
-            count,
-        )
+            self.options.ignorecase,
+            self.options.smartcase,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                ctx.set_status_message(Some(format!("Invalid pattern '{}': {err}", query.pattern)));
+                return;
+            }
+        };
+
+        let Some(m) = find_next_regex_match(&snap.rope, &regex, from_byte, direction, count)
         else {
             ctx.set_status_message(Some(format!("Pattern not found: {}", query.pattern)));
             return;
         };
 
-        let target = clamp_normal_cursor(&snap.rope, pos);
+        self.hlsearch_active = true;
+        let target = clamp_normal_cursor(&snap.rope, m.start);
         let line = snap.rope.byte_to_line(target);
         let col = char_col_on_line(&snap.rope, line, target);
         let vp = ensure_cursor_visible(&snap.rope, snap.viewport, target);
@@ -577,7 +690,102 @@ impl ModeVimPlugin {
                 goal_column: Some(col),
             },
         };
-        self.queue_cursor_tx(snap.buf_id, snap.view_id, new_sel, vp, ctx);
+        let dec_ops = ctx
+            .workspace()
+            .buffer(snap.buf_id)
+            .map(|buf| {
+                sync_search_decoration_ops(
+                    buf,
+                    &regex,
+                    self.options.hlsearch,
+                    &mut self.next_search_dec_id,
+                )
+            })
+            .unwrap_or_default();
+
+        let mut builder = Transaction::builder(snap.buf_id)
+            .target_view(snap.view_id)
+            .origin(self.origin())
+            .record_undo(false)
+            .set_selections(SelectionSet::single(new_sel));
+        if let Some(vp) = vp {
+            builder = builder.viewport(vp);
+        }
+        for op in dec_ops {
+            builder = builder.decoration_op(op);
+        }
+        ctx.queue_transaction(builder.build());
+    }
+
+    fn search_word_under_cursor(
+        &mut self,
+        direction: SearchDirection,
+        count: usize,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let head = clamp_normal_cursor(&snap.rope, snap.selection.head);
+        let Some((word, word_start, _)) = word_under_or_after_cursor(&snap.rope, head) else {
+            ctx.set_status_message(Some("E348: No string under cursor".to_owned()));
+            return;
+        };
+        self.last_search = Some(SearchQuery {
+            pattern: format!(r"\<{word}\>"),
+            direction,
+        });
+        let from_byte = if head >= word_start { word_start } else { head };
+        self.run_search_from(from_byte, direction, count, snap, ctx);
+    }
+
+    fn clear_search_highlights(&self, ctx: &mut PluginContext<'_>) {
+        let Some(buf) = ctx.active_buffer() else {
+            return;
+        };
+        let ops = clear_search_decoration_ops(buf);
+        if !ops.is_empty() {
+            self.queue_decoration_tx(buf.id(), ops, ctx);
+        }
+    }
+
+    fn queue_decoration_tx(
+        &self,
+        buf_id: BufferId,
+        ops: Vec<DecorationOp>,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let mut builder = Transaction::builder(buf_id)
+            .origin(self.origin())
+            .record_undo(false);
+        for op in ops {
+            builder = builder.decoration_op(op);
+        }
+        ctx.queue_transaction(builder.build());
+    }
+
+    fn refresh_active_search_highlights(&mut self, ctx: &mut PluginContext<'_>) {
+        let Some(query) = &self.last_search else {
+            return;
+        };
+        let Ok(regex) = Regex::compile_with_smartcase(
+            &query.pattern,
+            self.options.ignorecase,
+            self.options.smartcase,
+        ) else {
+            return;
+        };
+        let Some(buf) = ctx.active_buffer() else {
+            return;
+        };
+        let buf_id = buf.id();
+        let ops = sync_search_decoration_ops(
+            buf,
+            &regex,
+            self.options.hlsearch && self.hlsearch_active,
+            &mut self.next_search_dec_id,
+        );
+        if !ops.is_empty() {
+            self.queue_decoration_tx(buf_id, ops, ctx);
+        }
     }
 
     fn execute_ex_command(&mut self, cmd: &ExCommand, ctx: &mut PluginContext<'_>) {
@@ -632,15 +840,7 @@ impl ModeVimPlugin {
             }
             ExCommand::SetSpell(state) => {
                 self.spell.set_spell(*state, self.origin(), ctx);
-            }
-            ExCommand::SetShiftwidth(sw) => {
-                self.indent.shiftwidth = *sw;
-            }
-            ExCommand::SetTabstop(ts) => {
-                self.indent.tabstop = *ts;
-            }
-            ExCommand::SetExpandtab(et) => {
-                self.indent.expandtab = *et;
+                self.options.spell = self.spell.is_enabled();
             }
             ExCommand::QuickfixOpen => self.quickfix.open_list(false, ctx),
             ExCommand::QuickfixClose => self.quickfix.close_list(false, ctx),
@@ -692,9 +892,499 @@ impl ModeVimPlugin {
             ExCommand::DiffGet => self.diff.apply_hunk(true, self.origin(), ctx),
             ExCommand::DiffPut => self.diff.apply_hunk(false, self.origin(), ctx),
             ExCommand::DiffUpdate => self.diff.refresh_diff(self.origin(), ctx),
+            ExCommand::SetOptions(ops) => {
+                let prev_wrap = self.options.wrap;
+                let prev_hls = self.options.hlsearch;
+                let prev_spell = self.options.spell;
+                match self.options.apply_set_ops(ops) {
+                    Ok(msg) => {
+                        if self.options.wrap != prev_wrap {
+                            self.set_soft_wrap(Some(self.options.wrap), ctx);
+                        }
+                        if self.options.hlsearch != prev_hls {
+                            if self.options.hlsearch {
+                                self.refresh_active_search_highlights(ctx);
+                            } else {
+                                self.clear_search_highlights(ctx);
+                            }
+                        }
+                        if self.options.spell != prev_spell {
+                            self.spell.set_spell(Some(self.options.spell), self.origin(), ctx);
+                            self.options.spell = self.spell.is_enabled();
+                        }
+                        ctx.set_status_message(Some(msg));
+                    }
+                    Err(err) => ctx.set_status_message(Some(err)),
+                }
+            }
+            ExCommand::NoHlSearch => {
+                self.hlsearch_active = false;
+                self.clear_search_highlights(ctx);
+            }
+            ExCommand::GotoLine(range) => self.exec_goto_line(range, ctx),
+            ExCommand::Substitute {
+                range,
+                pattern,
+                replacement,
+                flags,
+            } => self.exec_substitute(range.as_ref(), pattern, replacement, *flags, ctx),
+            ExCommand::RepeatSubstitute { range } => {
+                if let Some(prev) = self.last_substitute.clone() {
+                    self.exec_substitute(
+                        range.as_ref(),
+                        &prev.pattern,
+                        &prev.replacement,
+                        prev.flags,
+                        ctx,
+                    );
+                } else {
+                    ctx.set_status_message(Some("E33: No previous substitute regular expression".to_owned()));
+                }
+            }
+            ExCommand::Global {
+                range,
+                invert,
+                pattern,
+                command,
+            } => self.exec_global(range.as_ref(), *invert, pattern, command, ctx),
+            ExCommand::Normal { range, keys, .. } => {
+                self.exec_normal(range.as_ref(), keys, ctx);
+            }
+            ExCommand::Exec { range, command } => {
+                self.start_exec_command(range.as_ref(), command, ctx);
+            }
+            ExCommand::DeleteLines { range, register } => {
+                self.exec_delete_lines(range.as_ref(), *register, ctx);
+            }
+            ExCommand::YankLines { range, register } => {
+                self.exec_yank_lines(range.as_ref(), *register, ctx);
+            }
+            ExCommand::ParseError(err) => {
+                ctx.set_status_message(Some(err.clone()));
+            }
             ExCommand::Unknown(raw) => {
                 ctx.set_status_message(Some(format!("E492: Not an editor command: {raw}")));
             }
+        }
+    }
+
+    fn resolve_range_for_snap(
+        &self,
+        range: Option<&ExRange>,
+        default_whole_file: bool,
+        snap: &ActiveSnapshot,
+    ) -> Result<(usize, usize), String> {
+        let cur_line = snap.rope.byte_to_line(clamp_normal_cursor(&snap.rope, snap.selection.head));
+        let visual_lines = self.visual_marks.get(&snap.buf_id).map(|&(s, e)| {
+            let l1 = snap.rope.byte_to_line(s.min(snap.rope.len_bytes()));
+            let l2 = snap.rope.byte_to_line(e.min(snap.rope.len_bytes()));
+            (l1.min(l2), l1.max(l2))
+        });
+        let empty_marks = BTreeMap::new();
+        let buf_marks = self.marks.get(&snap.buf_id).unwrap_or(&empty_marks);
+        let last_pat = self.last_search.as_ref().map(|q| q.pattern.as_str());
+
+        if let Some(r) = range {
+            resolve_ex_range(
+                r,
+                &snap.rope,
+                cur_line,
+                visual_lines,
+                buf_marks,
+                last_pat,
+                self.options.ignorecase,
+                self.options.smartcase,
+            )
+        } else if default_whole_file {
+            let last = effective_line_count(&snap.rope).saturating_sub(1);
+            Ok((0, last))
+        } else {
+            let safe_cur = cur_line.min(effective_line_count(&snap.rope).saturating_sub(1));
+            Ok((safe_cur, safe_cur))
+        }
+    }
+
+    fn exec_goto_line(&self, range: &ExRange, ctx: &mut PluginContext<'_>) {
+        let Some(snap) = ActiveSnapshot::capture(ctx) else {
+            return;
+        };
+        let (_, end_line) = match self.resolve_range_for_snap(Some(range), false, &snap) {
+            Ok(bounds) => bounds,
+            Err(err) => {
+                ctx.set_status_message(Some(err));
+                return;
+            }
+        };
+        let cursor = line_jump_cursor(&snap.rope, end_line);
+        let vp = ensure_cursor_visible(&snap.rope, snap.viewport, cursor);
+        self.queue_cursor_tx(snap.buf_id, snap.view_id, Selection::cursor(cursor), vp, ctx);
+    }
+
+    fn exec_delete_lines(
+        &mut self,
+        range: Option<&ExRange>,
+        reg: Option<char>,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let Some(snap) = ActiveSnapshot::capture(ctx) else {
+            return;
+        };
+        let (lo, hi) = match self.resolve_range_for_snap(range, false, &snap) {
+            Ok(bounds) => bounds,
+            Err(err) => {
+                ctx.set_status_message(Some(err));
+                return;
+            }
+        };
+        self.apply_line_range_operator(Operator::Delete, lo, hi, reg, 1, &snap, ctx);
+    }
+
+    fn exec_yank_lines(
+        &mut self,
+        range: Option<&ExRange>,
+        reg: Option<char>,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let Some(snap) = ActiveSnapshot::capture(ctx) else {
+            return;
+        };
+        let (lo, hi) = match self.resolve_range_for_snap(range, false, &snap) {
+            Ok(bounds) => bounds,
+            Err(err) => {
+                ctx.set_status_message(Some(err));
+                return;
+            }
+        };
+        self.apply_line_range_operator(Operator::Yank, lo, hi, reg, 1, &snap, ctx);
+    }
+
+    fn exec_substitute(
+        &mut self,
+        range: Option<&ExRange>,
+        pattern: &str,
+        replacement: &str,
+        flags: SubstituteFlags,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let Some(snap) = ActiveSnapshot::capture(ctx) else {
+            return;
+        };
+        let (lo, hi) = match self.resolve_range_for_snap(range, false, &snap) {
+            Ok(bounds) => bounds,
+            Err(err) => {
+                ctx.set_status_message(Some(err));
+                return;
+            }
+        };
+        let effective_pat = if pattern.is_empty() {
+            match &self.last_search {
+                Some(q) => q.pattern.clone(),
+                None => {
+                    ctx.set_status_message(Some("E35: No previous regular expression".to_owned()));
+                    return;
+                }
+            }
+        } else {
+            pattern.to_owned()
+        };
+
+        let (ic, scs) = match flags.ignore_case {
+            Some(true) => (true, false),
+            Some(false) => (false, false),
+            None => (self.options.ignorecase, self.options.smartcase),
+        };
+        let regex = match Regex::compile_with_smartcase(&effective_pat, ic, scs) {
+            Ok(r) => r,
+            Err(err) => {
+                ctx.set_status_message(Some(format!("Invalid pattern '{effective_pat}': {err}")));
+                return;
+            }
+        };
+
+        self.last_substitute = Some(LastSubstitute {
+            pattern: effective_pat.clone(),
+            replacement: replacement.to_owned(),
+            flags,
+        });
+        if !pattern.is_empty() {
+            self.last_search = Some(SearchQuery {
+                pattern: effective_pat.clone(),
+                direction: SearchDirection::Forward,
+            });
+        }
+
+        let lines: Vec<usize> = (lo..=hi).collect();
+        let outcome = compute_substitute(&snap.rope, &lines, &regex, replacement, flags);
+        if outcome.num_subs == 0 {
+            ctx.set_status_message(Some(format!("E486: Pattern not found: {effective_pat}")));
+            return;
+        }
+        if flags.count_only {
+            ctx.set_status_message(Some(format!(
+                "{} matches on {} lines",
+                outcome.num_subs, outcome.num_lines
+            )));
+            return;
+        }
+
+        let cursor_pos = post_commit_line_cursor(&snap.rope, &outcome.changes, hi);
+        let tx = build_atomic_edit_tx(
+            snap.buf_id,
+            snap.view_id,
+            self.origin(),
+            outcome.changes,
+            cursor_pos,
+        );
+        ctx.queue_transaction(tx);
+        ctx.set_status_message(Some(format!(
+            "{} substitution(s) on {} line(s)",
+            outcome.num_subs, outcome.num_lines
+        )));
+    }
+
+    fn exec_global(
+        &mut self,
+        range: Option<&ExRange>,
+        invert: bool,
+        pattern: &str,
+        command: &str,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let Some(snap) = ActiveSnapshot::capture(ctx) else {
+            return;
+        };
+        let (lo, hi) = match self.resolve_range_for_snap(range, true, &snap) {
+            Ok(bounds) => bounds,
+            Err(err) => {
+                ctx.set_status_message(Some(err));
+                return;
+            }
+        };
+        let effective_pat = if pattern.is_empty() {
+            match &self.last_search {
+                Some(q) => q.pattern.clone(),
+                None => {
+                    ctx.set_status_message(Some("E35: No previous regular expression".to_owned()));
+                    return;
+                }
+            }
+        } else {
+            pattern.to_owned()
+        };
+
+        let regex = match Regex::compile_with_smartcase(
+            &effective_pat,
+            self.options.ignorecase,
+            self.options.smartcase,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                ctx.set_status_message(Some(format!("Invalid pattern '{effective_pat}': {err}")));
+                return;
+            }
+        };
+
+        let matched = matching_lines_in_range(&snap.rope, lo, hi, &regex, invert);
+        if matched.is_empty() {
+            ctx.set_status_message(Some(format!("Pattern not found: {effective_pat}")));
+            return;
+        }
+
+        let sub_cmd = ExCommand::parse(command);
+        match sub_cmd {
+            ExCommand::DeleteLines { register, .. } => {
+                let del = compute_delete_lines(&snap.rope, &matched);
+                self.registers
+                    .set_delete(register, del.yanked, RegisterKind::Linewise);
+                if !del.changes.is_empty() {
+                    let tx = build_atomic_edit_tx(
+                        snap.buf_id,
+                        snap.view_id,
+                        self.origin(),
+                        del.changes,
+                        del.cursor_hint,
+                    );
+                    ctx.queue_transaction(tx);
+                }
+            }
+            ExCommand::YankLines { register, .. } => {
+                let yanked = collect_yank_lines(&snap.rope, &matched);
+                self.registers
+                    .set_yank(register, yanked, RegisterKind::Linewise);
+                ctx.set_status_message(Some(format!("Yanked {} line(s)", matched.len())));
+            }
+            ExCommand::Substitute {
+                pattern: sp,
+                replacement,
+                flags,
+                ..
+            } => {
+                let sp_eff = if sp.is_empty() {
+                    effective_pat
+                } else {
+                    sp
+                };
+                let (ic, scs) = match flags.ignore_case {
+                    Some(true) => (true, false),
+                    Some(false) => (false, false),
+                    None => (self.options.ignorecase, self.options.smartcase),
+                };
+                let sub_re = match Regex::compile_with_smartcase(&sp_eff, ic, scs) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        ctx.set_status_message(Some(format!("Invalid pattern '{sp_eff}': {err}")));
+                        return;
+                    }
+                };
+                let out = compute_substitute(&snap.rope, &matched, &sub_re, &replacement, flags);
+                if !out.changes.is_empty() {
+                    let last_l = matched.last().copied().unwrap_or(lo);
+                    let cursor = post_commit_line_cursor(&snap.rope, &out.changes, last_l);
+                    let tx = build_atomic_edit_tx(
+                        snap.buf_id,
+                        snap.view_id,
+                        self.origin(),
+                        out.changes,
+                        cursor,
+                    );
+                    ctx.queue_transaction(tx);
+                }
+            }
+            ExCommand::Normal { keys, .. } => {
+                let out = execute_normal_on_lines(
+                    &snap.rope,
+                    &matched,
+                    &keys,
+                    &self.options,
+                    &self.registers,
+                );
+                if let Some(change) = out.change {
+                    let tx = build_atomic_edit_tx(
+                        snap.buf_id,
+                        snap.view_id,
+                        self.origin(),
+                        vec![change],
+                        out.cursor,
+                    );
+                    ctx.queue_transaction(tx);
+                }
+            }
+            _ => {
+                ctx.set_status_message(Some(format!("{} line(s) matched", matched.len())));
+            }
+        }
+    }
+
+    fn exec_normal(&self, range: Option<&ExRange>, keys: &str, ctx: &mut PluginContext<'_>) {
+        let Some(snap) = ActiveSnapshot::capture(ctx) else {
+            return;
+        };
+        let (lo, hi) = match self.resolve_range_for_snap(range, false, &snap) {
+            Ok(bounds) => bounds,
+            Err(err) => {
+                ctx.set_status_message(Some(err));
+                return;
+            }
+        };
+        let lines: Vec<usize> = (lo..=hi).collect();
+        let out = execute_normal_on_lines(
+            &snap.rope,
+            &lines,
+            keys,
+            &self.options,
+            &self.registers,
+        );
+        if let Some(change) = out.change {
+            let tx = build_atomic_edit_tx(
+                snap.buf_id,
+                snap.view_id,
+                self.origin(),
+                vec![change],
+                out.cursor,
+            );
+            ctx.queue_transaction(tx);
+        } else {
+            self.queue_cursor_tx(
+                snap.buf_id,
+                snap.view_id,
+                Selection::cursor(out.cursor),
+                None,
+                ctx,
+            );
+        }
+    }
+
+    fn start_exec_command(
+        &mut self,
+        range: Option<&ExRange>,
+        command: &str,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let cwd = self.workspace_root.clone().filter(Uri::is_file);
+        if let Some(r) = range {
+            let Some(snap) = ActiveSnapshot::capture(ctx) else {
+                return;
+            };
+            let (lo, hi) = match self.resolve_range_for_snap(Some(r), false, &snap) {
+                Ok(bounds) => bounds,
+                Err(err) => {
+                    ctx.set_status_message(Some(err));
+                    return;
+                }
+            };
+            let span_start = line_bounds(&snap.rope, lo).0;
+            let (_, hi_content_end, hi_full_end) = line_bounds(&snap.rope, hi);
+            let span_end = hi_full_end;
+            let had_trailing_nl = hi_full_end > hi_content_end;
+            let input = snap
+                .rope
+                .get_byte_slice(span_start..span_end)
+                .map_or_else(String::new, |s| s.to_string());
+            if input.contains('\0') {
+                ctx.set_status_message(Some("Cannot filter range containing NUL bytes".to_owned()));
+                return;
+            }
+            let Some(base_rev) = ctx
+                .workspace()
+                .buffer(snap.buf_id)
+                .map(Buffer::revision)
+            else {
+                return;
+            };
+            let shell_cmd = build_filter_shell_cmd(&input, command);
+            let request_id = ctx.send_system_request(SystemRequest::Exec {
+                command: "sh".to_owned(),
+                args: vec!["-c".to_owned(), shell_cmd],
+                cwd,
+            });
+            self.pending_execs.push(PendingExec {
+                request_id,
+                filter_range: Some(FilterRange {
+                    buf_id: snap.buf_id,
+                    view_id: snap.view_id,
+                    base_rev,
+                    orig_start: span_start,
+                    orig_end: span_end,
+                    start_byte: span_start,
+                    end_byte: span_end,
+                    had_trailing_nl,
+                    stale: false,
+                }),
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        } else {
+            let request_id = ctx.send_system_request(SystemRequest::Exec {
+                command: "sh".to_owned(),
+                args: vec!["-c".to_owned(), command.to_owned()],
+                cwd,
+            });
+            self.pending_execs.push(PendingExec {
+                request_id,
+                filter_range: None,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
         }
     }
 
@@ -977,16 +1667,22 @@ impl ModeVimPlugin {
                             );
                         } else {
                             let pos = clamp_insert_cursor(rope, sel.head);
+                            let inserted = if self.options.expandtab {
+                                " ".repeat(self.options.tabstop)
+                            } else {
+                                "\t".to_owned()
+                            };
                             if let Some(session) = &mut self.repeat.active_session {
-                                session.push_insert_char('\t');
+                                session.push_insert_str(&inserted);
                             }
+                            let next_pos = pos.saturating_add(inserted.len());
                             self.queue_edit_tx(
                                 snap.buf_id,
                                 snap.view_id,
                                 pos,
                                 pos,
-                                "\t".to_owned(),
-                                Selection::cursor(pos.saturating_add(1)),
+                                inserted,
+                                Selection::cursor(next_pos),
                                 None,
                                 ctx,
                             );
@@ -1272,6 +1968,7 @@ impl ModeVimPlugin {
                 self.mode,
                 VimMode::Visual | VimMode::VisualLine | VimMode::VisualBlock
             ) {
+                self.record_visual_marks(snap.buf_id, snap.selection);
                 let head = clamp_normal_cursor(&snap.rope, snap.selection.head);
                 self.transition_mode(VimMode::Normal, ctx);
                 self.queue_cursor_tx(
@@ -1327,6 +2024,12 @@ impl ModeVimPlugin {
 
         if c == '"' {
             self.pending.prefix = Some(PendingPrefix::Register);
+            self.sync_pending_spec(ctx);
+            return PluginDispatch::Pending;
+        }
+
+        if c == 'm' && !matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+            self.pending.prefix = Some(PendingPrefix::Mark);
             self.sync_pending_spec(ctx);
             return PluginDispatch::Pending;
         }
@@ -1530,6 +2233,14 @@ impl ModeVimPlugin {
                     self.clear_pending(ctx);
                     PluginDispatch::Handled
                 }
+            }
+            PendingPrefix::Mark => {
+                self.clear_pending(ctx);
+                if c.is_ascii_alphabetic() {
+                    let pos = clamp_normal_cursor(&snap.rope, snap.selection.head);
+                    self.marks.entry(snap.buf_id).or_default().insert(c, pos);
+                }
+                PluginDispatch::Handled
             }
             PendingPrefix::G => {
                 if matches!(c, 't' | 'T')
@@ -1740,12 +2451,13 @@ impl ModeVimPlugin {
         PluginDispatch::Handled
     }
 
-    fn set_soft_wrap(&self, target_wrap: Option<bool>, ctx: &mut PluginContext<'_>) {
+    fn set_soft_wrap(&mut self, target_wrap: Option<bool>, ctx: &mut PluginContext<'_>) {
         let Some(view) = ctx.active_view() else {
             return;
         };
         let mut vp = view.viewport;
         let next = target_wrap.unwrap_or(!vp.soft_wrap);
+        self.options.wrap = next;
         if vp.soft_wrap != next {
             vp.soft_wrap = next;
             if next {
@@ -2065,6 +2777,14 @@ impl ModeVimPlugin {
                 self.open_cmdline_overlay(self.search_direction.prompt(), "Search", ctx);
                 PluginDispatch::Handled
             }
+            '*' => {
+                self.search_word_under_cursor(SearchDirection::Forward, count, snap, ctx);
+                PluginDispatch::Handled
+            }
+            '#' => {
+                self.search_word_under_cursor(SearchDirection::Backward, count, snap, ctx);
+                PluginDispatch::Handled
+            }
             'n' => {
                 if let Some(dir) = self.last_search.as_ref().map(|q| q.direction) {
                     self.run_search(dir, count, ctx);
@@ -2113,6 +2833,7 @@ impl ModeVimPlugin {
         match c {
             'v' => {
                 if self.mode == VimMode::Visual {
+                    self.record_visual_marks(snap.buf_id, sel);
                     let target = clamp_normal_cursor(rope, sel.head);
                     self.transition_mode(VimMode::Normal, ctx);
                     self.queue_cursor_tx(
@@ -2131,6 +2852,7 @@ impl ModeVimPlugin {
             }
             'V' => {
                 if self.mode == VimMode::VisualLine {
+                    self.record_visual_marks(snap.buf_id, sel);
                     let target = clamp_normal_cursor(rope, sel.head);
                     self.transition_mode(VimMode::Normal, ctx);
                     self.queue_cursor_tx(
@@ -2145,6 +2867,13 @@ impl ModeVimPlugin {
                 } else {
                     self.transition_mode(VimMode::VisualLine, ctx);
                 }
+                PluginDispatch::Handled
+            }
+            ':' => {
+                self.record_visual_marks(snap.buf_id, sel);
+                self.cmdline_input = "'<,'>".to_owned();
+                self.transition_mode(VimMode::Command, ctx);
+                self.open_cmdline_overlay(":", "Command", ctx);
                 PluginDispatch::Handled
             }
             _ if self.mode == VimMode::VisualBlock => {
@@ -2226,6 +2955,14 @@ impl ModeVimPlugin {
                 self.pre_search_mode = self.mode;
                 self.transition_mode(VimMode::Search, ctx);
                 self.open_cmdline_overlay(self.search_direction.prompt(), "Search", ctx);
+                PluginDispatch::Handled
+            }
+            '*' => {
+                self.search_word_under_cursor(SearchDirection::Forward, count, snap, ctx);
+                PluginDispatch::Handled
+            }
+            '#' => {
+                self.search_word_under_cursor(SearchDirection::Backward, count, snap, ctx);
                 PluginDispatch::Handled
             }
             'n' => {
@@ -2645,7 +3382,7 @@ impl ModeVimPlugin {
                     end_line,
                     action,
                     indent_levels,
-                    self.indent,
+                    self.options.indent_config(),
                 );
                 self.transition_mode(VimMode::Normal, ctx);
                 self.queue_planned_edit(snap, plan, ctx);
@@ -2743,6 +3480,7 @@ impl ModeVimPlugin {
     ) {
         let rope = &snap.rope;
         let sel = snap.selection;
+        self.record_visual_marks(snap.buf_id, sel);
         let is_linewise =
             self.mode == VimMode::VisualLine || force_linewise || op.indent_action().is_some();
 
@@ -4026,7 +4764,8 @@ impl Plugin for ModeVimPlugin {
             .and_then(serde_json::Value::as_str)
             .and_then(|raw| Uri::parse(raw).or_else(|_| Uri::file(raw)).ok());
         self.spell.apply_settings(settings, self.origin(), ctx);
-        self.indent = IndentConfig::from_settings(settings);
+        self.options.apply_settings_json(settings);
+        self.options.spell = self.spell.is_enabled();
     }
 
     fn handle_intent(
@@ -4090,6 +4829,32 @@ impl Plugin for ModeVimPlugin {
                 .on_transaction_text_changed(receipt.buffer_id, self.origin(), ctx);
             self.spell
                 .refresh_buffer_id(receipt.buffer_id, self.origin(), ctx);
+            if let Some(buf_marks) = self.marks.get_mut(&receipt.buffer_id) {
+                for pos in buf_marks.values_mut() {
+                    *pos = receipt.delta.map_byte(*pos, MappingBias::Left);
+                }
+            }
+            if let Some((lo, hi)) = self.visual_marks.get_mut(&receipt.buffer_id) {
+                *lo = receipt.delta.map_byte(*lo, MappingBias::Left);
+                *hi = receipt.delta.map_byte(*hi, MappingBias::Left);
+            }
+            for exec in &mut self.pending_execs {
+                if let Some(fr) = &mut exec.filter_range
+                    && fr.buf_id == receipt.buffer_id
+                {
+                    let overlaps = receipt.delta.spans.iter().any(|s| {
+                        s.old_end_byte > fr.start_byte && s.old_start_byte < fr.end_byte
+                    });
+                    if overlaps {
+                        fr.stale = true;
+                    }
+                    fr.start_byte = receipt.delta.map_byte(fr.start_byte, MappingBias::Left);
+                    fr.end_byte = receipt.delta.map_byte(fr.end_byte, MappingBias::Right);
+                }
+            }
+            if self.options.hlsearch && self.hlsearch_active {
+                self.refresh_active_search_highlights(ctx);
+            }
         }
         if self.mode != VimMode::Normal || !receipt.text_changed {
             return;
@@ -4204,6 +4969,105 @@ impl Plugin for ModeVimPlugin {
                     conflict.message
                 )));
             }
+            SystemResponse::ExecOutput { stdout, stderr } => {
+                if let Some(exec) = self
+                    .pending_execs
+                    .iter_mut()
+                    .find(|e| id.is_some_and(|rid| &e.request_id == rid))
+                {
+                    exec.stdout.push_str(stdout);
+                    exec.stderr.push_str(stderr);
+                }
+            }
+            SystemResponse::ExecDone { exit_code } => {
+                let Some(idx) = self
+                    .pending_execs
+                    .iter()
+                    .position(|e| id.is_some_and(|rid| &e.request_id == rid))
+                else {
+                    return;
+                };
+                let pending = self.pending_execs.remove(idx);
+                if let Some(fr) = pending.filter_range {
+                    if *exit_code == Some(0) {
+                        let Some(buf) = ctx.workspace().buffer(fr.buf_id) else {
+                            ctx.set_status_message(Some("Filter aborted: buffer closed".to_owned()));
+                            return;
+                        };
+                        if fr.stale {
+                            ctx.set_status_message(Some(
+                                "Filter aborted: buffer modified in range while command ran"
+                                    .to_owned(),
+                            ));
+                            return;
+                        }
+                        let (mapped_start, mapped_end) = if buf.revision() == fr.base_rev {
+                            (fr.start_byte, fr.end_byte)
+                        } else if let Ok(mapped) = buf.map_range_from_revision(
+                            fr.base_rev,
+                            fr.orig_start,
+                            fr.orig_end,
+                            MappingBias::Left,
+                            MappingBias::Right,
+                        ) {
+                            mapped
+                        } else {
+                            ctx.set_status_message(Some(
+                                "Filter aborted: buffer revision changed too far to map range"
+                                    .to_owned(),
+                            ));
+                            return;
+                        };
+                        let rope = buf.rope();
+                        let safe_start = clamp_byte_to_char_boundary(rope, mapped_start);
+                        let safe_end = clamp_byte_to_char_boundary(rope, mapped_end).max(safe_start);
+                        let mut replacement = pending.stdout;
+                        if !fr.had_trailing_nl {
+                            if let Some(stripped) = replacement.strip_suffix('\n') {
+                                replacement = stripped.to_owned();
+                            }
+                        } else if !replacement.is_empty() && !replacement.ends_with('\n') {
+                            replacement.push('\n');
+                        }
+                        let cursor = clamp_normal_cursor(rope, safe_start);
+                        let tx = Transaction::builder(fr.buf_id)
+                            .target_view(fr.view_id)
+                            .origin(self.origin())
+                            .replace(safe_start, safe_end, replacement)
+                            .set_selections(SelectionSet::single(Selection::cursor(cursor)))
+                            .build();
+                        ctx.queue_transaction(tx);
+                        ctx.set_status_message(Some("Filtered lines".to_owned()));
+                    } else {
+                        let err_detail = pending.stderr.trim();
+                        let msg = if err_detail.is_empty() {
+                            format!(
+                                "Command failed (exit {})",
+                                exit_code.map_or_else(|| "?".to_owned(), |c| c.to_string())
+                            )
+                        } else {
+                            format!(
+                                "Command failed (exit {}): {err_detail}",
+                                exit_code.map_or_else(|| "?".to_owned(), |c| c.to_string())
+                            )
+                        };
+                        ctx.set_status_message(Some(msg));
+                    }
+                } else {
+                    let out = pending.stdout.trim();
+                    let err = pending.stderr.trim();
+                    let msg = match (out.is_empty(), err.is_empty()) {
+                        (false, true) => out.to_owned(),
+                        (true, false) => err.to_owned(),
+                        (false, false) => format!("{out}\n{err}"),
+                        (true, true) => format!(
+                            "Command exited ({})",
+                            exit_code.map_or_else(|| "?".to_owned(), |c| c.to_string())
+                        ),
+                    };
+                    ctx.set_status_message(Some(msg));
+                }
+            }
             SystemResponse::Error(err) => {
                 let mut matched = false;
                 if let Some(rid) = id {
@@ -4221,6 +5085,14 @@ impl Plugin for ModeVimPlugin {
                         .position(|w| &w.request_id == rid)
                     {
                         self.pending_writes.remove(idx);
+                        matched = true;
+                    }
+                    if let Some(idx) = self
+                        .pending_execs
+                        .iter()
+                        .position(|e| &e.request_id == rid)
+                    {
+                        self.pending_execs.remove(idx);
                         matched = true;
                     }
                 }
@@ -4506,4 +5378,63 @@ fn clamp_post_delete_normal(rope: &Rope, del_start: usize, del_end: usize) -> us
     } else {
         prev_char_byte(rope, start)
     }
+}
+
+fn clear_search_decoration_ops(buf: &Buffer) -> Vec<DecorationOp> {
+    let has_search_dec = buf
+        .decorations()
+        .iter()
+        .any(|d| d.namespace == SEARCH_DECORATION_NS);
+    if has_search_dec {
+        vec![DecorationOp::ClearNamespace(
+            SEARCH_DECORATION_NS.to_owned(),
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+fn sync_search_decoration_ops(
+    buf: &Buffer,
+    regex: &Regex,
+    enabled: bool,
+    next_dec_id: &mut u64,
+) -> Vec<DecorationOp> {
+    if !enabled {
+        return clear_search_decoration_ops(buf);
+    }
+
+    let desired = find_all_regex_matches(buf.rope(), regex, MAX_SEARCH_HIGHLIGHTS);
+    let existing: Vec<(usize, usize)> = buf
+        .decorations()
+        .iter()
+        .filter(|d| d.namespace == SEARCH_DECORATION_NS && d.kind == DecorationKind::Search)
+        .map(|d| (d.start_byte, d.end_byte))
+        .collect();
+    if existing == desired {
+        return Vec::new();
+    }
+
+    let mut ops = Vec::with_capacity(desired.len().saturating_add(1));
+    if !existing.is_empty() {
+        ops.push(DecorationOp::ClearNamespace(
+            SEARCH_DECORATION_NS.to_owned(),
+        ));
+    }
+    for (start_byte, end_byte) in desired {
+        let id = DecorationId(*next_dec_id);
+        *next_dec_id = next_dec_id.saturating_add(1);
+        ops.push(DecorationOp::Add(Decoration {
+            id,
+            namespace: SEARCH_DECORATION_NS.to_owned(),
+            kind: DecorationKind::Search,
+            start_byte,
+            end_byte,
+            start_bias: MappingBias::Left,
+            end_bias: MappingBias::Right,
+            label: None,
+            style_token: None,
+        }));
+    }
+    ops
 }
