@@ -64,4 +64,10 @@ npm run typecheck
 npm run build
 npx playwright test
 
+cd "$ROOT_DIR"
+if [[ -x "$ROOT_DIR/.agents/skills/deploy-gigahector/scripts/test-deploy.sh" ]]; then
+  echo "=== 4. Running deploy script mock tests ==="
+  "$ROOT_DIR/.agents/skills/deploy-gigahector/scripts/test-deploy.sh"
+fi
+
 echo "=== All test seams passed ==="
