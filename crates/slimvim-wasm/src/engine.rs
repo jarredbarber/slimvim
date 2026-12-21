@@ -1,12 +1,19 @@
+use serde::Serialize;
+use slimvim_core::wal::{
+    WalError, WalRecord, WalReplayReport, WalSnapshot, WalTxEntry, WalTxKind, encode_wal_frame,
+    replay_wal_bytes as core_replay_wal_bytes,
+};
 use slimvim_core::{
-    Buffer, CoreError, DeleteDirection, EditIntent, EditOrigin, KeyCode, Selection, SelectionSet,
-    TextIntent, Transaction, Workspace, clamp_byte_to_char_boundary,
+    Buffer, BufferId, BufferRevision, CoreError, DeleteDirection, EditIntent, EditOrigin, KeyCode,
+    Selection, SelectionSet, TextIntent, Transaction, TransactionReceipt, ViewId, Workspace,
+    clamp_byte_to_char_boundary,
 };
 use slimvim_protocol::{BaseRevision, ThemeTokens, Uri, UriError};
 use slimvim_render::RenderError;
 use slimvim_render::atlas::GlyphAtlas;
 use slimvim_render::frame::{GLYPH_STRIDE_FLOATS, QUAD_STRIDE_FLOATS, RenderFrame};
 use slimvim_render::primitives::PRIMITIVE_STRIDE_FLOATS;
+use std::collections::VecDeque;
 use thiserror::Error;
 
 #[cfg(feature = "syntax")]
@@ -19,11 +26,24 @@ pub enum EngineError {
     #[error(transparent)]
     Core(#[from] CoreError),
     #[error(transparent)]
+    Wal(#[from] WalError),
+    #[error(transparent)]
     Uri(#[from] UriError),
     #[error("invalid JSON payload: {0}")]
     Json(#[from] serde_json::Error),
     #[error("no active buffer or view")]
     NoActiveDocument,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WalOpMeta {
+    pub kind: &'static str,
+    pub uri: String,
+}
+
+struct PendingWalOp {
+    meta: WalOpMeta,
+    frame_bytes: Vec<u8>,
 }
 
 /// Pure-Rust synchronous editor engine combining `Workspace`, `GlyphAtlas`, and `RenderFrame`.
@@ -34,6 +54,10 @@ pub struct EditorEngine {
     theme: ThemeTokens,
     width_px: u32,
     height_px: u32,
+    read_only: bool,
+    next_wal_seq: u64,
+    pending_wal_ops: VecDeque<PendingWalOp>,
+    last_wal_frame: Vec<u8>,
 }
 
 impl EditorEngine {
@@ -52,6 +76,10 @@ impl EditorEngine {
             theme: ThemeTokens::default(),
             width_px: 800,
             height_px: 600,
+            read_only: false,
+            next_wal_seq: 1,
+            pending_wal_ops: VecDeque::new(),
+            last_wal_frame: Vec::new(),
         };
         engine.rebuild_frame();
         Ok(engine)
@@ -98,6 +126,83 @@ impl EditorEngine {
         Ok(())
     }
 
+    pub fn reload_document(
+        &mut self,
+        uri_str: &str,
+        text: &str,
+        base_revision: Option<BaseRevision>,
+        language_id: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let uri = Uri::parse(uri_str)?;
+        self.workspace.replace_or_open_buffer(
+            uri.clone(),
+            text,
+            base_revision,
+            BufferRevision(0),
+            language_id,
+        )?;
+        self.pending_wal_ops.push_back(PendingWalOp {
+            meta: WalOpMeta {
+                kind: "clear",
+                uri: uri.as_str().to_owned(),
+            },
+            frame_bytes: Vec::new(),
+        });
+        self.sync_active_viewport_dimensions();
+        self.rebuild_frame();
+        Ok(())
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn has_open_buffer(&self, uri_str: &str) -> Result<bool, EngineError> {
+        let uri = Uri::parse(uri_str)?;
+        Ok(self.workspace.buffer_id_for_uri(&uri).is_some())
+    }
+
+    pub fn is_buffer_dirty(&self, uri_str: &str) -> Result<bool, EngineError> {
+        let uri = Uri::parse(uri_str)?;
+        Ok(self
+            .workspace
+            .buffer_id_for_uri(&uri)
+            .and_then(|id| self.workspace.buffer(id))
+            .is_some_and(Buffer::is_dirty))
+    }
+
+    #[must_use]
+    pub fn pending_wal_op_count(&self) -> usize {
+        self.pending_wal_ops.len()
+    }
+
+    pub fn pop_wal_op(&mut self) -> Option<WalOpMeta> {
+        let op = self.pending_wal_ops.pop_front()?;
+        self.last_wal_frame = op.frame_bytes;
+        Some(op.meta)
+    }
+
+    pub fn take_wal_frame_bytes(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.last_wal_frame)
+    }
+
+    pub fn replay_wal_bytes(&mut self, bytes: &[u8]) -> Result<WalReplayReport, EngineError> {
+        let report = core_replay_wal_bytes(&mut self.workspace, bytes)?;
+        self.next_wal_seq = self
+            .next_wal_seq
+            .max((report.applied_tx_count as u64).saturating_add(1));
+        self.pending_wal_ops.clear();
+        self.last_wal_frame.clear();
+        self.sync_active_viewport_dimensions();
+        self.rebuild_frame();
+        Ok(report)
+    }
+
     pub fn set_theme_json(&mut self, theme_json: &str) -> Result<(), EngineError> {
         self.theme = serde_json::from_str(theme_json)?;
         self.rebuild_frame();
@@ -110,6 +215,10 @@ impl EditorEngine {
     }
 
     pub fn apply_edit_intent(&mut self, intent: EditIntent) -> Result<bool, EngineError> {
+        if self.read_only && intent_mutates_buffer(&intent) {
+            return Ok(false);
+        }
+
         let Some(view_id) = self.workspace.active_view_id() else {
             return Ok(false);
         };
@@ -118,19 +227,21 @@ impl EditorEngine {
         };
         let buffer_id = view.buffer_id;
 
-        let changed = match intent {
-            EditIntent::Text(text_intent) => self.apply_text_intent(buffer_id, view_id, text_intent)?,
+        let pre_state = self.capture_pre_wal_state(buffer_id, view_id);
+
+        let tx_outcome = match intent {
+            EditIntent::Text(text_intent) => {
+                self.apply_text_intent(buffer_id, view_id, text_intent)?
+            }
             EditIntent::KeyChord(chord) => match chord.key {
                 KeyCode::Char('z' | 'Z') if chord.modifiers.ctrl || chord.modifiers.meta => {
                     if chord.modifiers.shift {
-                        self.workspace.redo(view_id)?.is_some()
+                        self.apply_redo_with_wal(view_id)?
                     } else {
-                        self.workspace.undo(view_id)?.is_some()
+                        self.apply_undo_with_wal(view_id)?
                     }
                 }
-                KeyCode::Char('y') if chord.modifiers.ctrl => {
-                    self.workspace.redo(view_id)?.is_some()
-                }
+                KeyCode::Char('y') if chord.modifiers.ctrl => self.apply_redo_with_wal(view_id)?,
                 KeyCode::Char(ch) if !chord.modifiers.ctrl && !chord.modifiers.meta => {
                     let mut buf = [0u8; 4];
                     let s = ch.encode_utf8(&mut buf);
@@ -180,16 +291,17 @@ impl EditorEngine {
                 KeyCode::End => self.move_cursor(buffer_id, view_id, CursorMove::End)?,
                 KeyCode::PageUp => self.move_cursor(buffer_id, view_id, CursorMove::PageUp)?,
                 KeyCode::PageDown => self.move_cursor(buffer_id, view_id, CursorMove::PageDown)?,
-                _ => false,
+                _ => IntentOutcome::no_change(),
             },
-            EditIntent::Command { .. } => false,
+            EditIntent::Command { .. } => IntentOutcome::no_change(),
         };
 
-        if changed {
+        if tx_outcome.changed {
             self.ensure_cursor_visible(view_id);
+            self.record_post_wal_state(buffer_id, pre_state, tx_outcome.wal_tx)?;
             self.rebuild_frame();
         }
-        Ok(changed)
+        Ok(tx_outcome.changed)
     }
 
     pub fn mark_saved(&mut self, base_revision: Option<BaseRevision>) -> Result<(), EngineError> {
@@ -198,6 +310,10 @@ impl EditorEngine {
         };
         let buffer_id = view.buffer_id;
         let view_id = view.id;
+        let uri_str = self
+            .workspace
+            .buffer(buffer_id)
+            .map(|b| b.uri().as_str().to_owned());
         let tx = Transaction::builder(buffer_id)
             .target_view(view_id)
             .origin(EditOrigin::System)
@@ -206,6 +322,12 @@ impl EditorEngine {
             .base_revision(base_revision)
             .build();
         self.workspace.apply_transaction(tx)?;
+        if let Some(uri) = uri_str {
+            self.pending_wal_ops.push_back(PendingWalOp {
+                meta: WalOpMeta { kind: "clear", uri },
+                frame_bytes: Vec::new(),
+            });
+        }
         self.rebuild_frame();
         Ok(())
     }
@@ -405,15 +527,15 @@ impl EditorEngine {
 
     fn apply_text_intent(
         &mut self,
-        buffer_id: slimvim_core::BufferId,
-        view_id: slimvim_core::ViewId,
+        buffer_id: BufferId,
+        view_id: ViewId,
         text_intent: TextIntent,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<IntentOutcome, EngineError> {
         let Some(buf) = self.workspace.buffer(buffer_id) else {
-            return Ok(false);
+            return Ok(IntentOutcome::no_change());
         };
         let Some(view) = self.workspace.view(view_id) else {
-            return Ok(false);
+            return Ok(IntentOutcome::no_change());
         };
         let primary = view.selections().primary();
 
@@ -427,8 +549,7 @@ impl EditorEngine {
                     .replace(start, end, text)
                     .set_selections(SelectionSet::single(Selection::cursor(next_cursor)))
                     .build();
-                self.workspace.apply_transaction(tx)?;
-                Ok(true)
+                self.commit_tx_with_wal(tx)
             }
             TextIntent::Delete { range, direction } => {
                 let (start, end) = if let Some(r) = range {
@@ -446,7 +567,7 @@ impl EditorEngine {
                         DeleteDirection::Backward => {
                             let ch_idx = rope.byte_to_char(head);
                             if ch_idx == 0 {
-                                return Ok(false);
+                                return Ok(IntentOutcome::no_change());
                             }
                             let prev_byte = rope.char_to_byte(ch_idx - 1);
                             (prev_byte, head)
@@ -454,24 +575,23 @@ impl EditorEngine {
                         DeleteDirection::Forward => {
                             let ch_idx = rope.byte_to_char(head);
                             if ch_idx >= rope.len_chars() {
-                                return Ok(false);
+                                return Ok(IntentOutcome::no_change());
                             }
                             let next_byte = rope.char_to_byte(ch_idx + 1);
                             (head, next_byte)
                         }
-                        DeleteDirection::Range => return Ok(false),
+                        DeleteDirection::Range => return Ok(IntentOutcome::no_change()),
                     }
                 };
                 if start >= end {
-                    return Ok(false);
+                    return Ok(IntentOutcome::no_change());
                 }
                 let tx = Transaction::builder(buffer_id)
                     .target_view(view_id)
                     .replace(start, end, "")
                     .set_selections(SelectionSet::single(Selection::cursor(start)))
                     .build();
-                self.workspace.apply_transaction(tx)?;
-                Ok(true)
+                self.commit_tx_with_wal(tx)
             }
             TextIntent::ReplaceRange {
                 start_byte,
@@ -491,8 +611,7 @@ impl EditorEngine {
                     .replace(s, e, text)
                     .set_selections(SelectionSet::single(Selection::cursor(next_cursor)))
                     .build();
-                self.workspace.apply_transaction(tx)?;
-                Ok(true)
+                self.commit_tx_with_wal(tx)
             }
             TextIntent::ReplaceRangeUtf16 {
                 start_utf16,
@@ -507,8 +626,7 @@ impl EditorEngine {
                     .replace(s, e, text)
                     .set_selections(SelectionSet::single(Selection::cursor(next_cursor)))
                     .build();
-                self.workspace.apply_transaction(tx)?;
-                Ok(true)
+                self.commit_tx_with_wal(tx)
             }
             TextIntent::SetSelections {
                 selections,
@@ -520,25 +638,52 @@ impl EditorEngine {
                     .record_undo(false)
                     .set_selections(sel_set)
                     .build();
-                self.workspace.apply_transaction(tx)?;
-                Ok(true)
+                self.commit_tx_with_wal(tx)
             }
-            TextIntent::Undo => Ok(self.workspace.undo(view_id)?.is_some()),
-            TextIntent::Redo => Ok(self.workspace.redo(view_id)?.is_some()),
+            TextIntent::Undo => self.apply_undo_with_wal(view_id),
+            TextIntent::Redo => self.apply_redo_with_wal(view_id),
         }
+    }
+
+    fn commit_tx_with_wal(&mut self, tx: Transaction) -> Result<IntentOutcome, EngineError> {
+        let wal_kind = WalTxKind::Apply {
+            origin: tx.origin.clone(),
+            changes: tx.changes.clone(),
+            selection_update: tx.selection_update.clone(),
+            viewport_update: tx.viewport_update,
+            record_undo: tx.record_undo,
+            mark_dirty: tx.mark_dirty,
+            base_revision_update: tx.base_revision_update.clone(),
+        };
+        let receipt = self.workspace.apply_transaction(tx)?;
+        Ok(IntentOutcome::changed(receipt, wal_kind))
+    }
+
+    fn apply_undo_with_wal(&mut self, view_id: ViewId) -> Result<IntentOutcome, EngineError> {
+        let Some(receipt) = self.workspace.undo(view_id)? else {
+            return Ok(IntentOutcome::no_change());
+        };
+        Ok(IntentOutcome::changed(receipt, WalTxKind::Undo))
+    }
+
+    fn apply_redo_with_wal(&mut self, view_id: ViewId) -> Result<IntentOutcome, EngineError> {
+        let Some(receipt) = self.workspace.redo(view_id)? else {
+            return Ok(IntentOutcome::no_change());
+        };
+        Ok(IntentOutcome::changed(receipt, WalTxKind::Redo))
     }
 
     fn move_cursor(
         &mut self,
-        buffer_id: slimvim_core::BufferId,
-        view_id: slimvim_core::ViewId,
+        buffer_id: BufferId,
+        view_id: ViewId,
         movement: CursorMove,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<IntentOutcome, EngineError> {
         let Some(buf) = self.workspace.buffer(buffer_id) else {
-            return Ok(false);
+            return Ok(IntentOutcome::no_change());
         };
         let Some(view) = self.workspace.view(view_id) else {
-            return Ok(false);
+            return Ok(IntentOutcome::no_change());
         };
         let rope = buf.rope();
         let head = clamp_byte_to_char_boundary(rope, view.selections().primary().head);
@@ -600,7 +745,7 @@ impl EditorEngine {
         };
 
         if next_byte == head {
-            return Ok(false);
+            return Ok(IntentOutcome::no_change());
         }
 
         let tx = Transaction::builder(buffer_id)
@@ -608,8 +753,81 @@ impl EditorEngine {
             .record_undo(false)
             .set_selections(SelectionSet::single(Selection::cursor(next_byte)))
             .build();
-        self.workspace.apply_transaction(tx)?;
-        Ok(true)
+        self.commit_tx_with_wal(tx)
+    }
+
+    fn capture_pre_wal_state(&self, buffer_id: BufferId, view_id: ViewId) -> Option<PreWalState> {
+        let buf = self.workspace.buffer(buffer_id)?;
+        let view = self.workspace.view(view_id)?;
+        let snapshot = if buf.is_dirty() {
+            None
+        } else {
+            Some(WalSnapshot {
+                uri: buf.uri().clone(),
+                base_revision: buf.base_revision().cloned(),
+                language_id: buf.syntax().map(|s| s.language().id().to_owned()),
+                base_text: buf.text(),
+                base_buffer_revision: buf.revision(),
+                selections: view.selections().clone(),
+                viewport: view.viewport,
+            })
+        };
+        Some(PreWalState {
+            was_dirty: buf.is_dirty(),
+            snapshot,
+        })
+    }
+
+    fn record_post_wal_state(
+        &mut self,
+        buffer_id: BufferId,
+        pre: Option<PreWalState>,
+        wal_tx: Option<CapturedWalTx>,
+    ) -> Result<(), EngineError> {
+        let Some(buf) = self.workspace.buffer(buffer_id) else {
+            return Ok(());
+        };
+        if !buf.is_dirty() {
+            return Ok(());
+        }
+        let uri = buf.uri().clone();
+        let uri_str = uri.as_str().to_owned();
+
+        if let Some(pre_state) = pre
+            && !pre_state.was_dirty
+            && let Some(snap) = pre_state.snapshot
+        {
+            let frame_bytes = encode_wal_frame(&WalRecord::Snapshot(snap))?;
+            self.pending_wal_ops.push_back(PendingWalOp {
+                meta: WalOpMeta {
+                    kind: "snapshot",
+                    uri: uri_str.clone(),
+                },
+                frame_bytes,
+            });
+        }
+
+        if let Some(tx) = wal_tx {
+            let seq = self.next_wal_seq;
+            self.next_wal_seq = self.next_wal_seq.saturating_add(1);
+            let entry = WalTxEntry {
+                uri,
+                seq,
+                from_rev: tx.from_rev,
+                to_rev: tx.to_rev,
+                kind: tx.kind,
+            };
+            let frame_bytes = encode_wal_frame(&WalRecord::Tx(entry))?;
+            self.pending_wal_ops.push_back(PendingWalOp {
+                meta: WalOpMeta {
+                    kind: "tx",
+                    uri: uri_str,
+                },
+                frame_bytes,
+            });
+        }
+
+        Ok(())
     }
 
     fn sync_active_viewport_dimensions(&mut self) {
@@ -653,6 +871,64 @@ impl EditorEngine {
         if let Some(view_mut) = self.workspace.view_mut(view_id) {
             view_mut.viewport.scroll_line = scroll_line;
         }
+    }
+}
+
+struct PreWalState {
+    was_dirty: bool,
+    snapshot: Option<WalSnapshot>,
+}
+
+struct CapturedWalTx {
+    from_rev: BufferRevision,
+    to_rev: BufferRevision,
+    kind: WalTxKind,
+}
+
+struct IntentOutcome {
+    changed: bool,
+    wal_tx: Option<CapturedWalTx>,
+}
+
+impl IntentOutcome {
+    const fn no_change() -> Self {
+        Self {
+            changed: false,
+            wal_tx: None,
+        }
+    }
+
+    fn changed(receipt: TransactionReceipt, kind: WalTxKind) -> Self {
+        Self {
+            changed: true,
+            wal_tx: Some(CapturedWalTx {
+                from_rev: receipt.from_rev,
+                to_rev: receipt.to_rev,
+                kind,
+            }),
+        }
+    }
+}
+
+const fn intent_mutates_buffer(intent: &EditIntent) -> bool {
+    match intent {
+        EditIntent::Text(
+            TextIntent::Insert { .. }
+            | TextIntent::Delete { .. }
+            | TextIntent::ReplaceRange { .. }
+            | TextIntent::ReplaceRangeUtf16 { .. }
+            | TextIntent::CompositionCommit { .. }
+            | TextIntent::Undo
+            | TextIntent::Redo,
+        ) => true,
+        EditIntent::Text(TextIntent::SetSelections { .. }) | EditIntent::Command { .. } => false,
+        EditIntent::KeyChord(chord) => match chord.key {
+            KeyCode::Char('z' | 'Z') if chord.modifiers.ctrl || chord.modifiers.meta => true,
+            KeyCode::Char('y') if chord.modifiers.ctrl => true,
+            KeyCode::Char(_) if !chord.modifiers.ctrl && !chord.modifiers.meta => true,
+            KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Delete => true,
+            _ => false,
+        },
     }
 }
 

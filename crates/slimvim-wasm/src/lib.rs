@@ -52,16 +52,69 @@ impl SlimVimEditor {
         base_revision_json: Option<String>,
         language_id: Option<String>,
     ) -> Result<(), JsValue> {
-        let base_rev: Option<BaseRevision> = match base_revision_json {
-            Some(raw) if !raw.is_empty() => Some(
-                serde_json::from_str(&raw)
-                    .map_err(|err| JsValue::from_str(&format!("invalid base_revision: {err}")))?,
-            ),
-            _ => None,
-        };
+        let base_rev = parse_optional_base_revision(base_revision_json)?;
         self.inner
             .open_document(uri, text, base_rev, language_id.as_deref())
             .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn reload_document(
+        &mut self,
+        uri: &str,
+        text: &str,
+        base_revision_json: Option<String>,
+        language_id: Option<String>,
+    ) -> Result<(), JsValue> {
+        let base_rev = parse_optional_base_revision(base_revision_json)?;
+        self.inner
+            .reload_document(uri, text, base_rev, language_id.as_deref())
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.inner.set_read_only(read_only);
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+
+    pub fn has_open_buffer(&self, uri: &str) -> Result<bool, JsValue> {
+        self.inner
+            .has_open_buffer(uri)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn is_buffer_dirty(&self, uri: &str) -> Result<bool, JsValue> {
+        self.inner
+            .is_buffer_dirty(uri)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn pending_wal_op_count(&self) -> usize {
+        self.inner.pending_wal_op_count()
+    }
+
+    pub fn pop_wal_op_json(&mut self) -> Result<Option<String>, JsValue> {
+        let Some(meta) = self.inner.pop_wal_op() else {
+            return Ok(None);
+        };
+        let json = serde_json::to_string(&meta)
+            .map_err(|err| JsValue::from_str(&format!("wal op encode error: {err}")))?;
+        Ok(Some(json))
+    }
+
+    pub fn take_wal_frame_bytes(&mut self) -> Vec<u8> {
+        self.inner.take_wal_frame_bytes()
+    }
+
+    pub fn replay_wal_bytes(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
+        let report = self
+            .inner
+            .replay_wal_bytes(bytes)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        serde_json::to_string(&report)
+            .map_err(|err| JsValue::from_str(&format!("wal replay report error: {err}")))
     }
 
     pub fn set_theme_json(&mut self, theme_json: &str) -> Result<(), JsValue> {
@@ -77,13 +130,7 @@ impl SlimVimEditor {
     }
 
     pub fn mark_saved(&mut self, base_revision_json: Option<String>) -> Result<(), JsValue> {
-        let base_rev: Option<BaseRevision> = match base_revision_json {
-            Some(raw) if !raw.is_empty() => Some(
-                serde_json::from_str(&raw)
-                    .map_err(|err| JsValue::from_str(&format!("invalid base_revision: {err}")))?,
-            ),
-            _ => None,
-        };
+        let base_rev = parse_optional_base_revision(base_revision_json)?;
         self.inner
             .mark_saved(base_rev)
             .map_err(|err| JsValue::from_str(&err.to_string()))
@@ -249,6 +296,19 @@ impl SlimVimEditor {
         self.inner
             .base_revision()
             .and_then(|rev| serde_json::to_string(&rev).ok())
+    }
+}
+
+fn parse_optional_base_revision(
+    base_revision_json: Option<String>,
+) -> Result<Option<BaseRevision>, JsValue> {
+    match base_revision_json {
+        Some(raw) if !raw.is_empty() => {
+            let rev = serde_json::from_str(&raw)
+                .map_err(|err| JsValue::from_str(&format!("invalid base_revision: {err}")))?;
+            Ok(Some(rev))
+        }
+        _ => Ok(None),
     }
 }
 

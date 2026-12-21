@@ -2,6 +2,14 @@ import initWasm, { SlimVimEditor } from './wasm-pkg/slimvim_wasm';
 import { encodeKeyboardEventToIntent } from './input/keyEncode';
 import { SystemClient, type BaseRevision } from './net/systemClient';
 import { normalizeDpr, WebGL2View } from './renderer/webgl2';
+import { SessionLockManager } from './wal/sessionLock';
+import { WalClient } from './wal/walClient';
+import type {
+  WalBackendKind,
+  WalBackendPreference,
+  WalOpMeta,
+  WalReplayReport,
+} from './wal/walTypes';
 
 const DEFAULT_FONT_SIZE_CSS = 14;
 const DEFAULT_LINE_HEIGHT = 1.25;
@@ -18,6 +26,9 @@ export interface SlimVimDebugHandle {
   isConnected: () => boolean;
   activeUri: () => string | null;
   isDirty: () => boolean;
+  isReadOnly: () => boolean;
+  walBackend: () => WalBackendKind;
+  baseRevisionJson: () => string | null;
   activeText: () => string;
   cols: () => number;
   rows: () => number;
@@ -32,6 +43,9 @@ export interface SlimVimDebugHandle {
   cursorCol: () => number | null;
   fontUrlsFetched: () => string[];
   save: () => Promise<boolean>;
+  flushWal: () => Promise<void>;
+  takeOver: () => Promise<boolean>;
+  discardRecovery: () => Promise<void>;
   triggerMemoryGrow: (pages: number) => { prevBytes: number; nextBytes: number };
   forceRender: () => void;
 }
@@ -77,16 +91,36 @@ function inferLanguageId(uri: string): string | null {
   return null;
 }
 
+function parseBackendPreference(raw: string | null): WalBackendPreference {
+  if (raw === 'opfs' || raw === 'indexeddb') {
+    return raw;
+  }
+  return 'auto';
+}
+
 async function bootstrap(): Promise<void> {
   const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
   const fileUriEl = document.getElementById('file-uri');
   const dirtyBadgeEl = document.getElementById('dirty-badge');
+  const readonlyBadgeEl = document.getElementById('readonly-badge');
   const wsStatusEl = document.getElementById('ws-status');
   const saveBtn = document.getElementById('save-btn') as HTMLButtonElement | null;
+  const readonlyBannerEl = document.getElementById('readonly-banner');
+  const takeoverBtn = document.getElementById('takeover-btn') as HTMLButtonElement | null;
+  const recoveryBannerEl = document.getElementById('recovery-banner');
+  const recoveryBannerTextEl = document.getElementById('recovery-banner-text');
+  const discardWalBtn = document.getElementById('discard-wal-btn') as HTMLButtonElement | null;
+  const dismissRecoveryBtn = document.getElementById('dismiss-recovery-btn') as HTMLButtonElement | null;
 
   if (!canvas) {
     throw new Error('Missing #editor-canvas');
   }
+
+  const params = new URLSearchParams(window.location.search);
+  const requestedFile = params.get('file');
+  const offline = params.get('offline') === '1';
+  const sessionId = params.get('session') ?? 'default';
+  const preferredBackend = parseBackendPreference(params.get('walBackend'));
 
   const fetchedFontUrls: string[] = [];
   const [wasmOut, primaryFont, fallbackFont] = await Promise.all([
@@ -114,15 +148,22 @@ async function bootstrap(): Promise<void> {
   );
 
   const view = new WebGL2View(canvas, wasmOut.memory);
+  const walClient = new WalClient();
   let rafScheduled = false;
+  let recoveryActive = false;
+  let resolvedTargetUri: string | null = requestedFile ? toFileUri(requestedFile) : null;
 
   const updateToolbar = (): void => {
     const uri = editor.active_uri() ?? 'mem://scratch';
     const dirty = editor.is_dirty();
+    const readOnly = editor.is_read_only();
     if (fileUriEl) fileUriEl.textContent = uri;
     if (dirtyBadgeEl) dirtyBadgeEl.hidden = !dirty;
+    if (readonlyBadgeEl) readonlyBadgeEl.hidden = !readOnly;
+    if (readonlyBannerEl) readonlyBannerEl.hidden = !readOnly;
+    if (recoveryBannerEl) recoveryBannerEl.hidden = !recoveryActive;
     if (saveBtn) {
-      const canSave = uri.startsWith('file://') && client.isConnected() && dirty;
+      const canSave = !readOnly && uri.startsWith('file://') && client.isConnected() && dirty;
       saveBtn.disabled = !canSave;
     }
   };
@@ -144,6 +185,40 @@ async function bootstrap(): Promise<void> {
     renderNow();
   };
 
+  const drainWalOps = (awaitWrites: boolean): Promise<void> => {
+    const ops: Array<Promise<void>> = [];
+    while (true) {
+      const metaJson = editor.pop_wal_op_json();
+      if (!metaJson) break;
+      const meta = JSON.parse(metaJson) as WalOpMeta;
+      if (meta.kind === 'snapshot') {
+        const frame = editor.take_wal_frame_bytes();
+        ops.push(walClient.writeSnapshot(meta.uri, frame));
+      } else if (meta.kind === 'tx') {
+        const frame = editor.take_wal_frame_bytes();
+        ops.push(walClient.appendTx(meta.uri, frame));
+      } else if (meta.kind === 'clear') {
+        ops.push(walClient.clearBuffer(meta.uri));
+      }
+    }
+    if (!awaitWrites || ops.length === 0) {
+      return Promise.resolve();
+    }
+    return Promise.all(ops).then(() => walClient.flush());
+  };
+
+  const showRecoveryBanner = (report: WalReplayReport): void => {
+    if (report.restored_uris.length === 0) {
+      recoveryActive = false;
+      return;
+    }
+    recoveryActive = true;
+    if (recoveryBannerTextEl) {
+      const target = report.active_uri ?? report.restored_uris[0];
+      recoveryBannerTextEl.textContent = `Recovered unsaved edits from local WAL (${target}).`;
+    }
+  };
+
   const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = `${wsProto}//${window.location.host}/ws`;
   const client = new SystemClient({
@@ -158,7 +233,103 @@ async function bootstrap(): Promise<void> {
     },
   });
 
+  const sessionLock = new SessionLockManager(sessionId, {
+    onOwnershipChange: (isOwner) => {
+      editor.set_read_only(!isOwner);
+      updateToolbar();
+      scheduleRender();
+    },
+    onBeforeRelease: async () => {
+      await drainWalOps(true);
+      await walClient.flush();
+      await walClient.setReadOnly(true);
+    },
+    onSyncWalRequest: async () => {
+      await drainWalOps(true);
+      await walClient.flush();
+      const bytes = await walClient.loadSession();
+      return bytes.byteLength > 0 ? bytes : null;
+    },
+  });
+
+  const resolveDefaultTargetUri = async (): Promise<string | null> => {
+    if (resolvedTargetUri) return resolvedTargetUri;
+    if (!client.isConnected()) return null;
+    const healthResp = await fetch('/health');
+    if (!healthResp.ok) return null;
+    const health = (await healthResp.json()) as HealthPayload;
+    const rootUri = toFileUri(health.workspace_root);
+    const listed = await client.list(rootUri, false);
+    const firstFile = listed.entries.find((e) => !e.is_dir);
+    if (firstFile) {
+      resolvedTargetUri = firstFile.uri;
+      return resolvedTargetUri;
+    }
+    return null;
+  };
+
+  const performTakeOver = async (): Promise<boolean> => {
+    if (takeoverBtn) takeoverBtn.disabled = true;
+    try {
+      const acquired = await sessionLock.takeOver();
+      if (!acquired) {
+        return false;
+      }
+
+      await walClient.setReadOnly(false);
+      const walBytes = await walClient.loadSession();
+      if (walBytes.byteLength > 0) {
+        const report = JSON.parse(editor.replay_wal_bytes(walBytes)) as WalReplayReport;
+        showRecoveryBanner(report);
+      } else {
+        const uri = editor.active_uri() ?? resolvedTargetUri;
+        if (uri && uri.startsWith('file://') && client.isConnected()) {
+          const doc = await client.read(uri);
+          const lang = inferLanguageId(doc.uri) ?? undefined;
+          editor.reload_document(
+            doc.uri,
+            doc.content,
+            JSON.stringify(doc.base_revision),
+            lang,
+          );
+          await drainWalOps(true);
+        }
+        recoveryActive = false;
+      }
+
+      editor.set_read_only(false);
+      syncLayout();
+      canvas.focus();
+      return true;
+    } finally {
+      if (takeoverBtn) takeoverBtn.disabled = false;
+    }
+  };
+
+  const discardRecovery = async (): Promise<void> => {
+    if (editor.is_read_only()) return;
+    const uri = editor.active_uri();
+    if (!uri) return;
+
+    await walClient.clearBuffer(uri);
+    await walClient.flush();
+
+    if (uri.startsWith('file://') && client.isConnected()) {
+      const doc = await client.read(uri);
+      const lang = inferLanguageId(doc.uri) ?? undefined;
+      editor.reload_document(doc.uri, doc.content, JSON.stringify(doc.base_revision), lang);
+    } else {
+      editor.reload_document(uri, '', undefined, inferLanguageId(uri) ?? undefined);
+    }
+    await drainWalOps(true);
+    recoveryActive = false;
+    syncLayout();
+  };
+
   const saveActiveDocument = async (): Promise<boolean> => {
+    if (editor.is_read_only()) {
+      return false;
+    }
     const uri = editor.active_uri();
     if (!uri || !uri.startsWith('file://') || !client.isConnected()) {
       return false;
@@ -168,6 +339,8 @@ async function bootstrap(): Promise<void> {
     const outcome = await client.writeCas(uri, expectedBase, editor.active_text());
     if (outcome.ok) {
       editor.mark_saved(JSON.stringify(outcome.result.base_revision));
+      await drainWalOps(true);
+      recoveryActive = false;
       scheduleRender();
       return true;
     }
@@ -178,12 +351,37 @@ async function bootstrap(): Promise<void> {
     return false;
   };
 
+  // Acquire navigator.locks single-owner lock before touching WAL
+  const isOwner = await sessionLock.acquireInitial();
+  editor.set_read_only(!isOwner);
+  await walClient.init(sessionId, !isOwner, preferredBackend);
+
+  // Initial scratch buffer so canvas is immediately usable
+  editor.open_document('mem://scratch', '', undefined, undefined);
+
+  // Restore WAL before connecting to daemon
+  let initialWalBytes = await walClient.loadSession();
+  if (initialWalBytes.byteLength === 0 && !isOwner) {
+    const synced = await sessionLock.requestWalSnapshotFromOwner();
+    if (synced && synced.byteLength > 0) {
+      initialWalBytes = synced;
+    }
+  }
+  if (initialWalBytes.byteLength > 0) {
+    const report = JSON.parse(editor.replay_wal_bytes(initialWalBytes)) as WalReplayReport;
+    showRecoveryBanner(report);
+  }
+  syncLayout();
+
   // Expose synchronous inspection & test hooks before async WS connect
   window.__slimvim = {
     isReady: () => true,
     isConnected: () => client.isConnected(),
     activeUri: () => editor.active_uri() ?? null,
     isDirty: () => editor.is_dirty(),
+    isReadOnly: () => editor.is_read_only(),
+    walBackend: () => walClient.getBackendKind(),
+    baseRevisionJson: () => editor.base_revision_json() ?? null,
     activeText: () => editor.active_text(),
     cols: () => editor.cols(),
     rows: () => editor.rows(),
@@ -198,6 +396,12 @@ async function bootstrap(): Promise<void> {
     cursorCol: () => editor.cursor_col() ?? null,
     fontUrlsFetched: () => [...fetchedFontUrls],
     save: saveActiveDocument,
+    flushWal: async () => {
+      await drainWalOps(true);
+      await walClient.flush();
+    },
+    takeOver: performTakeOver,
+    discardRecovery,
     triggerMemoryGrow: (pages: number) => {
       const prevBytes = wasmOut.memory.buffer.byteLength;
       wasmOut.memory.grow(pages);
@@ -213,6 +417,16 @@ async function bootstrap(): Promise<void> {
   saveBtn?.addEventListener('click', () => {
     void saveActiveDocument();
   });
+  takeoverBtn?.addEventListener('click', () => {
+    void performTakeOver();
+  });
+  discardWalBtn?.addEventListener('click', () => {
+    void discardRecovery();
+  });
+  dismissRecoveryBtn?.addEventListener('click', () => {
+    recoveryActive = false;
+    updateToolbar();
+  });
 
   canvas.addEventListener('keydown', (ev) => {
     if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === 's') {
@@ -225,6 +439,7 @@ async function bootstrap(): Promise<void> {
     ev.preventDefault();
     const changed = editor.apply_edit_intent(JSON.stringify(intent));
     if (changed) {
+      void drainWalOps(false);
       scheduleRender();
     }
   });
@@ -234,44 +449,28 @@ async function bootstrap(): Promise<void> {
   });
   resizeObserver.observe(canvas);
   window.addEventListener('resize', syncLayout);
-
-  // Initial measure + open scratch buffer before connecting so canvas is immediately usable
-  editor.open_document('mem://scratch', '', undefined, undefined);
-  syncLayout();
-
-  // Connect to slimvim-daemon and open requested or first workspace file
-  const params = new URLSearchParams(window.location.search);
-  const requestedFile = params.get('file');
-  const offline = params.get('offline') === '1';
+  window.addEventListener('beforeunload', () => {
+    void sessionLock.dispose();
+  });
 
   if (!offline) {
     try {
       await client.connect();
-      let targetUri: string | null = requestedFile ? toFileUri(requestedFile) : null;
-
-      if (!targetUri) {
-        const healthResp = await fetch('/health');
-        if (healthResp.ok) {
-          const health = (await healthResp.json()) as HealthPayload;
-          const rootUri = toFileUri(health.workspace_root);
-          const listed = await client.list(rootUri, false);
-          const firstFile = listed.entries.find((e) => !e.is_dir);
-          if (firstFile) {
-            targetUri = firstFile.uri;
-          }
-        }
-      }
-
+      const targetUri = await resolveDefaultTargetUri();
       if (targetUri) {
-        const doc = await client.read(targetUri);
-        const lang = inferLanguageId(doc.uri) ?? undefined;
-        editor.open_document(
-          doc.uri,
-          doc.content,
-          JSON.stringify(doc.base_revision),
-          lang,
-        );
-        syncLayout();
+        const alreadyRestoredDirty =
+          editor.has_open_buffer(targetUri) && editor.is_buffer_dirty(targetUri);
+        if (!alreadyRestoredDirty) {
+          const doc = await client.read(targetUri);
+          const lang = inferLanguageId(doc.uri) ?? undefined;
+          editor.open_document(
+            doc.uri,
+            doc.content,
+            JSON.stringify(doc.base_revision),
+            lang,
+          );
+          syncLayout();
+        }
       }
     } catch (err) {
       if (wsStatusEl) {

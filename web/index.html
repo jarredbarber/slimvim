@@ -78,8 +78,60 @@
         background: rgba(246, 193, 119, 0.16);
         color: var(--accent);
       }
-      .dirty-badge[hidden] {
+      .dirty-badge[hidden],
+      .readonly-badge[hidden],
+      .banner[hidden] {
         display: none;
+      }
+      .readonly-badge {
+        font-size: 11px;
+        font-weight: 600;
+        padding: 2px 6px;
+        border-radius: 4px;
+        background: rgba(243, 139, 168, 0.16);
+        color: var(--danger);
+      }
+      .banner {
+        flex: 0 0 auto;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 6px 12px;
+        font-size: 12px;
+        border-bottom: 1px solid var(--border);
+      }
+      .banner--readonly {
+        background: rgba(243, 139, 168, 0.12);
+        color: var(--text);
+      }
+      .banner--recovery {
+        background: rgba(246, 193, 119, 0.12);
+        color: var(--text);
+      }
+      .banner-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .banner-btn {
+        height: 24px;
+        padding: 0 10px;
+        border-radius: 4px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .banner-btn:hover:not(:disabled) {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .banner-btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
       }
       .ws-status {
         font-size: 12px;
@@ -130,12 +182,26 @@
           <span class="brand">slimvim</span>
           <span id="file-uri" class="file-uri">mem://scratch</span>
           <span id="dirty-badge" class="dirty-badge" hidden>modified</span>
+          <span id="readonly-badge" class="readonly-badge" hidden>read-only</span>
         </div>
         <div class="toolbar-right">
           <span id="ws-status" class="ws-status">connecting</span>
           <button id="save-btn" class="save-btn" type="button" disabled>Save</button>
         </div>
       </header>
+      <div id="readonly-banner" class="banner banner--readonly" role="status" hidden>
+        <span id="readonly-banner-text">Read-only mode: another tab owns this session.</span>
+        <div class="banner-actions">
+          <button id="takeover-btn" class="banner-btn" type="button">Take Over</button>
+        </div>
+      </div>
+      <div id="recovery-banner" class="banner banner--recovery" role="status" hidden>
+        <span id="recovery-banner-text">Recovered unsaved edits from local WAL.</span>
+        <div class="banner-actions">
+          <button id="discard-wal-btn" class="banner-btn" type="button">Discard</button>
+          <button id="dismiss-recovery-btn" class="banner-btn" type="button">Dismiss</button>
+        </div>
+      </div>
       <main class="canvas-wrap">
         <canvas id="editor-canvas" tabindex="0"></canvas>
       </main>

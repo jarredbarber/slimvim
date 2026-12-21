@@ -1,0 +1,528 @@
+import fs from 'node:fs';
+import { test, expect } from '@playwright/test';
+import { createWalBackend, OpfsSyncWalBackend } from '../src/wal/storageBackend';
+import { startDaemon } from './helpers';
+
+function makeTestFrame(record: unknown): Uint8Array {
+  const payload = new TextEncoder().encode(JSON.stringify(record));
+  const out = new Uint8Array(14 + payload.length);
+  out[0] = 0x53; // 'S'
+  out[1] = 0x56; // 'V'
+  out[2] = 0x57; // 'W'
+  out[3] = 0x4c; // 'L'
+  out[4] = 1; // version
+  out[5] = 0; // flags
+  const view = new DataView(out.buffer);
+  view.setUint32(6, payload.length, true);
+
+  let crc = 0xffffffff;
+  for (let i = 0; i < payload.length; i += 1) {
+    crc ^= payload[i];
+    for (let b = 0; b < 8; b += 1) {
+      const mask = -(crc & 1);
+      crc = (crc >>> 1) ^ (0xedb88320 & mask);
+    }
+  }
+  view.setUint32(10, (crc ^ 0xffffffff) >>> 0, true);
+  out.set(payload, 14);
+  return out;
+}
+
+test('OpfsSyncWalBackend appends, compacts on clearBuffer, and releases/reacquires SyncAccessHandle', async () => {
+  let backingBytes = new Uint8Array(0);
+  let handleOpen = false;
+  let flushCount = 0;
+
+  const mockSyncHandle = {
+    getSize: () => backingBytes.byteLength,
+    read: (target: ArrayBufferView, opts?: { at?: number }) => {
+      const at = opts?.at ?? 0;
+      const dst = new Uint8Array(target.buffer, target.byteOffset, target.byteLength);
+      const slice = backingBytes.subarray(at, at + dst.byteLength);
+      dst.set(slice);
+      return slice.byteLength;
+    },
+    write: (src: ArrayBufferView, opts?: { at?: number }) => {
+      const at = opts?.at ?? 0;
+      const srcBytes = new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
+      const needed = Math.max(backingBytes.byteLength, at + srcBytes.byteLength);
+      if (needed > backingBytes.byteLength) {
+        const grown = new Uint8Array(needed);
+        grown.set(backingBytes);
+        backingBytes = grown;
+      }
+      backingBytes.set(srcBytes, at);
+      return srcBytes.byteLength;
+    },
+    truncate: (newSize: number) => {
+      backingBytes = backingBytes.slice(0, newSize);
+    },
+    flush: () => {
+      flushCount += 1;
+    },
+    close: () => {
+      handleOpen = false;
+    },
+  };
+
+  const prevNavigator = globalThis.navigator;
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      storage: {
+        getDirectory: async () => ({
+          getDirectoryHandle: async () => ({
+            getFileHandle: async () => ({
+              getFile: async () => new File([backingBytes], 'test.wal'),
+              createSyncAccessHandle: async () => {
+                if (handleOpen) throw new Error('NoModificationAllowedError');
+                handleOpen = true;
+                return mockSyncHandle;
+              },
+            }),
+          }),
+        }),
+      },
+    },
+  });
+
+  try {
+    const backend = await OpfsSyncWalBackend.open('unit-opfs', false);
+    expect(backend.kind).toBe('opfs');
+    expect(handleOpen).toBe(true);
+
+    const f1 = makeTestFrame({ Snapshot: { uri: 'file:///a.txt' } });
+    const f2 = makeTestFrame({ Tx: { uri: 'file:///a.txt', seq: 1 } });
+    const f3 = makeTestFrame({ Snapshot: { uri: 'file:///b.txt' } });
+
+    await backend.writeSnapshot('file:///a.txt', f1);
+    await backend.appendTx('file:///a.txt', f2);
+    await backend.writeSnapshot('file:///b.txt', f3);
+    await backend.flush();
+    expect(flushCount).toBeGreaterThanOrEqual(1);
+
+    const loadedAll = await backend.loadSessionBytes();
+    expect(loadedAll.byteLength).toBe(f1.byteLength + f2.byteLength + f3.byteLength);
+
+    // Clear buffer a.txt -> compacts down to only b.txt
+    await backend.clearBuffer('file:///a.txt');
+    const afterClearA = await backend.loadSessionBytes();
+    expect(Array.from(afterClearA)).toEqual(Array.from(f3));
+
+    // Demote to read-only closes SyncAccessHandle; promoting re-opens it
+    await backend.setReadOnly(true);
+    expect(handleOpen).toBe(false);
+    await backend.setReadOnly(false);
+    expect(handleOpen).toBe(true);
+
+    await backend.clearBuffer('file:///b.txt');
+    expect((await backend.loadSessionBytes()).byteLength).toBe(0);
+    await backend.close();
+    expect(handleOpen).toBe(false);
+  } finally {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: prevNavigator,
+    });
+  }
+});
+
+test('createWalBackend falls back transparently to IndexedDB when OPFS is unavailable', async () => {
+  const prevNavigator = globalThis.navigator;
+  const prevIndexedDb = globalThis.indexedDB;
+
+  const idbRows: Array<{ id: number; sessionId: string; uri: string; kind: string; frame: Uint8Array }> = [];
+  let nextRowId = 1;
+
+  const makeRequest = <T>(run: () => T): IDBRequest<T> => {
+    const req = {
+      result: undefined as unknown as T,
+      error: null,
+      onsuccess: null as null | (() => void),
+      onerror: null as null | (() => void),
+    };
+    queueMicrotask(() => {
+      req.result = run();
+      req.onsuccess?.();
+    });
+    return req as unknown as IDBRequest<T>;
+  };
+
+  const mockIdb = {
+    open: () => {
+      const req = {
+        result: null as unknown as IDBDatabase,
+        error: null,
+        onupgradeneeded: null as null | (() => void),
+        onsuccess: null as null | (() => void),
+        onerror: null as null | (() => void),
+      };
+      const db = {
+        objectStoreNames: { contains: () => true },
+        transaction: (_storeName: string, _mode: IDBTransactionMode) => {
+          const tx = {
+            error: null,
+            oncomplete: null as null | (() => void),
+            onerror: null as null | (() => void),
+            onabort: null as null | (() => void),
+            objectStore: () => ({
+              add: (row: { sessionId: string; uri: string; kind: string; frame: Uint8Array }) => {
+                idbRows.push({ id: nextRowId++, ...row });
+              },
+              index: (indexName: string) => ({
+                openCursor: (range: { value: [string, string] }) => {
+                  const [sid, uri] = range.value;
+                  const matches = idbRows.filter((r) => r.sessionId === sid && r.uri === uri);
+                  let idx = 0;
+                  const cursorReq = {
+                    result: null as unknown as IDBCursorWithValue | null,
+                    onsuccess: null as null | (() => void),
+                  };
+                  const advance = () => {
+                    queueMicrotask(() => {
+                      if (idx < matches.length) {
+                        const row = matches[idx++];
+                        cursorReq.result = {
+                          delete: () => {
+                            const pos = idbRows.findIndex((r) => r.id === row.id);
+                            if (pos >= 0) idbRows.splice(pos, 1);
+                          },
+                          continue: advance,
+                        } as unknown as IDBCursorWithValue;
+                      } else {
+                        cursorReq.result = null;
+                      }
+                      cursorReq.onsuccess?.();
+                    });
+                  };
+                  advance();
+                  return cursorReq;
+                },
+                getAll: (range: { value: string }) => {
+                  const sid = indexName === 'by_session' ? range.value : '';
+                  return makeRequest(() => idbRows.filter((r) => r.sessionId === sid));
+                },
+              }),
+            }),
+          };
+          setTimeout(() => tx.oncomplete?.(), 5);
+          return tx;
+        },
+        close: () => {},
+      } as unknown as IDBDatabase;
+      req.result = db;
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  } as unknown as IDBFactory;
+
+  const prevKeyRange = globalThis.IDBKeyRange;
+  Object.defineProperty(globalThis, 'IDBKeyRange', {
+    configurable: true,
+    value: { only: (value: unknown) => ({ value }) },
+  });
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { storage: {} },
+  });
+  Object.defineProperty(globalThis, 'indexedDB', {
+    configurable: true,
+    value: mockIdb,
+  });
+
+  try {
+    const backend = await createWalBackend({
+      sessionId: 'fallback-test',
+      readOnly: false,
+      preferredBackend: 'auto',
+    });
+    expect(backend.kind).toBe('indexeddb');
+
+    const snap = makeTestFrame({ Snapshot: { uri: 'file:///idb.txt' } });
+    const tx = makeTestFrame({ Tx: { uri: 'file:///idb.txt', seq: 1 } });
+    await backend.writeSnapshot('file:///idb.txt', snap);
+    await backend.appendTx('file:///idb.txt', tx);
+
+    const bytes = await backend.loadSessionBytes();
+    expect(bytes.byteLength).toBe(snap.byteLength + tx.byteLength);
+
+    await backend.clearBuffer('file:///idb.txt');
+    expect((await backend.loadSessionBytes()).byteLength).toBe(0);
+    await backend.close();
+  } finally {
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNavigator });
+    Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: prevIndexedDb });
+    Object.defineProperty(globalThis, 'IDBKeyRange', { configurable: true, value: prevKeyRange });
+  }
+});
+
+test('OPFS WAL persists unsaved edits across reload and clears on write_cas save', async ({ page }) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  const daemon = await startDaemon({ initialContent: 'hello world\n' });
+  try {
+    const url = `${daemon.url}/?file=${encodeURIComponent(daemon.targetFile)}&session=e2e-opfs`;
+    await page.goto(url);
+
+    await page.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.startsWith('file://'));
+    });
+
+    expect(await page.evaluate(() => window.__slimvim!.walBackend())).toBe('opfs');
+    const initialBaseRev = await page.evaluate(() => window.__slimvim!.baseRevisionJson());
+    expect(initialBaseRev).toBeTruthy();
+
+    // Make unsaved edits without saving, then undo/redo and verify pagehide + reload recovery without manual flushWal()
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.press('End');
+    await page.keyboard.type(' unsaved_opfs', { delay: 5 });
+    await page.keyboard.press('!');
+    await page.waitForFunction(() => window.__slimvim?.activeText().includes('unsaved_opfs!'));
+
+    // Undo "!" (Ctrl+Z) -> should restore " unsaved_opfs" AND keep "!" redoable across reload
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(
+      () => window.__slimvim?.activeText() === 'hello world unsaved_opfs\n',
+    );
+    expect(await page.evaluate(() => window.__slimvim!.isDirty())).toBe(true);
+
+    // Wait briefly for worker message roundtrip, then reload (fires pagehide best-effort flush)
+    await page.waitForTimeout(100);
+    await page.reload();
+
+    await page.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeText().includes('unsaved_opfs'));
+    });
+
+    expect(await page.evaluate(() => window.__slimvim!.activeText())).toBe(
+      'hello world unsaved_opfs\n',
+    );
+    expect(await page.evaluate(() => window.__slimvim!.isDirty())).toBe(true);
+    expect(await page.evaluate(() => window.__slimvim!.baseRevisionJson())).toBe(initialBaseRev);
+    await expect(page.locator('#recovery-banner')).toBeVisible();
+    // Disk still has original clean contents until user saves
+    expect(fs.readFileSync(daemon.targetFile, 'utf8')).toBe('hello world\n');
+
+    // Redo after reload proves UndoTree survived WAL replay
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.press('Control+y');
+    await page.waitForFunction(
+      () => window.__slimvim?.activeText() === 'hello world unsaved_opfs!\n',
+    );
+    // Undo back to "hello world unsaved_opfs\n" before saving
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(
+      () => window.__slimvim?.activeText() === 'hello world unsaved_opfs\n',
+    );
+
+    // Save via Ctrl+S (write_cas) and verify WAL clears
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.press('Control+s');
+    await page.waitForFunction(() => window.__slimvim?.isDirty() === false);
+    await expect(page.locator('#recovery-banner')).toBeHidden();
+
+    await expect
+      .poll(() => fs.readFileSync(daemon.targetFile, 'utf8'), { timeout: 5000 })
+      .toBe('hello world unsaved_opfs\n');
+
+    // Reload after clean save -> loads clean file without replaying stale edits
+    await page.reload();
+    await page.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.startsWith('file://'));
+    });
+    expect(await page.evaluate(() => window.__slimvim!.activeText())).toBe('hello world unsaved_opfs\n');
+    expect(await page.evaluate(() => window.__slimvim!.isDirty())).toBe(false);
+    await expect(page.locator('#recovery-banner')).toBeHidden();
+
+    // Verify Discard recovery clears WAL and restores disk contents
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.type('discard_me', { delay: 5 });
+    await page.waitForFunction(() => window.__slimvim?.activeText().includes('discard_me'));
+    await page.evaluate(() => window.__slimvim!.flushWal());
+    await page.reload();
+    await page.waitForFunction(() => window.__slimvim?.activeText().includes('discard_me'));
+    await expect(page.locator('#recovery-banner')).toBeVisible();
+    await page.locator('#discard-wal-btn').click();
+    await page.waitForFunction(() => window.__slimvim?.isDirty() === false);
+    expect(await page.evaluate(() => window.__slimvim!.activeText())).toBe(
+      'hello world unsaved_opfs\n',
+    );
+    await expect(page.locator('#recovery-banner')).toBeHidden();
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('IndexedDB WAL fallback persists edits across reload and clears on write_cas save', async ({ page }) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  const daemon = await startDaemon({ initialContent: 'idb baseline\n' });
+  try {
+    const url = `${daemon.url}/?file=${encodeURIComponent(daemon.targetFile)}&session=e2e-idb&walBackend=indexeddb`;
+    await page.goto(url);
+
+    await page.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.startsWith('file://'));
+    });
+
+    expect(await page.evaluate(() => window.__slimvim!.walBackend())).toBe('indexeddb');
+    const initialBaseRev = await page.evaluate(() => window.__slimvim!.baseRevisionJson());
+
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.press('End');
+    await page.keyboard.type(' + idb_edit', { delay: 5 });
+    await page.waitForFunction(() => window.__slimvim?.activeText().includes('idb_edit'));
+    await page.evaluate(() => window.__slimvim!.flushWal());
+
+    // Reload and verify recovery from IndexedDB
+    await page.reload();
+    await page.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeText().includes('idb_edit'));
+    });
+
+    expect(await page.evaluate(() => window.__slimvim!.walBackend())).toBe('indexeddb');
+    expect(await page.evaluate(() => window.__slimvim!.isDirty())).toBe(true);
+    expect(await page.evaluate(() => window.__slimvim!.baseRevisionJson())).toBe(initialBaseRev);
+
+    // Save and confirm WAL is cleared on subsequent reload
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.press('Control+s');
+    await page.waitForFunction(() => window.__slimvim?.isDirty() === false);
+
+    await expect
+      .poll(() => fs.readFileSync(daemon.targetFile, 'utf8'), { timeout: 5000 })
+      .toBe('idb baseline + idb_edit\n');
+
+    await page.reload();
+    await page.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.startsWith('file://'));
+    });
+    expect(await page.evaluate(() => window.__slimvim!.isDirty())).toBe(false);
+    expect(await page.evaluate(() => window.__slimvim!.activeText())).toBe('idb baseline + idb_edit\n');
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('two-tab navigator.locks opens Tab 2 read-only and Take Over transfers lock and demotes Tab 1', async ({
+  context,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+
+  const attachListeners = (p: import('@playwright/test').Page) => {
+    p.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    p.on('pageerror', (err) => pageErrors.push(err.message));
+  };
+
+  const daemon = await startDaemon({ initialContent: 'shared doc\n' });
+  const tab1 = await context.newPage();
+  const tab2 = await context.newPage();
+  attachListeners(tab1);
+  attachListeners(tab2);
+
+  try {
+    const url = `${daemon.url}/?file=${encodeURIComponent(daemon.targetFile)}&session=e2e-lock`;
+    await tab1.goto(url);
+    await tab1.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.startsWith('file://'));
+    });
+    expect(await tab1.evaluate(() => window.__slimvim!.isReadOnly())).toBe(false);
+
+    // Tab 1 makes an unsaved edit
+    await tab1.locator('#editor-canvas').click();
+    await tab1.keyboard.press('End');
+    await tab1.keyboard.type(' tab1', { delay: 5 });
+    await tab1.waitForFunction(() => window.__slimvim?.activeText().includes('tab1'));
+    await tab1.evaluate(() => window.__slimvim!.flushWal());
+
+    // Open Tab 2 to the same session -> must start read-only with Take Over banner
+    await tab2.goto(url);
+    await tab2.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.startsWith('file://'));
+    });
+
+    expect(await tab2.evaluate(() => window.__slimvim!.isReadOnly())).toBe(true);
+    await expect(tab2.locator('#readonly-banner')).toBeVisible();
+    await expect(tab2.locator('#takeover-btn')).toBeVisible();
+    expect(await tab2.evaluate(() => window.__slimvim!.activeText())).toContain('tab1');
+
+    // Edits in read-only Tab 2 must be rejected
+    await tab2.locator('#editor-canvas').click();
+    await tab2.keyboard.type('BLOCKED', { delay: 5 });
+    expect(await tab2.evaluate(() => window.__slimvim!.activeText())).not.toContain('BLOCKED');
+
+    // Click Take Over on Tab 2 -> Tab 2 becomes editable owner, Tab 1 demotes to read-only
+    await tab2.locator('#takeover-btn').click();
+    await tab2.waitForFunction(() => window.__slimvim?.isReadOnly() === false);
+    await tab1.waitForFunction(() => window.__slimvim?.isReadOnly() === true);
+
+    await expect(tab2.locator('#readonly-banner')).toBeHidden();
+    await expect(tab1.locator('#readonly-banner')).toBeVisible();
+
+    // Tab 1 edits must now be rejected
+    await tab1.locator('#editor-canvas').click();
+    await tab1.keyboard.type('DEMOTED', { delay: 5 });
+    expect(await tab1.evaluate(() => window.__slimvim!.activeText())).not.toContain('DEMOTED');
+
+    // Tab 2 now owns WAL and can edit and save
+    expect(await tab2.evaluate(() => window.__slimvim!.activeText())).toContain('tab1');
+    expect(await tab2.evaluate(() => window.__slimvim!.isDirty())).toBe(true);
+    await tab2.locator('#editor-canvas').click();
+    await tab2.keyboard.press('End');
+    await tab2.keyboard.type(' + tab2', { delay: 5 });
+    await tab2.waitForFunction(() => window.__slimvim?.activeText().includes('tab1 + tab2'));
+
+    // Reverse Take Over: Tab 1 reclaims ownership and sees Tab 2's latest WAL edits, then saves
+    await tab1.locator('#takeover-btn').click();
+    await tab1.waitForFunction(() => window.__slimvim?.isReadOnly() === false);
+    await tab2.waitForFunction(() => window.__slimvim?.isReadOnly() === true);
+    await expect(tab1.locator('#readonly-banner')).toBeHidden();
+    await expect(tab2.locator('#readonly-banner')).toBeVisible();
+    expect(await tab1.evaluate(() => window.__slimvim!.activeText())).toBe(
+      'shared doc tab1 + tab2\n',
+    );
+    expect(await tab1.evaluate(() => window.__slimvim!.isDirty())).toBe(true);
+
+    await tab1.locator('#editor-canvas').click();
+    await tab1.keyboard.press('Control+s');
+    await tab1.waitForFunction(() => window.__slimvim?.isDirty() === false);
+
+    await expect
+      .poll(() => fs.readFileSync(daemon.targetFile, 'utf8'), { timeout: 5000 })
+      .toBe('shared doc tab1 + tab2\n');
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await tab2.close();
+    await tab1.close();
+    await daemon.stop();
+  }
+});
