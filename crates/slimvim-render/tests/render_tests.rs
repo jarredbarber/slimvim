@@ -1127,3 +1127,70 @@ fn replace_mode_renders_underline_cursor_and_replace_status_badge() {
     assert!(cursor_h > 0.0 && cursor_h < atlas.cell_height * 0.5);
     assert!(ov[1] > 0.0, "underline bar should sit near bottom of cell");
 }
+
+#[test]
+fn visual_block_mode_renders_status_badge_and_multiline_selection_highlight() {
+    let primary = load_primary_font();
+    let mut atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let theme = ResolvedTheme::default();
+
+    let mut ws = Workspace::new();
+    let uri = Uri::parse("file:///tmp/vblock.rs").unwrap();
+    let (buf_id, view_id) = ws
+        .open_buffer(uri, "abcd\nefgh\nijkl", None, None)
+        .unwrap();
+
+    // Rectangular block across cols 1..=2 on lines 0..=2 (line 2 is primary with head at 'k' = byte 12)
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .set_selections(SelectionSet::from_vec(
+                vec![
+                    Selection::new(1, 3),
+                    Selection::new(6, 8),
+                    Selection::new(11, 12),
+                ],
+                2,
+            ))
+            .build(),
+    )
+    .unwrap();
+
+    let mut frame = RenderFrame::default();
+    let ctx = FrameContext {
+        active_mode: "visual_block",
+        ..FrameContext::default()
+    };
+    frame.rebuild_with_context(&ws, &theme, &ctx, &mut atlas, 800, 600);
+
+    assert!(
+        frame.status_text().starts_with(" V-BLOCK "),
+        "expected ' V-BLOCK ' badge in status: {:?}",
+        frame.status_text()
+    );
+
+    // Count bg_instances matching theme.selection color across the 3 lines:
+    // line 0 has 2 cells (cols 1..3), line 1 has 2 cells (cols 1..3), line 2 has 1 cell (col 1; col 2 has cursor)
+    let sel_rgba = theme.selection.to_f32_array();
+    let sel_quad_count = frame
+        .bg_instances
+        .as_chunks::<QUAD_STRIDE_FLOATS>()
+        .0
+        .iter()
+        .filter(|q| {
+            (q[4] - sel_rgba[0]).abs() < 1e-4
+                && (q[5] - sel_rgba[1]).abs() < 1e-4
+                && (q[6] - sel_rgba[2]).abs() < 1e-4
+        })
+        .count();
+    assert_eq!(sel_quad_count, 5, "expected 5 rectangular selection cell quads");
+
+    // Only the primary cursor on line 2 should be emitted (4 edge quads for 1 Block cursor)
+    assert_eq!(
+        frame.overlay_instances.len(),
+        4 * QUAD_STRIDE_FLOATS,
+        "expected only 1 block cursor outline in visual_block mode"
+    );
+    assert_eq!(frame.cursor_visual_row, Some(2));
+    assert_eq!(frame.cursor_visual_col, Some(frame.gutter_cols + 2));
+}
