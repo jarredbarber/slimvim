@@ -31,7 +31,7 @@ use slimvim_core::{
     Viewport, Workspace, clamp_byte_to_char_boundary, next_char_byte, prev_char_byte,
 };
 use slimvim_protocol::{RequestId, SystemRequest, SystemResponse, Uri};
-use text_object::resolve_text_object;
+use text_object::{resolve_paragraph_lines, resolve_text_object};
 
 const CMDLINE_OVERLAY_ID: &str = "mode_vim.cmdline";
 
@@ -93,9 +93,24 @@ impl Operator {
 enum PendingPrefix {
     Register,
     G,
+    Z,
     Find { backward: bool, till: bool },
     TextObj { inner: bool },
     Window,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CharFind {
+    ch: char,
+    backward: bool,
+    till: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollAlign {
+    Center,
+    Top,
+    Bottom,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -159,6 +174,7 @@ impl PendingState {
             }
             (Some(op), _) => op.as_str().to_owned(),
             (None, Some(PendingPrefix::G)) => "g".to_owned(),
+            (None, Some(PendingPrefix::Z)) => "z".to_owned(),
             (None, Some(PendingPrefix::Register)) => "\"".to_owned(),
             (None, Some(PendingPrefix::Find { backward, till })) => {
                 find_char_code(backward, till).to_string()
@@ -235,6 +251,7 @@ pub struct ModeVimPlugin {
     search_direction: SearchDirection,
     pre_search_mode: VimMode,
     last_search: Option<SearchQuery>,
+    last_char_find: Option<CharFind>,
     workspace_root: Option<Uri>,
     pending_reads: Vec<PendingRead>,
     pending_writes: Vec<PendingWrite>,
@@ -257,6 +274,7 @@ impl ModeVimPlugin {
             search_direction: SearchDirection::Forward,
             pre_search_mode: VimMode::Normal,
             last_search: None,
+            last_char_find: None,
             workspace_root: None,
             pending_reads: Vec::new(),
             pending_writes: Vec::new(),
@@ -888,6 +906,11 @@ impl ModeVimPlugin {
             self.sync_pending_spec(ctx);
             return PluginDispatch::Pending;
         }
+        if c == 'z' && self.pending.operator.is_none() {
+            self.pending.prefix = Some(PendingPrefix::Z);
+            self.sync_pending_spec(ctx);
+            return PluginDispatch::Pending;
+        }
         if matches!(c, 'f' | 'F' | 't' | 'T') {
             self.pending.prefix = Some(PendingPrefix::Find {
                 backward: matches!(c, 'F' | 'T'),
@@ -917,7 +940,7 @@ impl ModeVimPlugin {
                 self.apply_linewise_operator(op, count, reg, &snap, ctx);
                 return PluginDispatch::Handled;
             }
-            if let Some(motion) = single_char_motion(c, self.pending.motion_count) {
+            if let Some(motion) = self.resolve_char_motion(c, self.pending.motion_count) {
                 let count = self.pending.effective_count();
                 let reg = self.pending.register;
                 self.clear_pending(ctx);
@@ -1028,46 +1051,74 @@ impl ModeVimPlugin {
                 }
             }
             PendingPrefix::G => {
-                if c == 'g' {
-                    let op = self.pending.operator;
-                    let reg = self.pending.register;
-                    let line = if op.is_some() {
-                        self.pending.motion_count.or(self.pending.count)
-                    } else {
-                        self.pending.raw_count()
-                    };
-                    self.clear_pending(ctx);
-                    let motion = Motion::FileStart { line };
-                    if let Some(op) = op {
-                        self.apply_motion_operator(op, motion, 1, reg, snap, ctx);
-                    } else {
-                        self.apply_motion(motion, 1, snap, ctx);
-                    }
-                    PluginDispatch::Handled
-                } else if c == 't' && self.pending.operator.is_none() && self.mode == VimMode::Normal {
-                    let raw = self.pending.raw_count();
-                    self.clear_pending(ctx);
-                    if let Some(n) = raw {
-                        if let Some(idx) = n.checked_sub(1)
-                            && idx < ctx.workspace().tabs().len()
-                        {
-                            ctx.queue_view_action(ViewAction::TabFocus(idx));
+                if matches!(c, 't' | 'T')
+                    && self.pending.operator.is_none()
+                    && self.mode == VimMode::Normal
+                {
+                    if c == 't' {
+                        let raw = self.pending.raw_count();
+                        self.clear_pending(ctx);
+                        if let Some(n) = raw {
+                            if let Some(idx) = n.checked_sub(1)
+                                && idx < ctx.workspace().tabs().len()
+                            {
+                                ctx.queue_view_action(ViewAction::TabFocus(idx));
+                            }
+                        } else {
+                            ctx.queue_view_action(ViewAction::TabNext { count: 1 });
                         }
                     } else {
-                        ctx.queue_view_action(ViewAction::TabNext { count: 1 });
+                        let count = self.pending.effective_count();
+                        self.clear_pending(ctx);
+                        ctx.queue_view_action(ViewAction::TabPrev { count });
                     }
-                    PluginDispatch::Handled
-                } else if c == 'T' && self.pending.operator.is_none() && self.mode == VimMode::Normal {
-                    let count = self.pending.effective_count();
-                    self.clear_pending(ctx);
-                    ctx.queue_view_action(ViewAction::TabPrev { count });
-                    PluginDispatch::Handled
-                } else {
-                    self.clear_pending(ctx);
-                    PluginDispatch::Handled
+                    return PluginDispatch::Handled;
                 }
+                let op = self.pending.operator;
+                let reg = self.pending.register;
+                let motion = match c {
+                    'g' => {
+                        let line = if op.is_some() {
+                            self.pending.motion_count.or(self.pending.count)
+                        } else {
+                            self.pending.raw_count()
+                        };
+                        Some((Motion::FileStart { line }, 1))
+                    }
+                    'e' => Some((Motion::WordEndBackward, self.pending.effective_count())),
+                    'E' => Some((Motion::BigWordEndBackward, self.pending.effective_count())),
+                    _ => None,
+                };
+                self.clear_pending(ctx);
+                if let Some((motion, count)) = motion {
+                    if let Some(op) = op {
+                        self.apply_motion_operator(op, motion, count, reg, snap, ctx);
+                    } else {
+                        self.apply_motion(motion, count, snap, ctx);
+                    }
+                }
+                PluginDispatch::Handled
+            }
+            PendingPrefix::Z => {
+                let raw_count = self.pending.raw_count();
+                self.clear_pending(ctx);
+                let align = match c {
+                    'z' => Some(ScrollAlign::Center),
+                    't' => Some(ScrollAlign::Top),
+                    'b' => Some(ScrollAlign::Bottom),
+                    _ => None,
+                };
+                if let Some(align) = align {
+                    self.apply_scroll_align(align, raw_count, snap, ctx);
+                }
+                PluginDispatch::Handled
             }
             PendingPrefix::Find { backward, till } => {
+                self.last_char_find = Some(CharFind {
+                    ch: c,
+                    backward,
+                    till,
+                });
                 let motion = if backward {
                     Motion::FindCharBackward { ch: c, till }
                 } else {
@@ -1240,10 +1291,14 @@ impl ModeVimPlugin {
             return PluginDispatch::Pending;
         }
 
-        if let Some(motion) = single_char_motion(c, self.pending.raw_count()) {
+        if let Some(motion) = self.resolve_char_motion(c, self.pending.raw_count()) {
             let count = self.pending.effective_count();
             self.clear_pending(ctx);
             self.apply_motion(motion, count, snap, ctx);
+            return PluginDispatch::Handled;
+        }
+        if matches!(c, ';' | ',') {
+            self.clear_pending(ctx);
             return PluginDispatch::Handled;
         }
 
@@ -1416,10 +1471,14 @@ impl ModeVimPlugin {
         let rope = &snap.rope;
         let sel = snap.selection;
 
-        if let Some(motion) = single_char_motion(c, self.pending.raw_count()) {
+        if let Some(motion) = self.resolve_char_motion(c, self.pending.raw_count()) {
             let count = self.pending.effective_count();
             self.clear_pending(ctx);
             self.apply_motion(motion, count, snap, ctx);
+            return PluginDispatch::Handled;
+        }
+        if matches!(c, ';' | ',') {
+            self.clear_pending(ctx);
             return PluginDispatch::Handled;
         }
 
@@ -1577,11 +1636,89 @@ impl ModeVimPlugin {
         snap: &ActiveSnapshot,
         ctx: &mut PluginContext<'_>,
     ) {
+        if let Some((start_line, end_line)) =
+            resolve_paragraph_lines(&snap.rope, snap.selection.head, obj, count)
+        {
+            self.apply_line_range_operator(op, start_line, end_line, reg, snap, ctx);
+            return;
+        }
         let Some((start, end)) = resolve_text_object(&snap.rope, snap.selection.head, obj, count)
         else {
             return;
         };
         self.apply_char_range_operator(op, start, end, reg, snap, ctx);
+    }
+
+    fn resolve_char_motion(&self, c: char, count: Option<usize>) -> Option<Motion> {
+        if let Some(m) = single_char_motion(c, count) {
+            return Some(m);
+        }
+        if matches!(c, ';' | ',')
+            && let Some(cf) = self.last_char_find
+        {
+            let backward = if c == ',' { !cf.backward } else { cf.backward };
+            return Some(Motion::RepeatFindChar {
+                ch: cf.ch,
+                backward,
+                till: cf.till,
+            });
+        }
+        None
+    }
+
+    fn apply_scroll_align(
+        &self,
+        align: ScrollAlign,
+        raw_count: Option<usize>,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let rope = &snap.rope;
+        let total_lines = rope.len_lines().max(1);
+        let max_line = total_lines.saturating_sub(1);
+        let (target_cursor, target_line) = if let Some(one_based) = raw_count {
+            let line = one_based.saturating_sub(1).min(max_line);
+            let cursor = first_non_blank_byte(rope, line, false);
+            (Some(cursor), line)
+        } else {
+            let head = clamp_normal_cursor(rope, snap.selection.head);
+            (None, rope.byte_to_line(head))
+        };
+
+        let height = snap.viewport.height_rows;
+        let mut vp = snap.viewport;
+        if height > 0 {
+            vp.scroll_line = match align {
+                ScrollAlign::Top => target_line.min(max_line),
+                ScrollAlign::Center => target_line.saturating_sub(height / 2),
+                ScrollAlign::Bottom => target_line.saturating_sub(height.saturating_sub(1)),
+            };
+        }
+
+        if let Some(cursor) = target_cursor {
+            let col = char_col_on_line(rope, target_line, cursor);
+            let next_sel = match self.mode {
+                VimMode::Visual | VimMode::VisualLine => Selection {
+                    anchor: snap.selection.anchor,
+                    head: cursor,
+                    goal_column: Some(col),
+                },
+                _ => Selection {
+                    anchor: cursor,
+                    head: cursor,
+                    goal_column: Some(col),
+                },
+            };
+            self.queue_cursor_tx(snap.buf_id, snap.view_id, next_sel, (vp != snap.viewport).then_some(vp), ctx);
+        } else if vp != snap.viewport {
+            let tx = Transaction::builder(snap.buf_id)
+                .target_view(snap.view_id)
+                .origin(self.origin())
+                .record_undo(false)
+                .viewport(vp)
+                .build();
+            ctx.queue_transaction(tx);
+        }
     }
 
     fn apply_linewise_operator(
@@ -1751,8 +1888,8 @@ impl ModeVimPlugin {
             return;
         }
 
-        let a = clamp_normal_cursor(rope, sel.anchor);
-        let b = clamp_normal_cursor(rope, sel.head);
+        let a = clamp_byte_to_char_boundary(rope, sel.anchor);
+        let b = clamp_byte_to_char_boundary(rope, sel.head);
         let lo = a.min(b);
         let hi = a.max(b);
         let hi_line = rope.byte_to_line(hi);
@@ -2510,6 +2647,15 @@ const fn single_char_motion(c: char, count: Option<usize>) -> Option<Motion> {
         'w' => Some(Motion::WordForward),
         'b' => Some(Motion::WordBackward),
         'e' => Some(Motion::WordEnd),
+        'W' => Some(Motion::BigWordForward),
+        'B' => Some(Motion::BigWordBackward),
+        'E' => Some(Motion::BigWordEnd),
+        '%' => Some(Motion::MatchingBracket),
+        '{' => Some(Motion::ParagraphBackward),
+        '}' => Some(Motion::ParagraphForward),
+        'H' => Some(Motion::ViewportTop),
+        'M' => Some(Motion::ViewportMiddle),
+        'L' => Some(Motion::ViewportBottom),
         '0' => Some(Motion::LineStart),
         '^' => Some(Motion::LineFirstNonBlank),
         '$' => Some(Motion::LineEnd),
