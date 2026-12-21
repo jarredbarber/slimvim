@@ -14,14 +14,33 @@ use slimvim_protocol::{
     ErrorCode, JSONRPC_VERSION, ProtocolError, RequestId, SystemRequest, SystemRequestEnvelope,
     SystemResponse, SystemResponseEnvelope, WatchEvent,
 };
-use tokio::sync::mpsc;
+use std::time::Duration;
+
+use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
 use crate::AppState;
+use crate::exec_service::{ExecParams, run_exec};
 use crate::path_guard::{PathGuardError, resolve_within_root};
+use crate::search_service::{SearchParams, run_search};
 
 const OUTBOUND_CHANNEL_CAP: usize = 512;
 const WATCH_CHANNEL_CAP: usize = 256;
+const CANCEL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct ActiveTask {
+    cancel_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
+    abort_handle: tokio::task::AbortHandle,
+}
+
+struct DoneGuard(watch::Sender<bool>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -212,7 +231,7 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
         }
     });
 
-    let active_requests: Arc<Mutex<HashMap<RequestId, tokio::task::AbortHandle>>> =
+    let active_requests: Arc<Mutex<HashMap<RequestId, ActiveTask>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
     while let Some(msg_res) = ws_receiver.next().await {
@@ -263,14 +282,23 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
                 let req_id = envelope.id;
                 match envelope.request {
                     SystemRequest::Cancel { target_id } => {
-                        let abort_handle = {
+                        let active_task = {
                             let mut guard = active_requests
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             guard.remove(&target_id)
                         };
-                        if let Some(handle) = abort_handle {
-                            handle.abort();
+                        if let Some(mut task) = active_task {
+                            let _ = task.cancel_tx.send(true);
+                            if tokio::time::timeout(
+                                CANCEL_REAP_TIMEOUT,
+                                task.done_rx.wait_for(|&done| done),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                task.abort_handle.abort();
+                            }
                         }
                         let _ = outbound_tx
                             .send(SystemResponseEnvelope::new(
@@ -284,25 +312,42 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
                         let outbound_clone = outbound_tx.clone();
                         let active_clone = Arc::clone(&active_requests);
                         let id_for_task = req_id.clone();
+                        let (cancel_tx, cancel_rx) = watch::channel(false);
+                        let (done_tx, done_rx) = watch::channel(false);
 
                         let join_handle = tokio::spawn(async move {
-                            let response = dispatch_request(&state_clone, conn_id, request).await;
-                            {
-                                let mut guard = active_clone
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                guard.remove(&id_for_task);
-                            }
-                            let _ = outbound_clone
-                                .send(SystemResponseEnvelope::new(Some(id_for_task), response))
-                                .await;
+                            let _done = DoneGuard(done_tx);
+                            dispatch_request(
+                                &state_clone,
+                                conn_id,
+                                id_for_task.clone(),
+                                request,
+                                outbound_clone,
+                                cancel_rx,
+                            )
+                            .await;
+                            let mut guard = active_clone
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.remove(&id_for_task);
                         });
 
-                        let mut guard = active_requests
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if let Some(prev) = guard.insert(req_id, join_handle.abort_handle()) {
-                            prev.abort();
+                        let replaced = {
+                            let mut guard = active_requests
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.insert(
+                                req_id,
+                                ActiveTask {
+                                    cancel_tx,
+                                    done_rx,
+                                    abort_handle: join_handle.abort_handle(),
+                                },
+                            )
+                        };
+                        if let Some(prev) = replaced {
+                            let _ = prev.cancel_tx.send(true);
+                            prev.abort_handle.abort();
                         }
                     }
                 }
@@ -317,8 +362,9 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
         let mut guard = active_requests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (_, handle) in guard.drain() {
-            handle.abort();
+        for (_, task) in guard.drain() {
+            let _ = task.cancel_tx.send(true);
+            task.abort_handle.abort();
         }
     }
     watch_forwarder.abort();
@@ -328,10 +374,50 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
 async fn dispatch_request(
     state: &AppState,
     conn_id: u64,
+    req_id: RequestId,
     request: SystemRequest,
-) -> SystemResponse {
+    outbound_tx: mpsc::Sender<SystemResponseEnvelope>,
+    cancel_rx: watch::Receiver<bool>,
+) {
     let fs = state.file_service.clone();
     let wm = state.watch_manager.clone();
+
+    match request {
+        SystemRequest::Search {
+            query,
+            root,
+            case_sensitive,
+            max_results,
+        } => {
+            run_search(
+                fs,
+                state.config.rg_bin.clone(),
+                SearchParams {
+                    query,
+                    root,
+                    case_sensitive,
+                    max_results,
+                },
+                req_id,
+                outbound_tx,
+                cancel_rx,
+            )
+            .await;
+            return;
+        }
+        SystemRequest::Exec { command, args, cwd } => {
+            run_exec(
+                fs,
+                ExecParams { command, args, cwd },
+                req_id,
+                outbound_tx,
+                cancel_rx,
+            )
+            .await;
+            return;
+        }
+        _ => {}
+    }
 
     let blocking_res = tokio::task::spawn_blocking(move || -> SystemResponse {
         let res = match request {
@@ -354,9 +440,7 @@ async fn dispatch_request(
             SystemRequest::GetConfig => {
                 return load_workspace_config(fs.canon_root());
             }
-            SystemRequest::Search { .. }
-            | SystemRequest::Exec { .. }
-            | SystemRequest::LspStreamStart(_)
+            SystemRequest::LspStreamStart(_)
             | SystemRequest::LspStreamChunk(_)
             | SystemRequest::LspStreamCancel(_) => {
                 return SystemResponse::Error(ProtocolError {
@@ -365,21 +449,33 @@ async fn dispatch_request(
                     retryable: false,
                 });
             }
-            SystemRequest::Cancel { target_id } => {
-                return SystemResponse::Canceled { target_id };
+            SystemRequest::Search { .. }
+            | SystemRequest::Exec { .. }
+            | SystemRequest::Cancel { target_id: _ } => {
+                return SystemResponse::Error(ProtocolError {
+                    code: ErrorCode::Internal,
+                    message: "unexpected request dispatch branch".to_owned(),
+                    retryable: false,
+                });
             }
         };
         res.unwrap_or_else(|err| SystemResponse::Error(err.to_protocol_error()))
     })
     .await;
 
-    match blocking_res {
+    let response = match blocking_res {
         Ok(resp) => resp,
         Err(join_err) => SystemResponse::Error(ProtocolError {
             code: ErrorCode::Internal,
             message: format!("request execution failed: {join_err}"),
             retryable: false,
         }),
+    };
+
+    if !*cancel_rx.borrow() {
+        let _ = outbound_tx
+            .send(SystemResponseEnvelope::new(Some(req_id), response))
+            .await;
     }
 }
 

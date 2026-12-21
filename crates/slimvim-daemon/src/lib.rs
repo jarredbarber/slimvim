@@ -1,7 +1,9 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+pub mod exec_service;
 pub mod file_service;
 pub mod path_guard;
+pub mod search_service;
 pub mod watch_service;
 pub mod ws;
 
@@ -22,6 +24,7 @@ use crate::ws::ws_upgrade_handler;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8086;
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_RG_BIN: &str = "rg";
 pub const HEALTH_ROUTE: &str = "/health";
 pub const WS_ROUTE: &str = "/ws";
 
@@ -31,6 +34,7 @@ pub struct DaemonConfig {
     pub static_dir: Option<PathBuf>,
     pub allowed_origins: Vec<String>,
     pub max_file_bytes: u64,
+    pub rg_bin: String,
 }
 
 impl DaemonConfig {
@@ -41,6 +45,7 @@ impl DaemonConfig {
             static_dir: None,
             allowed_origins: Vec::new(),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            rg_bin: DEFAULT_RG_BIN.to_owned(),
         }
     }
 }

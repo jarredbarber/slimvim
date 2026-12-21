@@ -42,12 +42,10 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let config = DaemonConfig {
-        workspace_root: cli.workspace,
-        static_dir: cli.static_dir,
-        allowed_origins: cli.origins,
-        max_file_bytes: cli.max_file_bytes,
-    };
+    let mut config = DaemonConfig::new(cli.workspace);
+    config.static_dir = cli.static_dir;
+    config.allowed_origins = cli.origins;
+    config.max_file_bytes = cli.max_file_bytes;
 
     let state = AppState::new(config)?;
     let app = build_router(state);

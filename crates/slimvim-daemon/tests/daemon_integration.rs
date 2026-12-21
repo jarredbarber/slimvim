@@ -127,6 +127,64 @@ async fn rpc_call(ws: &mut WsStream, id: u64, request: SystemRequest) -> SystemR
     }
 }
 
+async fn send_rpc(ws: &mut WsStream, id: u64, request: SystemRequest) {
+    let env = SystemRequestEnvelope::new(RequestId::Number(id), request);
+    let text = serde_json::to_string(&env).unwrap_or_else(|e| panic!("serialize req: {e}"));
+    ws.send(Message::Text(text.into()))
+        .await
+        .unwrap_or_else(|e| panic!("ws send: {e}"));
+}
+
+async fn recv_response_for_id(
+    ws: &mut WsStream,
+    id: u64,
+    timeout: Duration,
+) -> Option<SystemResponse> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let msg = tokio::time::timeout(remaining, ws.next())
+            .await
+            .ok()?
+            .transpose()
+            .ok()??;
+        if let Message::Text(txt) = msg {
+            let resp_env: SystemResponseEnvelope = serde_json::from_str(&txt)
+                .unwrap_or_else(|e| panic!("decode response {txt}: {e}"));
+            if resp_env.id == Some(RequestId::Number(id)) {
+                return Some(resp_env.response);
+            }
+        }
+    }
+}
+
+async fn rpc_stream_call(ws: &mut WsStream, id: u64, request: SystemRequest) -> Vec<SystemResponse> {
+    send_rpc(ws, id, request).await;
+    let mut responses = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let resp = tokio::time::timeout(remaining, recv_response_for_id(ws, id, remaining))
+            .await
+            .unwrap_or_else(|_| panic!("timeout waiting for stream id {id}"))
+            .unwrap_or_else(|| panic!("stream ended before terminal response for id {id}"));
+        let terminal = matches!(
+            resp,
+            SystemResponse::SearchDone { .. }
+                | SystemResponse::ExecDone { .. }
+                | SystemResponse::Canceled { .. }
+                | SystemResponse::Error(_)
+        );
+        responses.push(resp);
+        if terminal {
+            return responses;
+        }
+    }
+}
+
 async fn recv_watch_event(
     ws: &mut WsStream,
     timeout: Duration,
@@ -1023,4 +1081,446 @@ async fn concurrent_write_cas_over_ws_serializes_per_path_and_returns_conflict()
         }
         other => panic!("expected Read, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn search_streams_rg_matches_and_respects_case_and_max_results() {
+    let srv = spawn_daemon(|_| {}).await;
+    let src_dir = srv.canon_root.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap_or_else(|e| panic!("mkdir src: {e}"));
+    let file_a = src_dir.join("alpha.rs");
+    let file_b = src_dir.join("beta.rs");
+    std::fs::write(&file_a, "let Needle = 1;\nlet needle = 2;\n")
+        .unwrap_or_else(|e| panic!("write alpha: {e}"));
+    std::fs::write(&file_b, "fn use_needle() { let x = \"--flag\"; }\n")
+        .unwrap_or_else(|e| panic!("write beta: {e}"));
+
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+
+    // Case-sensitive search for "needle" should find 2 matches (line 2 of alpha.rs, line 1 of beta.rs).
+    let res_sensitive = rpc_stream_call(
+        &mut ws,
+        1,
+        SystemRequest::Search {
+            query: "needle".to_owned(),
+            root: None,
+            case_sensitive: true,
+            max_results: None,
+        },
+    )
+    .await;
+    let matches_sensitive: Vec<_> = res_sensitive
+        .iter()
+        .filter_map(|r| match r {
+            SystemResponse::SearchMatch(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(matches_sensitive.len(), 2, "got {res_sensitive:?}");
+    assert!(matches!(
+        res_sensitive.last(),
+        Some(SystemResponse::SearchDone {
+            total_matches: 2,
+            truncated: false
+        })
+    ));
+
+    // Case-insensitive search with max_results: Some(2) should truncate at 2 out of 3 matches.
+    let res_truncated = rpc_stream_call(
+        &mut ws,
+        2,
+        SystemRequest::Search {
+            query: "needle".to_owned(),
+            root: Some(file_uri(&src_dir)),
+            case_sensitive: false,
+            max_results: Some(2),
+        },
+    )
+    .await;
+    let matches_truncated: Vec<_> = res_truncated
+        .iter()
+        .filter_map(|r| match r {
+            SystemResponse::SearchMatch(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(matches_truncated.len(), 2, "got {res_truncated:?}");
+    assert!(matches!(
+        res_truncated.last(),
+        Some(SystemResponse::SearchDone {
+            total_matches: 2,
+            truncated: true
+        })
+    ));
+
+    // Leading-dash query must pass `--` before query so rg does not treat it as a flag.
+    let res_dash = rpc_stream_call(
+        &mut ws,
+        3,
+        SystemRequest::Search {
+            query: "--flag".to_owned(),
+            root: None,
+            case_sensitive: true,
+            max_results: None,
+        },
+    )
+    .await;
+    let matches_dash: Vec<_> = res_dash
+        .iter()
+        .filter_map(|r| match r {
+            SystemResponse::SearchMatch(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(matches_dash.len(), 1, "got {res_dash:?}");
+    let first_dash = matches_dash.first().unwrap_or_else(|| panic!("missing dash match"));
+    assert_eq!(first_dash.uri, file_uri(&file_b));
+    assert_eq!(first_dash.line_number, 1);
+    assert!(!first_dash.submatches.is_empty());
+}
+
+#[tokio::test]
+async fn search_fallback_walk_works_when_rg_missing_and_skips_ignored_binary_and_oversized() {
+    let srv = spawn_daemon(|cfg| {
+        cfg.max_file_bytes = 256;
+        cfg.rg_bin = "__slimvim_missing_rg_binary_for_test__".to_owned();
+    })
+    .await;
+
+    std::fs::write(srv.canon_root.join("good.txt"), "First line\nFind NEEDLE here\n")
+        .unwrap_or_else(|e| panic!("write good: {e}"));
+    std::fs::write(srv.canon_root.join("binary.bin"), b"needle\0\xff\xfe")
+        .unwrap_or_else(|e| panic!("write bin: {e}"));
+    std::fs::write(srv.canon_root.join("huge.txt"), "needle ".repeat(80))
+        .unwrap_or_else(|e| panic!("write huge: {e}"));
+
+    for skipped_dir in [".git", "node_modules", "target", ".hg", ".svn"] {
+        let dir = srv.canon_root.join(skipped_dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir {skipped_dir}: {e}"));
+        std::fs::write(dir.join("ignored.txt"), "needle inside ignored dir\n")
+            .unwrap_or_else(|e| panic!("write ignored: {e}"));
+    }
+
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+
+    let res = rpc_stream_call(
+        &mut ws,
+        10,
+        SystemRequest::Search {
+            query: "needle".to_owned(),
+            root: None,
+            case_sensitive: false,
+            max_results: Some(10),
+        },
+    )
+    .await;
+
+    let hits: Vec<_> = res
+        .iter()
+        .filter_map(|r| match r {
+            SystemResponse::SearchMatch(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hits.len(), 1, "expected only good.txt match, got {res:?}");
+    let m = hits.first().unwrap_or_else(|| panic!("missing hit"));
+    assert_eq!(m.uri, file_uri(&srv.canon_root.join("good.txt")));
+    assert_eq!(m.line_number, 2);
+    assert_eq!(m.column, 5);
+    assert_eq!(m.byte_offset, 11);
+    assert_eq!(m.line_text, "Find NEEDLE here");
+    assert_eq!(m.submatches.len(), 1);
+    let sub = m.submatches.first().unwrap_or_else(|| panic!("missing submatch"));
+    assert_eq!(sub.start, 5);
+    assert_eq!(sub.end, 11);
+    assert!(matches!(
+        res.last(),
+        Some(SystemResponse::SearchDone {
+            total_matches: 1,
+            truncated: false
+        })
+    ));
+}
+
+#[tokio::test]
+async fn search_and_exec_reject_outside_root_traversal_and_escaping_symlinks() {
+    let outside = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
+    std::fs::write(outside.path().join("secret.txt"), "needle secret\n")
+        .unwrap_or_else(|e| panic!("write secret: {e}"));
+
+    let srv = spawn_daemon(|_| {}).await;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), srv.canon_root.join("escape_link"))
+        .unwrap_or_else(|e| panic!("symlink: {e}"));
+
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+
+    let outside_uri = file_uri(outside.path());
+    let traversal_uri = Uri::file(&format!("{}/../outside", srv.canon_root.display()))
+        .unwrap_or_else(|e| panic!("traversal uri: {e}"));
+    let symlink_uri = file_uri(&srv.canon_root.join("escape_link"));
+
+    for (req_id, bad_root) in [
+        (1, outside_uri.clone()),
+        (2, traversal_uri.clone()),
+        #[cfg(unix)]
+        (3, symlink_uri.clone()),
+    ] {
+        let resp = rpc_call(
+            &mut ws,
+            req_id,
+            SystemRequest::Search {
+                query: "needle".to_owned(),
+                root: Some(bad_root),
+                case_sensitive: false,
+                max_results: None,
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                resp,
+                SystemResponse::Error(ref err) if err.code == ErrorCode::PathOutsideRoot
+            ),
+            "expected PathOutsideRoot for Search, got {resp:?}"
+        );
+    }
+
+    for (req_id, bad_cwd) in [
+        (11, outside_uri),
+        (12, traversal_uri),
+        #[cfg(unix)]
+        (13, symlink_uri),
+    ] {
+        let resp = rpc_call(
+            &mut ws,
+            req_id,
+            SystemRequest::Exec {
+                command: "echo".to_owned(),
+                args: vec!["hi".to_owned()],
+                cwd: Some(bad_cwd),
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                resp,
+                SystemResponse::Error(ref err) if err.code == ErrorCode::PathOutsideRoot
+            ),
+            "expected PathOutsideRoot for Exec, got {resp:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn exec_streams_stdout_stderr_and_exit_code() {
+    let srv = spawn_daemon(|_| {}).await;
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+
+    let res = rpc_stream_call(
+        &mut ws,
+        1,
+        SystemRequest::Exec {
+            command: "sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "printf 'out-1\\n'; printf 'err-1\\n' >&2; exit 7".to_owned(),
+            ],
+            cwd: None,
+        },
+    )
+    .await;
+
+    let mut combined_stdout = String::new();
+    let mut combined_stderr = String::new();
+    for item in &res {
+        if let SystemResponse::ExecOutput { stdout, stderr } = item {
+            combined_stdout.push_str(stdout);
+            combined_stderr.push_str(stderr);
+        }
+    }
+    assert_eq!(combined_stdout, "out-1\n");
+    assert_eq!(combined_stderr, "err-1\n");
+    assert!(matches!(
+        res.last(),
+        Some(SystemResponse::ExecDone { exit_code: Some(7) })
+    ));
+}
+
+#[tokio::test]
+async fn cancel_aborts_active_search_and_exec_and_reaps_child() {
+    let srv = spawn_daemon(|_| {}).await;
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+
+    // 1. Start a long-running exec that writes a PID file so we can verify termination & reaping.
+    let pid_file = srv.canon_root.join("child.pid");
+    let script = format!(
+        "echo $$ > \"{}\"; exec sleep 30",
+        pid_file.display()
+    );
+    send_rpc(
+        &mut ws,
+        100,
+        SystemRequest::Exec {
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), script],
+            cwd: None,
+        },
+    )
+    .await;
+
+    // Wait briefly until child writes its PID file.
+    let mut pid: Option<String> = None;
+    for _ in 0..40 {
+        if let Ok(content) = std::fs::read_to_string(&pid_file) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                pid = Some(trimmed.to_owned());
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let pid = pid.unwrap_or_else(|| panic!("child process never wrote pid file"));
+
+    let cancel_resp = rpc_call(
+        &mut ws,
+        101,
+        SystemRequest::Cancel {
+            target_id: RequestId::Number(100),
+        },
+    )
+    .await;
+    assert_eq!(
+        cancel_resp,
+        SystemResponse::Canceled {
+            target_id: RequestId::Number(100)
+        }
+    );
+
+    // Verify no ExecDone arrives for canceled request 100.
+    let extra = recv_response_for_id(&mut ws, 100, Duration::from_millis(150)).await;
+    assert!(
+        extra.is_none(),
+        "did not expect ExecDone after cancellation, got {extra:?}"
+    );
+
+    // Verify process is terminated and reaped (kill -0 returns non-zero).
+    let out = std::process::Command::new("kill")
+        .args(["-0", &pid])
+        .output()
+        .unwrap_or_else(|e| panic!("kill -0: {e}"));
+    assert!(
+        !out.status.success(),
+        "child pid {pid} should not still be alive"
+    );
+
+    // 2. Verify empty search query and invalid/control-char exec command are rejected cleanly.
+    let empty_search = rpc_call(
+        &mut ws,
+        150,
+        SystemRequest::Search {
+            query: String::new(),
+            root: None,
+            case_sensitive: false,
+            max_results: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        empty_search,
+        SystemResponse::Error(ref err) if err.code == ErrorCode::InvalidRequest
+    ));
+
+    let bad_exec = rpc_call(
+        &mut ws,
+        151,
+        SystemRequest::Exec {
+            command: "echo\nbad".to_owned(),
+            args: Vec::new(),
+            cwd: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        bad_exec,
+        SystemResponse::Error(ref err) if err.code == ErrorCode::InvalidRequest
+    ));
+
+    // 3. Verify valid cwd inside workspace root works.
+    let sub_dir = srv.canon_root.join("sub_cwd");
+    std::fs::create_dir_all(&sub_dir).unwrap_or_else(|e| panic!("mkdir sub_cwd: {e}"));
+    let cwd_res = rpc_stream_call(
+        &mut ws,
+        152,
+        SystemRequest::Exec {
+            command: "pwd".to_owned(),
+            args: Vec::new(),
+            cwd: Some(file_uri(&sub_dir)),
+        },
+    )
+    .await;
+    let pwd_out: String = cwd_res
+        .iter()
+        .filter_map(|r| match r {
+            SystemResponse::ExecOutput { stdout, .. } => Some(stdout.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pwd_out.trim(), sub_dir.to_string_lossy());
+    assert!(matches!(
+        cwd_res.last(),
+        Some(SystemResponse::ExecDone { exit_code: Some(0) })
+    ));
+
+    // 2. Also test canceling a slow fallback walk search.
+    let srv_walk = spawn_daemon(|cfg| {
+        cfg.rg_bin = "__slimvim_missing_rg_binary_for_test__".to_owned();
+    })
+    .await;
+    for i in 0..30 {
+        std::fs::write(
+            srv_walk.canon_root.join(format!("f_{i}.txt")),
+            "needle line\n".repeat(100),
+        )
+        .unwrap_or_else(|e| panic!("write f_{i}: {e}"));
+    }
+    let mut ws2 = connect_ws(srv_walk.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws2 connect: {code}"));
+    send_rpc(
+        &mut ws2,
+        200,
+        SystemRequest::Search {
+            query: "needle".to_owned(),
+            root: None,
+            case_sensitive: false,
+            max_results: None,
+        },
+    )
+    .await;
+    let cancel_walk = rpc_call(
+        &mut ws2,
+        201,
+        SystemRequest::Cancel {
+            target_id: RequestId::Number(200),
+        },
+    )
+    .await;
+    assert_eq!(
+        cancel_walk,
+        SystemResponse::Canceled {
+            target_id: RequestId::Number(200)
+        }
+    );
 }
