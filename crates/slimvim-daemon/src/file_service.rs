@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -228,12 +228,77 @@ impl RevisionCache {
     }
 }
 
+#[derive(Debug, Default)]
+struct PathWriteLocks {
+    locks: Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
+}
+
+impl PathWriteLocks {
+    fn acquire(&self, path: &Path) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.get(path).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let mutex = Arc::new(Mutex::new(()));
+        guard.insert(path.to_path_buf(), Arc::downgrade(&mutex));
+        mutex
+    }
+
+    fn release_if_unused(&self, path: &Path, mutex: &Arc<Mutex<()>>) {
+        let mut guard = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(weak) = guard.get(path)
+            && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(mutex))
+            && Arc::strong_count(mutex) == 1
+        {
+            guard.remove(path);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
+struct PathWriteLease<'a> {
+    table: &'a PathWriteLocks,
+    path: PathBuf,
+    mutex: Arc<Mutex<()>>,
+}
+
+impl<'a> PathWriteLease<'a> {
+    fn lock(table: &'a PathWriteLocks, path: &Path) -> Self {
+        let mutex = table.acquire(path);
+        Self {
+            table,
+            path: path.to_path_buf(),
+            mutex,
+        }
+    }
+}
+
+impl Drop for PathWriteLease<'_> {
+    fn drop(&mut self) {
+        self.table.release_if_unused(&self.path, &self.mutex);
+    }
+}
+
 /// Workspace-contained `file://` filesystem service.
 #[derive(Debug, Clone)]
 pub struct FileService {
     canon_root: PathBuf,
     max_file_bytes: u64,
     revision_cache: Arc<RevisionCache>,
+    write_locks: Arc<PathWriteLocks>,
 }
 
 impl FileService {
@@ -247,6 +312,7 @@ impl FileService {
             canon_root,
             max_file_bytes,
             revision_cache: Arc::new(RevisionCache::new()),
+            write_locks: Arc::new(PathWriteLocks::default()),
         })
     }
 
@@ -336,7 +402,8 @@ impl FileService {
         Self::ensure_file_uri(uri)?;
         let canon_path =
             resolve_candidate_within_canon_root(&self.canon_root, Path::new(uri.path()))?;
-        let meta = std::fs::metadata(&canon_path)?;
+        let file = std::fs::File::open(&canon_path)?;
+        let meta = file.metadata()?;
         if meta.is_dir() {
             return Err(FileServiceError::IsDirectory);
         }
@@ -351,7 +418,6 @@ impl FileService {
             });
         }
 
-        let file = std::fs::File::open(&canon_path)?;
         let mut bytes = Vec::with_capacity(usize::try_from(disk_len).unwrap_or(0));
         file.take(self.max_file_bytes.saturating_add(1))
             .read_to_end(&mut bytes)?;
@@ -406,6 +472,12 @@ impl FileService {
             FileServiceError::InvalidTarget("target path has no parent directory".to_owned())
         })?;
         let target_uri = Self::path_to_uri(&target)?;
+
+        let path_lease = PathWriteLease::lock(&self.write_locks, &target);
+        let _write_guard = path_lease
+            .mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         match std::fs::metadata(&target) {
             Ok(meta) => {
@@ -698,6 +770,167 @@ mod tests {
             svc.revision_cache.hash_computations(),
             1,
             "second stat with unchanged mtime and byte_len must skip hashing"
+        );
+    }
+
+    #[test]
+    fn read_populates_revision_cache_and_rejects_directory() {
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = FileService::new(dir.path(), 16 * 1024 * 1024)
+            .unwrap_or_else(|e| panic!("service: {e}"));
+        let file = svc.canon_root().join("readme.txt");
+        std::fs::write(&file, "hello fd metadata\n").unwrap_or_else(|e| panic!("write: {e}"));
+        let uri = FileService::path_to_uri(&file).unwrap_or_else(|e| panic!("uri: {e}"));
+
+        let resp = svc.read(&uri).unwrap_or_else(|e| panic!("read: {e}"));
+        match resp {
+            SystemResponse::Read {
+                content,
+                base_revision,
+                metadata,
+                ..
+            } => {
+                assert_eq!(content, "hello fd metadata\n");
+                assert_eq!(base_revision.byte_len, 18);
+                assert_eq!(metadata.byte_len, 18);
+            }
+            other => panic!("expected Read, got {other:?}"),
+        }
+        assert_eq!(svc.revision_cache.hash_computations(), 1);
+
+        let _ = svc.stat(&uri).unwrap_or_else(|e| panic!("stat after read: {e}"));
+        assert_eq!(
+            svc.revision_cache.hash_computations(),
+            1,
+            "stat after read must hit revision cache populated from fd metadata"
+        );
+
+        let sub = svc.canon_root().join("subdir");
+        std::fs::create_dir(&sub).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let sub_uri = FileService::path_to_uri(&sub).unwrap_or_else(|e| panic!("sub uri: {e}"));
+        assert!(matches!(svc.read(&sub_uri), Err(FileServiceError::IsDirectory)));
+    }
+
+    #[test]
+    fn write_cas_concurrent_updates_serialize_and_produce_one_conflict() {
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = FileService::new(dir.path(), 16 * 1024 * 1024)
+            .unwrap_or_else(|e| panic!("service: {e}"));
+        let file = svc.canon_root().join("race.txt");
+        let uri = FileService::path_to_uri(&file).unwrap_or_else(|e| panic!("uri: {e}"));
+
+        let initial_rev = match svc
+            .write_cas(&uri, None, "initial\n")
+            .unwrap_or_else(|e| panic!("initial write: {e}"))
+        {
+            SystemResponse::WriteCasOk { base_revision, .. } => base_revision,
+            other => panic!("expected WriteCasOk, got {other:?}"),
+        };
+
+        const WORKERS: usize = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(WORKERS));
+        let results: Vec<SystemResponse> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(WORKERS);
+            for i in 0..WORKERS {
+                let svc_ref = &svc;
+                let uri_ref = &uri;
+                let rev_clone = initial_rev.clone();
+                let bar = Arc::clone(&barrier);
+                handles.push(scope.spawn(move || {
+                    bar.wait();
+                    svc_ref
+                        .write_cas(uri_ref, Some(rev_clone), &format!("winner-{i}\n"))
+                        .unwrap_or_else(|e| panic!("worker {i} write_cas: {e}"))
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| panic!("worker panicked")))
+                .collect()
+        });
+
+        let mut ok_count = 0usize;
+        let mut conflict_count = 0usize;
+        let mut winning_rev = None;
+        for res in results {
+            match res {
+                SystemResponse::WriteCasOk { base_revision, .. } => {
+                    ok_count += 1;
+                    winning_rev = Some(base_revision);
+                }
+                SystemResponse::WriteCasConflict(info) => {
+                    conflict_count += 1;
+                    assert!(info.exists);
+                    assert_eq!(info.expected_base.as_ref(), Some(&initial_rev));
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+
+        assert_eq!(ok_count, 1, "exactly one concurrent update must succeed");
+        assert_eq!(conflict_count, WORKERS - 1);
+        assert_eq!(
+            svc.write_locks.len(),
+            0,
+            "per-path lock table must clean up after writes complete"
+        );
+        let winning_rev = winning_rev.unwrap_or_else(|| panic!("expected winning_rev"));
+        let disk_read = svc.read(&uri).unwrap_or_else(|e| panic!("read: {e}"));
+        match disk_read {
+            SystemResponse::Read { base_revision, .. } => assert_eq!(base_revision, winning_rev),
+            other => panic!("expected Read, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn write_cas_concurrent_creates_serialize_and_produce_one_conflict() {
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = FileService::new(dir.path(), 16 * 1024 * 1024)
+            .unwrap_or_else(|e| panic!("service: {e}"));
+        let file = svc.canon_root().join("new_race.txt");
+        let uri = FileService::path_to_uri(&file).unwrap_or_else(|e| panic!("uri: {e}"));
+
+        const WORKERS: usize = 6;
+        let barrier = Arc::new(std::sync::Barrier::new(WORKERS));
+        let results: Vec<SystemResponse> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(WORKERS);
+            for i in 0..WORKERS {
+                let svc_ref = &svc;
+                let uri_ref = &uri;
+                let bar = Arc::clone(&barrier);
+                handles.push(scope.spawn(move || {
+                    bar.wait();
+                    svc_ref
+                        .write_cas(uri_ref, None, &format!("created-{i}\n"))
+                        .unwrap_or_else(|e| panic!("worker {i} create: {e}"))
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| panic!("worker panicked")))
+                .collect()
+        });
+
+        let mut ok_count = 0usize;
+        let mut conflict_count = 0usize;
+        for res in results {
+            match res {
+                SystemResponse::WriteCasOk { .. } => ok_count += 1,
+                SystemResponse::WriteCasConflict(info) => {
+                    conflict_count += 1;
+                    assert!(info.exists);
+                    assert_eq!(info.expected_base, None);
+                    assert!(info.current_base.is_some());
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+        assert_eq!(ok_count, 1);
+        assert_eq!(conflict_count, WORKERS - 1);
+        assert_eq!(
+            svc.write_locks.len(),
+            0,
+            "per-path lock table must clean up after creates complete"
         );
     }
 }
