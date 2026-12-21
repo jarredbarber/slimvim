@@ -1,11 +1,15 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+use ropey::Rope;
 use slimvim_core::{
-    ByteRange, DeleteDirection, EditIntent, KeyChord, KeyCode, KeyModifiers, Selection,
-    SplitDirection, TextIntent, Workspace,
+    Buffer, BufferId, ByteRange, DeleteDirection, EditIntent, KeyChord, KeyCode, KeyModifiers,
+    Selection, SplitDirection, TextIntent, Workspace, rope_line_content_byte_len,
 };
+use slimvim_plugins::mode_vim::motion::line_bounds;
+use slimvim_plugins::mode_vim::search::find_next_match;
 use slimvim_plugins::mode_vim::{
-    ExCommand, ModeVimPlugin, Motion, Operator, RegisterKind, RegisterStore, TextObject, VimMode,
+    ExCommand, ModeVimPlugin, Motion, Operator, RegisterKind, RegisterStore, SearchDirection,
+    TextObject, VimMode,
 };
 use slimvim_plugins::{
     FocusTarget, HostBootstrap, OverlayItem, OverlayKind, OverlaySpec, Plugin, PluginContext,
@@ -807,4 +811,256 @@ fn review_fixes_cw_post_delete_crlf_and_outer_pair() {
     );
     type_str(&mut host_pair, "l2di(", 10);
     assert_eq!(active_text(&host_pair), "(a)");
+}
+
+#[test]
+fn search_chunks_cross_boundary_multibyte_wrap_and_edge_cases() {
+    // Empty rope and edge cases
+    let empty = Rope::new();
+    assert_eq!(
+        find_next_match(&empty, "a", 0, SearchDirection::Forward, 1),
+        None
+    );
+    assert_eq!(
+        find_next_match(&empty, "", 0, SearchDirection::Forward, 1),
+        None
+    );
+
+    let short = Rope::from_str("abc");
+    assert_eq!(
+        find_next_match(&short, "", 0, SearchDirection::Forward, 1),
+        None
+    );
+    assert_eq!(
+        find_next_match(&short, "a", 0, SearchDirection::Forward, 0),
+        None
+    );
+    assert_eq!(
+        find_next_match(&short, "abcd", 0, SearchDirection::Forward, 1),
+        None
+    );
+
+    // Build a >4KB multi-chunk rope and verify chunk boundaries exist
+    let needle = "🦀alpha🎉beta";
+    let mut raw = "x".repeat(6000);
+    let probe = Rope::from_str(&raw);
+    let chunk_count = probe.chunks().count();
+    assert!(
+        chunk_count >= 4,
+        "expected >=4 rope chunks for >4KB buffer, got {chunk_count}"
+    );
+    let first_boundary = probe.chunks().next().map_or(0, str::len);
+    let second_boundary = first_boundary
+        + probe.chunks().nth(1).map_or(0, str::len);
+    assert!(first_boundary > 20 && second_boundary > first_boundary + 20);
+
+    // Place matches: near start (byte 2), straddling first chunk boundary, straddling second chunk boundary, and near end
+    let pos0 = 2usize;
+    let pos1 = first_boundary.saturating_sub(5);
+    let pos2 = second_boundary.saturating_sub(6);
+    let pos3 = raw.len().saturating_sub(needle.len() + 3);
+    raw.replace_range(pos0..pos0 + needle.len(), needle);
+    raw.replace_range(pos1..pos1 + needle.len(), needle);
+    raw.replace_range(pos2..pos2 + needle.len(), needle);
+    raw.replace_range(pos3..pos3 + needle.len(), needle);
+
+    let rope = Rope::from_str(&raw);
+    assert!(rope.chunks().count() >= 4);
+
+    // Verify pos1 and pos2 actually straddle rope chunk boundaries
+    let mut offset = 0usize;
+    let mut boundaries = Vec::new();
+    for c in rope.chunks() {
+        offset += c.len();
+        boundaries.push(offset);
+    }
+    assert!(
+        boundaries
+            .iter()
+            .any(|&b| pos1 < b && b < pos1 + needle.len()),
+        "pos1 should straddle a chunk boundary"
+    );
+    assert!(
+        boundaries
+            .iter()
+            .any(|&b| pos2 < b && b < pos2 + needle.len()),
+        "pos2 should straddle a chunk boundary"
+    );
+
+    // Forward search from 0 -> pos0 -> pos1 -> pos2 -> pos3 -> wraps to pos0
+    assert_eq!(
+        find_next_match(&rope, needle, 0, SearchDirection::Forward, 1),
+        Some(pos0)
+    );
+    assert_eq!(
+        find_next_match(&rope, needle, pos0, SearchDirection::Forward, 1),
+        Some(pos1)
+    );
+    assert_eq!(
+        find_next_match(&rope, needle, pos1, SearchDirection::Forward, 1),
+        Some(pos2)
+    );
+    assert_eq!(
+        find_next_match(&rope, needle, pos2, SearchDirection::Forward, 1),
+        Some(pos3)
+    );
+    assert_eq!(
+        find_next_match(&rope, needle, pos3, SearchDirection::Forward, 1),
+        Some(pos0)
+    );
+
+    // Forward with count > 1 and count > total matches (wrap modulo 4)
+    assert_eq!(
+        find_next_match(&rope, needle, pos0, SearchDirection::Forward, 3),
+        Some(pos3)
+    );
+    assert_eq!(
+        find_next_match(&rope, needle, pos0, SearchDirection::Forward, 6),
+        Some(pos2)
+    );
+
+    // Backward search from pos0 wraps to pos3, and steps backward across chunk boundaries
+    assert_eq!(
+        find_next_match(&rope, needle, pos0, SearchDirection::Backward, 1),
+        Some(pos3)
+    );
+    assert_eq!(
+        find_next_match(&rope, needle, pos3, SearchDirection::Backward, 1),
+        Some(pos2)
+    );
+    assert_eq!(
+        find_next_match(&rope, needle, pos2, SearchDirection::Backward, 1),
+        Some(pos1)
+    );
+    assert_eq!(
+        find_next_match(&rope, needle, pos1, SearchDirection::Backward, 1),
+        Some(pos0)
+    );
+    // Match starting strictly before from_byte whose body crosses from_byte
+    assert_eq!(
+        find_next_match(&rope, needle, pos1 + 3, SearchDirection::Backward, 1),
+        Some(pos1)
+    );
+    // Backward with count > total matches
+    assert_eq!(
+        find_next_match(&rope, needle, pos3, SearchDirection::Backward, 6),
+        Some(pos1)
+    );
+    // Out-of-bounds from_byte clamps safely
+    assert_eq!(
+        find_next_match(
+            &rope,
+            needle,
+            rope.len_bytes() + 50,
+            SearchDirection::Forward,
+            1
+        ),
+        Some(pos0)
+    );
+    assert_eq!(
+        find_next_match(
+            &rope,
+            needle,
+            rope.len_bytes() + 50,
+            SearchDirection::Backward,
+            1
+        ),
+        Some(pos3)
+    );
+
+    // Pattern spanning >2 chunks (long 2500-byte needle)
+    let long_needle = format!("A{}Z", "y".repeat(2500));
+    let mut long_raw = "q".repeat(1500);
+    let long_pos = long_raw.len();
+    long_raw.push_str(&long_needle);
+    long_raw.push_str(&"q".repeat(1500));
+    let long_rope = Rope::from_str(&long_raw);
+    assert!(long_rope.chunks().count() >= 4);
+    assert_eq!(
+        find_next_match(&long_rope, &long_needle, 0, SearchDirection::Forward, 1),
+        Some(long_pos)
+    );
+    assert_eq!(
+        find_next_match(
+            &long_rope,
+            &long_needle,
+            long_pos + 10,
+            SearchDirection::Backward,
+            1
+        ),
+        Some(long_pos)
+    );
+
+    // Single-byte needle (overlap == 0) at exact chunk boundary and wrap-around
+    let mut single_raw = ".".repeat(5000);
+    let single_probe = Rope::from_str(&single_raw);
+    let b1 = single_probe.chunks().next().map_or(0, str::len);
+    single_raw.replace_range(b1..b1 + 1, "!");
+    single_raw.replace_range(b1 - 1..b1, "?");
+    let single_rope = Rope::from_str(&single_raw);
+    assert_eq!(
+        find_next_match(&single_rope, "!", 0, SearchDirection::Forward, 1),
+        Some(b1)
+    );
+    assert_eq!(
+        find_next_match(&single_rope, "!", b1, SearchDirection::Forward, 1),
+        Some(b1)
+    );
+    assert_eq!(
+        find_next_match(&single_rope, "?", b1, SearchDirection::Backward, 1),
+        Some(b1 - 1)
+    );
+    assert_eq!(
+        find_next_match(&single_rope, "?", 0, SearchDirection::Backward, 1),
+        Some(b1 - 1)
+    );
+
+    // End-to-end ModeVimPlugin `/`, `n`, `N`, `?` over the >4KB multi-chunk buffer
+    let uri = Uri::mem("test/large_search.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, &raw);
+    type_str(&mut host, &format!("/{needle}\n"), 10);
+    assert_eq!(active_sel(&host).head, pos0);
+    type_str(&mut host, "n", 30);
+    assert_eq!(active_sel(&host).head, pos1);
+    type_str(&mut host, "2n", 40);
+    assert_eq!(active_sel(&host).head, pos3);
+    type_str(&mut host, "N", 50);
+    assert_eq!(active_sel(&host).head, pos2);
+    type_str(&mut host, &format!("?{needle}\n"), 60);
+    assert_eq!(active_sel(&host).head, pos1);
+}
+
+#[test]
+fn crlf_line_lengths_and_motions_match_core_buffer_line_content_byte_len() {
+    let text = "abc\r\né🦀\r\n\r\nlf_line\nlast";
+    let rope = Rope::from_str(text);
+    let uri = Uri::mem("test/crlf_lines.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let buf = Buffer::new(BufferId(1), uri.clone(), text);
+
+    for line_idx in 0..rope.len_lines() {
+        let (start, content_end, _) = line_bounds(&rope, line_idx);
+        let slice = rope.get_line(line_idx).unwrap_or_else(|| panic!("line {line_idx}"));
+        assert_eq!(
+            content_end.saturating_sub(start),
+            rope_line_content_byte_len(slice)
+        );
+        assert_eq!(
+            Some(content_end.saturating_sub(start)),
+            buf.line_content_byte_len(line_idx)
+        );
+    }
+
+    let mut host = setup_host_with_text(uri, text);
+    // `$` on line 0 ("abc\r\n") lands on `'c'` (byte 2)
+    type_str(&mut host, "$", 10);
+    assert_eq!(active_sel(&host).head, 2);
+    // `j$` on line 1 ("é🦀\r\n") lands on `'🦀'` (after "abc\r\né" = 5 + 2 = 7)
+    type_str(&mut host, "j$", 20);
+    assert_eq!(active_sel(&host).head, 7);
+    // `j` onto empty CRLF line 2 ("\r\n") lands at start of line 2
+    type_str(&mut host, "j", 30);
+    assert_eq!(active_sel(&host).head, "abc\r\né🦀\r\n".len());
+    // `A!` on CRLF line inserts before `\r\n`
+    type_str(&mut host, "ggA!\x1b", 40);
+    assert_eq!(active_text(&host), "abc!\r\né🦀\r\n\r\nlf_line\nlast");
 }
