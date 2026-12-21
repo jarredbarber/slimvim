@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use slimvim_protocol::{
     BaseRevision, ConfigFile, ErrorCode, FileMetadata, LspStreamCancel, LspStreamChunk,
@@ -20,49 +19,16 @@ use crate::provider::{
     SystemStream, WriteCasResult,
 };
 use crate::search_service::{SearchParams, run_search};
+use crate::task_guard::{
+    CANCEL_REAP_TIMEOUT, DoneGuard, TokenCleanupGuard, TrackedTask, cancel_all_tracked_sync,
+};
 use crate::watch_service::WatchManager;
 
 const LOCAL_WATCH_CONN_ID: u64 = 1;
 const WATCH_CHANNEL_CAP: usize = 256;
 const STREAM_CHANNEL_CAP: usize = 256;
-const CANCEL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
-struct ActiveTask {
-    token: u64,
-    cancel_tx: watch::Sender<bool>,
-    done_rx: watch::Receiver<bool>,
-    stream_tx: mpsc::Sender<Result<SystemResponse, SystemError>>,
-    abort_handle: tokio::task::AbortHandle,
-}
-
-struct DoneGuard(watch::Sender<bool>);
-
-impl Drop for DoneGuard {
-    fn drop(&mut self) {
-        let _ = self.0.send(true);
-    }
-}
-
-struct TaskCleanupGuard {
-    active_tasks: Arc<Mutex<HashMap<RequestId, ActiveTask>>>,
-    req_id: RequestId,
-    token: u64,
-}
-
-impl Drop for TaskCleanupGuard {
-    fn drop(&mut self) {
-        let mut guard = self
-            .active_tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard
-            .get(&self.req_id)
-            .is_some_and(|entry| entry.token == self.token)
-        {
-            guard.remove(&self.req_id);
-        }
-    }
-}
+type StreamTx = mpsc::Sender<Result<SystemResponse, SystemError>>;
 
 /// In-process `SystemProvider` executing directly against the local filesystem and host processes.
 pub struct LocalSystem {
@@ -71,7 +37,7 @@ pub struct LocalSystem {
     lsp_manager: LspStreamManager,
     events_tx: broadcast::Sender<SystemEvent>,
     watch_forwarder: tokio::task::AbortHandle,
-    active_tasks: Arc<Mutex<HashMap<RequestId, ActiveTask>>>,
+    active_tasks: Arc<Mutex<HashMap<RequestId, TrackedTask<StreamTx>>>>,
     next_id: AtomicU64,
     next_task_token: AtomicU64,
     rg_bin: String,
@@ -196,12 +162,8 @@ impl LocalSystem {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let join_handle = tokio::spawn(async move {
-            let _done = DoneGuard(done_tx);
-            let _cleanup = TaskCleanupGuard {
-                active_tasks,
-                req_id: id_for_task.clone(),
-                token,
-            };
+            let _done = DoneGuard::new(done_tx);
+            let _cleanup = TokenCleanupGuard::new(active_tasks, id_for_task.clone(), token);
             let fut = make_future(id_for_task, outbound_tx, cancel_rx);
             let forwarder = async move {
                 while let Some(env) = outbound_rx.recv().await {
@@ -215,12 +177,12 @@ impl LocalSystem {
 
         guard.insert(
             req_id.clone(),
-            ActiveTask {
+            TrackedTask {
                 token,
                 cancel_tx,
                 done_rx,
-                stream_tx,
                 abort_handle: join_handle.abort_handle(),
+                extra: stream_tx,
             },
         );
         drop(guard);
@@ -235,14 +197,7 @@ impl Drop for LocalSystem {
             .unregister_connection(LOCAL_WATCH_CONN_ID);
         self.lsp_manager.cancel_all_sync();
         self.watch_forwarder.abort();
-        let mut guard = self
-            .active_tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (_, task) in guard.drain() {
-            let _ = task.cancel_tx.send(true);
-            task.abort_handle.abort();
-        }
+        cancel_all_tracked_sync(&self.active_tasks);
     }
 }
 
@@ -468,14 +423,8 @@ impl SystemProvider for LocalSystem {
             };
 
             if let Some(mut task) = active {
-                let _ = task.cancel_tx.send(true);
-                if tokio::time::timeout(CANCEL_REAP_TIMEOUT, task.done_rx.wait_for(|&done| done))
-                    .await
-                    .is_err()
-                {
-                    task.abort_handle.abort();
-                }
-                let _ = task.stream_tx.send(Err(SystemError::Canceled)).await;
+                task.cancel_and_reap(CANCEL_REAP_TIMEOUT).await;
+                let _ = task.extra.try_send(Err(SystemError::Canceled));
             }
 
             Ok(target_id)

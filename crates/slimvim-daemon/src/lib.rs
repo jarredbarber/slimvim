@@ -1,7 +1,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 pub use slimvim_system::{
-    exec_service, file_service, lsp_service, path_guard, search_service, watch_service,
+    DEFAULT_MAX_FILE_BYTES, exec_service, file_service, lsp_service, path_guard, search_service,
+    watch_service,
 };
 pub mod ws;
 
@@ -21,7 +22,6 @@ use crate::ws::ws_upgrade_handler;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8086;
-pub const DEFAULT_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_RG_BIN: &str = "rg";
 pub const HEALTH_ROUTE: &str = "/health";
 pub const WS_ROUTE: &str = "/ws";

@@ -12,9 +12,11 @@ use slimvim_protocol::{
     ErrorCode, JSONRPC_VERSION, LspStreamChunk, ProtocolError, RequestId, SystemRequest,
     SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope, WatchEvent,
 };
-use slimvim_system::SystemEvent;
 use slimvim_system::config_service::load_workspace_config_response;
-use std::time::Duration;
+use slimvim_system::task_guard::{
+    CANCEL_REAP_TIMEOUT, DoneGuard, TokenCleanupGuard, TrackedTask, cancel_all_tracked_sync,
+};
+use slimvim_system::{SystemEvent, ws_payload_limit};
 
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::debug;
@@ -28,46 +30,9 @@ const OUTBOUND_CHANNEL_CAP: usize = 512;
 const WATCH_CHANNEL_CAP: usize = 256;
 const LSP_EVENT_CHANNEL_CAP: usize = 512;
 const LSP_STDIN_CHANNEL_CAP: usize = 512;
-const CANCEL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
-
-struct ActiveTask {
-    token: u64,
-    cancel_tx: watch::Sender<bool>,
-    done_rx: watch::Receiver<bool>,
-    abort_handle: tokio::task::AbortHandle,
-}
-
-struct DoneGuard(watch::Sender<bool>);
-
-impl Drop for DoneGuard {
-    fn drop(&mut self) {
-        let _ = self.0.send(true);
-    }
-}
-
-struct RequestCleanupGuard {
-    active_requests: Arc<Mutex<HashMap<RequestId, ActiveTask>>>,
-    req_id: RequestId,
-    token: u64,
-}
-
-impl Drop for RequestCleanupGuard {
-    fn drop(&mut self) {
-        let mut guard = self
-            .active_requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard
-            .get(&self.req_id)
-            .is_some_and(|entry| entry.token == self.token)
-        {
-            guard.remove(&self.req_id);
-        }
-    }
-}
 
 fn spawn_tracked_request<F, Fut>(
-    active_requests: &Arc<Mutex<HashMap<RequestId, ActiveTask>>>,
+    active_requests: &Arc<Mutex<HashMap<RequestId, TrackedTask>>>,
     next_token: &AtomicU64,
     req_id: RequestId,
     make_future: F,
@@ -87,27 +52,23 @@ fn spawn_tracked_request<F, Fut>(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let join_handle = tokio::spawn(async move {
-            let _done = DoneGuard(done_tx);
-            let _cleanup = RequestCleanupGuard {
-                active_requests: active_clone,
-                req_id: id_for_task,
-                token,
-            };
+            let _done = DoneGuard::new(done_tx);
+            let _cleanup = TokenCleanupGuard::new(active_clone, id_for_task, token);
             fut.await;
         });
         guard.insert(
             req_id,
-            ActiveTask {
+            TrackedTask {
                 token,
                 cancel_tx,
                 done_rx,
                 abort_handle: join_handle.abort_handle(),
+                extra: (),
             },
         )
     };
     if let Some(prev) = replaced {
-        let _ = prev.cancel_tx.send(true);
-        prev.abort_handle.abort();
+        prev.cancel_and_abort();
     }
 }
 
@@ -259,13 +220,10 @@ pub(crate) async fn ws_upgrade_handler(
             .into_response();
     }
 
-    let ws_payload_limit = usize::try_from(state.config.max_file_bytes)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(2)
-        .max(32 * 1024 * 1024);
+    let limit = ws_payload_limit(state.config.max_file_bytes);
 
-    ws.max_message_size(ws_payload_limit)
-        .max_frame_size(ws_payload_limit)
+    ws.max_message_size(limit)
+        .max_frame_size(limit)
         .on_upgrade(move |socket| serve_ws(socket, state))
         .into_response()
 }
@@ -338,7 +296,7 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
         }
     });
 
-    let active_requests: Arc<Mutex<HashMap<RequestId, ActiveTask>>> =
+    let active_requests: Arc<Mutex<HashMap<RequestId, TrackedTask>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let next_task_token = AtomicU64::new(1);
 
@@ -397,16 +355,7 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
                             guard.remove(&target_id)
                         };
                         if let Some(mut task) = active_task {
-                            let _ = task.cancel_tx.send(true);
-                            if tokio::time::timeout(
-                                CANCEL_REAP_TIMEOUT,
-                                task.done_rx.wait_for(|&done| done),
-                            )
-                            .await
-                            .is_err()
-                            {
-                                task.abort_handle.abort();
-                            }
+                            task.cancel_and_reap(CANCEL_REAP_TIMEOUT).await;
                         }
                         let _ = outbound_tx
                             .send(SystemResponseEnvelope::new(
@@ -523,15 +472,7 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
     drop(lsp_stdin_tx);
     lsp_stdin_task.abort();
     lsp_manager.shutdown_all().await;
-    {
-        let mut guard = active_requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (_, task) in guard.drain() {
-            let _ = task.cancel_tx.send(true);
-            task.abort_handle.abort();
-        }
-    }
+    cancel_all_tracked_sync(&active_requests);
     lsp_forwarder.abort();
     watch_forwarder.abort();
     writer_task.abort();
@@ -649,6 +590,7 @@ async fn dispatch_request(
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+    use std::time::Duration;
 
     #[test]
     fn validate_ws_origin_accepts_and_rejects_correctly() {
@@ -814,7 +756,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn spawn_tracked_request_cleans_up_fast_and_replaced_tasks() {
-        let active_requests: Arc<Mutex<HashMap<RequestId, ActiveTask>>> =
+        let active_requests: Arc<Mutex<HashMap<RequestId, TrackedTask>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let next_task_token = AtomicU64::new(1);
 

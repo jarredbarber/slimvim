@@ -4,7 +4,6 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use slimvim_protocol::{
     ErrorCode, LspStreamCancel, LspStreamChunk, LspStreamExit, LspStreamStart, ProtocolError, Uri,
@@ -16,46 +15,12 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot, watch};
 use crate::file_service::FileServiceError;
 use crate::path_guard::resolve_candidate_within_canon_root;
 use crate::provider::{SystemError, SystemEvent};
+use crate::task_guard::{
+    CANCEL_REAP_TIMEOUT, DoneGuard, TokenCleanupGuard, TrackedTask, cancel_all_tracked_sync,
+};
 use crate::utf8_stream::{PipeRead, Utf8Pipe};
 
-const CANCEL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
-
-struct ActiveLspStream {
-    token: u64,
-    stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
-    cancel_tx: watch::Sender<bool>,
-    done_rx: watch::Receiver<bool>,
-    abort_handle: tokio::task::AbortHandle,
-}
-
-struct DoneGuard(watch::Sender<bool>);
-
-impl Drop for DoneGuard {
-    fn drop(&mut self) {
-        let _ = self.0.send(true);
-    }
-}
-
-struct StreamCleanupGuard {
-    streams: Arc<Mutex<HashMap<u64, ActiveLspStream>>>,
-    stream_id: u64,
-    token: u64,
-}
-
-impl Drop for StreamCleanupGuard {
-    fn drop(&mut self) {
-        let mut guard = self
-            .streams
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard
-            .get(&self.stream_id)
-            .is_some_and(|entry| entry.token == self.token)
-        {
-            guard.remove(&self.stream_id);
-        }
-    }
-}
+type ActiveLspStream = TrackedTask<Arc<AsyncMutex<Option<ChildStdin>>>>;
 
 /// Manages local language-server stdio subprocesses within a canonical workspace root.
 #[derive(Clone)]
@@ -170,12 +135,8 @@ impl LspStreamManager {
         }
 
         let join_handle = tokio::spawn(async move {
-            let _done = DoneGuard(done_tx);
-            let _cleanup = StreamCleanupGuard {
-                streams: streams_ref,
-                stream_id,
-                token,
-            };
+            let _done = DoneGuard::new(done_tx);
+            let _cleanup = TokenCleanupGuard::new(streams_ref, stream_id, token);
             let _ = ready_rx.await;
             run_lsp_stdio_loop(
                 stream_id,
@@ -190,12 +151,12 @@ impl LspStreamManager {
 
         guard.insert(
             stream_id,
-            ActiveLspStream {
+            TrackedTask {
                 token,
-                stdin,
                 cancel_tx,
                 done_rx,
                 abort_handle: join_handle.abort_handle(),
+                extra: stdin,
             },
         );
         drop(guard);
@@ -219,7 +180,7 @@ impl LspStreamManager {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard
                 .get(&chunk.stream_id)
-                .map(|entry| Arc::clone(&entry.stdin))
+                .map(|entry| Arc::clone(&entry.extra))
         }
         .ok_or_else(|| {
             SystemError::from_protocol(ProtocolError {
@@ -277,16 +238,10 @@ impl LspStreamManager {
         };
 
         {
-            let mut stdin_guard = stream.stdin.lock().await;
+            let mut stdin_guard = stream.extra.lock().await;
             *stdin_guard = None;
         }
-        let _ = stream.cancel_tx.send(true);
-        if tokio::time::timeout(CANCEL_REAP_TIMEOUT, stream.done_rx.wait_for(|&done| done))
-            .await
-            .is_err()
-        {
-            stream.abort_handle.abort();
-        }
+        stream.cancel_and_reap(CANCEL_REAP_TIMEOUT).await;
 
         Ok(cancel.stream_id)
     }
@@ -302,28 +257,15 @@ impl LspStreamManager {
 
         for mut stream in streams {
             {
-                let mut stdin_guard = stream.stdin.lock().await;
+                let mut stdin_guard = stream.extra.lock().await;
                 *stdin_guard = None;
             }
-            let _ = stream.cancel_tx.send(true);
-            if tokio::time::timeout(CANCEL_REAP_TIMEOUT, stream.done_rx.wait_for(|&done| done))
-                .await
-                .is_err()
-            {
-                stream.abort_handle.abort();
-            }
+            stream.cancel_and_reap(CANCEL_REAP_TIMEOUT).await;
         }
     }
 
     pub fn cancel_all_sync(&self) {
-        let mut guard = self
-            .streams
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (_, stream) in guard.drain() {
-            let _ = stream.cancel_tx.send(true);
-            stream.abort_handle.abort();
-        }
+        cancel_all_tracked_sync(&self.streams);
     }
 
     #[must_use]

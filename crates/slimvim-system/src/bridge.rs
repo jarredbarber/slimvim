@@ -9,6 +9,7 @@ use slimvim_protocol::{
 use tokio::sync::{broadcast, mpsc};
 
 use crate::provider::{SystemError, SystemProvider, WriteCasResult};
+use crate::task_guard::{TaskToken, TokenCleanupGuard};
 
 const BRIDGE_CHANNEL_CAP: usize = 512;
 
@@ -17,24 +18,9 @@ struct ActiveBridgeTask {
     abort_handle: tokio::task::AbortHandle,
 }
 
-struct OwnedBridgeTaskCleanupGuard {
-    active_tasks: Arc<Mutex<HashMap<RequestId, ActiveBridgeTask>>>,
-    req_id: RequestId,
-    token: u64,
-}
-
-impl Drop for OwnedBridgeTaskCleanupGuard {
-    fn drop(&mut self) {
-        let mut guard = self
-            .active_tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard
-            .get(&self.req_id)
-            .is_some_and(|entry| entry.token == self.token)
-        {
-            guard.remove(&self.req_id);
-        }
+impl TaskToken for ActiveBridgeTask {
+    fn token(&self) -> u64 {
+        self.token
     }
 }
 
@@ -118,11 +104,7 @@ impl SystemBridge {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
             let join_handle = tokio::spawn(async move {
-                let _cleanup = OwnedBridgeTaskCleanupGuard {
-                    active_tasks,
-                    req_id: task_key,
-                    token,
-                };
+                let _cleanup = TokenCleanupGuard::new(active_tasks, task_key, token);
                 dispatch_envelope_inner(
                     provider.as_ref(),
                     envelope,
