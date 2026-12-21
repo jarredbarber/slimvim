@@ -13,6 +13,8 @@ pub const FONT_NERD_SYMBOLS: u8 = 1;
 const INITIAL_ATLAS_SIZE: u32 = 1024;
 const MAX_ATLAS_SIZE: u32 = 2048;
 const GLYPH_PADDING: u32 = 1;
+const DEFAULT_FONT_SIZE_CSS: f32 = 14.0;
+const DEFAULT_LINE_HEIGHT: f32 = 1.25;
 pub const MIN_DPR: f32 = 0.25;
 
 #[inline]
@@ -264,8 +266,28 @@ impl GlyphAtlas {
 
     pub fn set_metrics(&mut self, font_size_css: f32, line_height: f32, dpr: f32) -> bool {
         let clamped_dpr = clamp_dpr(dpr);
-        let px = (font_size_css.max(6.0) * clamped_dpr).round().max(2.0);
-        let lh = line_height.clamp(0.8, 3.0);
+        let safe_font_size = if font_size_css.is_finite() && font_size_css > 0.0 {
+            font_size_css
+        } else {
+            DEFAULT_FONT_SIZE_CSS
+        };
+        let safe_line_height = if line_height.is_finite() && line_height > 0.0 {
+            line_height
+        } else {
+            DEFAULT_LINE_HEIGHT
+        };
+        let raw_px = safe_font_size.max(6.0) * clamped_dpr;
+        let px = if raw_px.is_finite() {
+            raw_px.round().max(2.0)
+        } else {
+            DEFAULT_FONT_SIZE_CSS
+        };
+        let px = if px.is_finite() {
+            px
+        } else {
+            DEFAULT_FONT_SIZE_CSS
+        };
+        let lh = safe_line_height.clamp(0.8, 3.0);
         if (self.font_size_px - px).abs() < 0.01
             && (self.line_height - lh).abs() < 0.001
             && !self.entries.is_empty()

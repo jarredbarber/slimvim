@@ -282,6 +282,8 @@ impl RenderFrame {
                 cw,
                 ch,
                 baseline,
+                gutter_cols,
+                theme.gutter_bg,
                 row_default_bg,
                 &prim_metrics,
                 cursor_col,
@@ -330,6 +332,8 @@ impl RenderFrame {
                 cw,
                 ch,
                 baseline,
+                0,
+                theme.status_bg,
                 theme.status_bg,
                 &prim_metrics,
                 None,
@@ -354,6 +358,8 @@ impl RenderFrame {
         cw: f32,
         ch: f32,
         baseline: f32,
+        gutter_cols: usize,
+        gutter_bg: u32,
         row_default_bg: u32,
         prim_metrics: &PrimitiveMetrics,
         cursor_col: Option<usize>,
@@ -368,7 +374,12 @@ impl RenderFrame {
 
         for (col, cell) in row_cells.iter().enumerate() {
             let x = col as f32 * cw;
-            if cell.bg != row_default_bg {
+            let col_default_bg = if col < gutter_cols {
+                gutter_bg
+            } else {
+                row_default_bg
+            };
+            if cell.bg != col_default_bg {
                 let c = rgb_to_rgba_f32(cell.bg);
                 self.bg_instances
                     .extend_from_slice(&[x, y, cw, ch, c[0], c[1], c[2], c[3]]);
@@ -440,7 +451,6 @@ impl RenderFrame {
             row_cells,
             cw,
             cursor_col,
-            false,
             atlas,
             faces,
             scratch_buf,
@@ -633,7 +643,7 @@ fn build_row_text_cells(
         }
     }
 
-    if cursor_col.is_none() && cursor_byte >= line_start && cursor_byte <= line_end {
+    if cursor_col.is_none() && cursor_byte == line_end {
         let vis_idx = logical_col.saturating_sub(scroll_col);
         if logical_col >= scroll_col && vis_idx < text_cols {
             cursor_col = Some(gutter_cols.saturating_add(vis_idx));

@@ -4,7 +4,8 @@ use slimvim_core::{
     Buffer, BufferId, BufferRevision, Decoration, DecorationId, DecorationKind, DecorationOp,
     DeleteDirection, EditIntent, EditOrigin, FoldRange, KeyChord, KeyCode, KeyModifiers,
     MappingBias, Selection, SelectionSet, SplitDirection, StaleRevisionError, SyntaxEngine,
-    TextChange, TextIntent, Transaction, Viewport, VirtualLine, Workspace,
+    TextChange, TextIntent, Transaction, Viewport, VirtualLine, Workspace, str_utf8_to_utf16,
+    str_utf16_to_utf8,
 };
 use slimvim_protocol::{BaseRevision, Uri};
 use slimvim_syntax::{SyntaxLanguage, SyntaxSession};
@@ -111,7 +112,7 @@ fn undo_tree_supports_branching_and_does_not_record_undo_as_edit() {
 
     // Undo once -> "ab", revision advances monotonically, no new undo branch created
     let u1 = buf
-        .undo(None)
+        .undo()
         .unwrap_or_else(|e| panic!("undo 1: {e}"))
         .unwrap_or_else(|| panic!("expected undo step"));
     assert_eq!(u1.to_rev, BufferRevision(3));
@@ -127,16 +128,16 @@ fn undo_tree_supports_branching_and_does_not_record_undo_as_edit() {
     assert_eq!(buf.text(), "abd");
 
     // Undo back to "ab"
-    buf.undo(None).unwrap_or_else(|e| panic!("undo 2: {e}"));
+    buf.undo().unwrap_or_else(|e| panic!("undo 2: {e}"));
     assert_eq!(buf.text(), "ab");
     assert_eq!(buf.undo_tree().current_children_count(), 2);
 
     // Default redo goes to last active branch ("abd")
-    buf.redo(None).unwrap_or_else(|e| panic!("redo: {e}"));
+    buf.redo().unwrap_or_else(|e| panic!("redo: {e}"));
     assert_eq!(buf.text(), "abd");
 
     // Undo and explicitly redo branch 0 ("abc")
-    buf.undo(None).unwrap_or_else(|e| panic!("undo 3: {e}"));
+    buf.undo().unwrap_or_else(|e| panic!("undo 3: {e}"));
     buf.redo_branch(0)
         .unwrap_or_else(|e| panic!("redo branch 0: {e}"));
     assert_eq!(buf.text(), "abc");
@@ -794,12 +795,12 @@ fn edit_intents_and_property_fuzz_invariants_hold() {
     for step in 0..200u32 {
         let choice = next_u64() % 10;
         if choice < 2 && buf.undo_tree().can_undo() {
-            buf.undo(None).unwrap_or_else(|e| panic!("undo at {step}: {e}"));
+            buf.undo().unwrap_or_else(|e| panic!("undo at {step}: {e}"));
             reference = buf.text();
             continue;
         }
         if choice == 2 && buf.undo_tree().can_redo() {
-            buf.redo(None).unwrap_or_else(|e| panic!("redo at {step}: {e}"));
+            buf.redo().unwrap_or_else(|e| panic!("redo at {step}: {e}"));
             reference = buf.text();
             continue;
         }
@@ -831,4 +832,239 @@ fn edit_intents_and_property_fuzz_invariants_hold() {
         let u16_off = buf.utf8_byte_to_utf16(probe);
         assert_eq!(buf.utf16_to_utf8_byte(u16_off), probe);
     }
+}
+
+#[test]
+fn visual_projection_soft_wrap_boundary_maps_to_next_wrapped_row() {
+    let mut ws = Workspace::new();
+    let uri = Uri::mem("wrap_boundary").unwrap_or_else(|e| panic!("uri: {e}"));
+    let (buf_id, view_id) = ws
+        .open_buffer(uri, "0123456789abcdefghij\nsecond", None, None)
+        .unwrap_or_else(|e| panic!("open: {e}"));
+
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .viewport(Viewport {
+                scroll_line: 0,
+                scroll_col: 0,
+                width_cols: 10,
+                height_rows: 5,
+                soft_wrap: true,
+            })
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap_or_else(|e| panic!("vp: {e}"));
+
+    let buf = ws.buffer(buf_id).unwrap_or_else(|| panic!("buf"));
+    let view = ws.view(view_id).unwrap_or_else(|| panic!("view"));
+    let proj = view.project_viewport(buf);
+
+    assert_eq!(proj.logical_to_visual(buf, 0, 0), Some((0, 0)));
+    assert_eq!(proj.logical_to_visual(buf, 0, 9), Some((0, 9)));
+    assert_eq!(proj.logical_to_visual(buf, 0, 10), Some((1, 0)));
+    assert_eq!(proj.logical_to_visual(buf, 0, 20), Some((1, 10)));
+    assert_eq!(proj.logical_to_visual(buf, 1, 0), Some((2, 0)));
+    assert_eq!(proj.logical_to_visual(buf, 1, 6), Some((2, 6)));
+
+    // Height-clipped viewport where second wrapped row is off-screen
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .viewport(Viewport {
+                scroll_line: 0,
+                scroll_col: 0,
+                width_cols: 10,
+                height_rows: 1,
+                soft_wrap: true,
+            })
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap_or_else(|e| panic!("vp2: {e}"));
+    let buf = ws.buffer(buf_id).unwrap_or_else(|| panic!("buf"));
+    let view = ws.view(view_id).unwrap_or_else(|| panic!("view"));
+    let clipped = view.project_viewport(buf);
+    assert_eq!(clipped.logical_to_visual(buf, 0, 9), Some((0, 9)));
+    assert_eq!(clipped.logical_to_visual(buf, 0, 10), None);
+
+    // Multi-byte UTF-8 soft-wrap boundary ('é' is 2 bytes, 1 char): 5 chars = 10 bytes wrapped at 3 cols
+    let uri_mb = Uri::mem("wrap_mb").unwrap_or_else(|e| panic!("uri_mb: {e}"));
+    let (mb_buf_id, mb_view_id) = ws
+        .open_buffer(uri_mb, "ééééé", None, None)
+        .unwrap_or_else(|e| panic!("open mb: {e}"));
+    ws.apply_transaction(
+        Transaction::builder(mb_buf_id)
+            .target_view(mb_view_id)
+            .viewport(Viewport {
+                scroll_line: 0,
+                scroll_col: 0,
+                width_cols: 3,
+                height_rows: 4,
+                soft_wrap: true,
+            })
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap_or_else(|e| panic!("vp mb: {e}"));
+    let mb_buf = ws.buffer(mb_buf_id).unwrap_or_else(|| panic!("mb buf"));
+    let mb_view = ws.view(mb_view_id).unwrap_or_else(|| panic!("mb view"));
+    let mb_proj = mb_view.project_viewport(mb_buf);
+    assert_eq!(mb_proj.logical_to_visual(mb_buf, 0, 6), Some((1, 0)));
+    assert_eq!(mb_proj.logical_to_visual(mb_buf, 0, 10), Some((1, 2)));
+}
+
+#[test]
+fn visual_projection_stale_after_buffer_shrink_never_panics() {
+    let mut ws = Workspace::new();
+    let uri = Uri::mem("stale_proj").unwrap_or_else(|e| panic!("uri: {e}"));
+    let (buf_id, view_id) = ws
+        .open_buffer(
+            uri,
+            "0123456789abcdefghij\nline two\nline three\nline four\nline five",
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("open: {e}"));
+
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .viewport(Viewport {
+                scroll_line: 0,
+                scroll_col: 0,
+                width_cols: 10,
+                height_rows: 10,
+                soft_wrap: true,
+            })
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap_or_else(|e| panic!("vp: {e}"));
+
+    let stale_proj = {
+        let buf = ws.buffer(buf_id).unwrap_or_else(|| panic!("buf"));
+        let view = ws.view(view_id).unwrap_or_else(|| panic!("view"));
+        view.project_viewport(buf)
+    };
+
+    // Shrink buffer drastically while holding onto old VisualProjection
+    let total_len = ws.buffer(buf_id).map_or(0, Buffer::len_bytes);
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .replace(0, total_len, "hi")
+            .build(),
+    )
+    .unwrap_or_else(|e| panic!("shrink: {e}"));
+
+    let shrunk_buf = ws.buffer(buf_id).unwrap_or_else(|| panic!("buf"));
+    assert_eq!(stale_proj.logical_to_visual(shrunk_buf, 3, 0), None);
+    assert_eq!(stale_proj.visual_to_logical(shrunk_buf, 5, 0), None);
+    // Row 1 had byte_start=10 > shrunk len 2 -> returns None cleanly
+    assert_eq!(stale_proj.visual_to_logical(shrunk_buf, 1, 0), None);
+    // Row 0 had logical_line=0, byte_start=0 -> clamps safely to shrunk len
+    assert_eq!(stale_proj.visual_to_logical(shrunk_buf, 0, 20), Some((0, 2)));
+    let _ = stale_proj.logical_to_visual(shrunk_buf, 0, 2);
+}
+
+#[test]
+fn workspace_open_buffer_resets_scroll_on_buffer_switch() {
+    let mut ws = Workspace::new();
+    let uri1 = Uri::mem("doc1").unwrap_or_else(|e| panic!("uri1: {e}"));
+    let uri2 = Uri::mem("doc2").unwrap_or_else(|e| panic!("uri2: {e}"));
+
+    let (buf1, view1) = ws
+        .open_buffer(uri1.clone(), "a\nb\nc\nd\ne\nf", None, None)
+        .unwrap_or_else(|e| panic!("open1: {e}"));
+
+    ws.apply_transaction(
+        Transaction::builder(buf1)
+            .target_view(view1)
+            .viewport(Viewport {
+                scroll_line: 4,
+                scroll_col: 12,
+                width_cols: 42,
+                height_rows: 15,
+                soft_wrap: true,
+            })
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap_or_else(|e| panic!("vp: {e}"));
+
+    // Re-opening same URI preserves scroll
+    let (buf1_again, view1_again) = ws
+        .open_buffer(uri1, "", None, None)
+        .unwrap_or_else(|e| panic!("reopen1: {e}"));
+    assert_eq!((buf1_again, view1_again), (buf1, view1));
+    assert_eq!(
+        ws.view(view1).map(|v| (v.viewport.scroll_line, v.viewport.scroll_col)),
+        Some((4, 12))
+    );
+
+    // Switching active_view to a different BufferId resets scroll_line and scroll_col to 0
+    let (buf2, view2) = ws
+        .open_buffer(uri2, "new buffer", None, None)
+        .unwrap_or_else(|e| panic!("open2: {e}"));
+    assert_ne!(buf2, buf1);
+    assert_eq!(view2, view1);
+    let vp = ws.view(view2).map(|v| v.viewport);
+    assert_eq!(
+        vp,
+        Some(Viewport {
+            scroll_line: 0,
+            scroll_col: 0,
+            width_cols: 42,
+            height_rows: 15,
+            soft_wrap: true,
+        })
+    );
+}
+
+#[test]
+fn str_utf8_utf16_helpers_handle_ascii_multibyte_surrogates_and_bounds() {
+    assert_eq!(str_utf8_to_utf16("", 0), 0);
+    assert_eq!(str_utf8_to_utf16("", 10), 0);
+    assert_eq!(str_utf16_to_utf8("", 0), 0);
+    assert_eq!(str_utf16_to_utf8("", 10), 0);
+
+    // 'a' (1B, 1u16), 'é' (2B, 1u16), '中' (3B, 1u16), '🦀' (4B, 2u16), 'z' (1B, 1u16)
+    let s = "aé中🦀z";
+    let valid_pairs = [(0, 0), (1, 1), (3, 2), (6, 3), (10, 5), (11, 6)];
+    for (b, u16_off) in valid_pairs {
+        assert_eq!(str_utf8_to_utf16(s, b), u16_off);
+        assert_eq!(str_utf16_to_utf8(s, u16_off), b);
+    }
+
+    // Mid-UTF-8 byte offsets floor to character start
+    assert_eq!(str_utf8_to_utf16(s, 2), 1); // inside 'é'
+    assert_eq!(str_utf8_to_utf16(s, 4), 2); // inside '中'
+    assert_eq!(str_utf8_to_utf16(s, 5), 2); // inside '中'
+    assert_eq!(str_utf8_to_utf16(s, 7), 3); // inside '🦀'
+    assert_eq!(str_utf8_to_utf16(s, 9), 3); // inside '🦀'
+
+    // Mid-surrogate UTF-16 offset floors to '🦀' start byte
+    assert_eq!(str_utf16_to_utf8(s, 4), 6);
+
+    // Out-of-bounds clamp to end
+    assert_eq!(str_utf8_to_utf16(s, 999), 6);
+    assert_eq!(str_utf16_to_utf8(s, 999), s.len());
+}
+
+#[test]
+fn buffer_line_content_len_handles_lf_crlf_multibyte_and_out_of_bounds() {
+    let uri = Uri::mem("line_len").unwrap_or_else(|e| panic!("uri: {e}"));
+    let buf = Buffer::new(BufferId(1), uri, "abc\r\né🦀\n\nlast");
+    assert_eq!(buf.line_content_byte_len(0), Some(3));
+    assert_eq!(buf.line_content_char_len(0), Some(3));
+    assert_eq!(buf.line_content_byte_len(1), Some(6)); // 'é' (2B) + '🦀' (4B)
+    assert_eq!(buf.line_content_char_len(1), Some(2));
+    assert_eq!(buf.line_content_byte_len(2), Some(0));
+    assert_eq!(buf.line_content_char_len(2), Some(0));
+    assert_eq!(buf.line_content_byte_len(3), Some(4));
+    assert_eq!(buf.line_content_char_len(3), Some(4));
+    assert_eq!(buf.line_content_byte_len(4), None);
+    assert_eq!(buf.line_content_char_len(4), None);
 }
