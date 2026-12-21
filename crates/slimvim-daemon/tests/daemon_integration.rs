@@ -9,8 +9,9 @@ use slimvim_daemon::{
     AppState, DEFAULT_MAX_FILE_BYTES, DaemonConfig, HEALTH_ROUTE, WS_ROUTE, build_router,
 };
 use slimvim_protocol::{
-    BaseRevision, ConfigFile, ErrorCode, RequestId, SystemRequest, SystemRequestEnvelope,
-    SystemResponse, SystemResponseEnvelope, ThemeAppearance, Uri, WatchEvent,
+    BaseRevision, ConfigFile, ErrorCode, LspStreamCancel, LspStreamChunk, LspStreamExit,
+    LspStreamStart, RequestId, SystemRequest, SystemRequestEnvelope, SystemResponse,
+    SystemResponseEnvelope, ThemeAppearance, Uri, WatchEvent,
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -1609,4 +1610,491 @@ async fn search_with_zero_max_results_returns_truncated_without_matches() {
             truncated: true,
         })
     );
+}
+
+async fn recv_lsp_event_until<T>(
+    ws: &mut WsStream,
+    timeout: Duration,
+    mut map_fn: impl FnMut(SystemResponse) -> Option<T>,
+) -> Option<T> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(remaining, ws.next()).await else {
+            return None;
+        };
+        if let Message::Text(txt) = msg {
+            let Ok(env) = serde_json::from_str::<SystemResponseEnvelope>(&txt) else {
+                continue;
+            };
+            if env.id.is_none()
+                && let Some(matched) = map_fn(env.response)
+            {
+                return Some(matched);
+            }
+        }
+    }
+}
+
+async fn send_fire_and_forget(ws: &mut WsStream, id: u64, request: SystemRequest) {
+    let env = SystemRequestEnvelope::new(RequestId::Number(id), request);
+    let text = serde_json::to_string(&env).unwrap_or_else(|e| panic!("serialize req: {e}"));
+    ws.send(Message::Text(text.into()))
+        .await
+        .unwrap_or_else(|e| panic!("ws send: {e}"));
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+#[tokio::test]
+async fn lsp_stream_start_validates_command_root_uri_containment_and_duplicate_stream_ids() {
+    let srv = spawn_daemon(|_| {}).await;
+    let outside = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
+
+    let sub_dir = srv.canon_root.join("pkg");
+    std::fs::create_dir_all(&sub_dir).unwrap_or_else(|e| panic!("mkdir pkg: {e}"));
+    let regular_file = sub_dir.join("lib.rs");
+    std::fs::write(&regular_file, "pub fn x() {}\n").unwrap_or_else(|e| panic!("write file: {e}"));
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), srv.canon_root.join("escape_ws"))
+            .unwrap_or_else(|e| panic!("symlink: {e}"));
+    }
+
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|c| panic!("ws connect: {c}"));
+
+    // Invalid commands
+    for (req_id, bad_cmd) in [(1, ""), (2, "   "), (3, "bad\0cmd"), (4, "bad\ncmd")] {
+        match rpc_call(
+            &mut ws,
+            req_id,
+            SystemRequest::LspStreamStart(LspStreamStart {
+                stream_id: 1,
+                language_id: "rust".to_owned(),
+                command: bad_cmd.to_owned(),
+                args: Vec::new(),
+                root_uri: None,
+            }),
+        )
+        .await
+        {
+            SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::InvalidRequest),
+            other => panic!("expected InvalidRequest for cmd {bad_cmd:?}, got {other:?}"),
+        }
+    }
+
+    // Non-file:// root_uri rejected
+    let mem_uri = Uri::mem("ws").unwrap_or_else(|e| panic!("mem uri: {e}"));
+    match rpc_call(
+        &mut ws,
+        5,
+        SystemRequest::LspStreamStart(LspStreamStart {
+            stream_id: 1,
+            language_id: "rust".to_owned(),
+            command: "python3".to_owned(),
+            args: Vec::new(),
+            root_uri: Some(mem_uri),
+        }),
+    )
+    .await
+    {
+        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::InvalidRequest),
+        other => panic!("expected InvalidRequest for mem:// root_uri, got {other:?}"),
+    }
+
+    // Out-of-root and traversal root_uri rejected with PathOutsideRoot
+    match rpc_call(
+        &mut ws,
+        6,
+        SystemRequest::LspStreamStart(LspStreamStart {
+            stream_id: 1,
+            language_id: "rust".to_owned(),
+            command: "python3".to_owned(),
+            args: Vec::new(),
+            root_uri: Some(file_uri(outside.path())),
+        }),
+    )
+    .await
+    {
+        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::PathOutsideRoot),
+        other => panic!("expected PathOutsideRoot for outside root_uri, got {other:?}"),
+    }
+
+    let traversal_uri = Uri::file(&format!("{}/../outside", srv.canon_root.display()))
+        .unwrap_or_else(|e| panic!("traversal uri: {e}"));
+    match rpc_call(
+        &mut ws,
+        7,
+        SystemRequest::LspStreamStart(LspStreamStart {
+            stream_id: 1,
+            language_id: "rust".to_owned(),
+            command: "python3".to_owned(),
+            args: Vec::new(),
+            root_uri: Some(traversal_uri),
+        }),
+    )
+    .await
+    {
+        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::PathOutsideRoot),
+        other => panic!("expected PathOutsideRoot for traversal root_uri, got {other:?}"),
+    }
+
+    #[cfg(unix)]
+    {
+        match rpc_call(
+            &mut ws,
+            8,
+            SystemRequest::LspStreamStart(LspStreamStart {
+                stream_id: 1,
+                language_id: "rust".to_owned(),
+                command: "python3".to_owned(),
+                args: Vec::new(),
+                root_uri: Some(file_uri(&srv.canon_root.join("escape_ws"))),
+            }),
+        )
+        .await
+        {
+            SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::PathOutsideRoot),
+            other => panic!("expected PathOutsideRoot for escaping symlink, got {other:?}"),
+        }
+    }
+
+    // Regular file as root_uri rejected with InvalidRequest
+    match rpc_call(
+        &mut ws,
+        9,
+        SystemRequest::LspStreamStart(LspStreamStart {
+            stream_id: 1,
+            language_id: "rust".to_owned(),
+            command: "python3".to_owned(),
+            args: Vec::new(),
+            root_uri: Some(file_uri(&regular_file)),
+        }),
+    )
+    .await
+    {
+        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::InvalidRequest),
+        other => panic!("expected InvalidRequest for file root_uri, got {other:?}"),
+    }
+
+    // Valid subdir root_uri spawns inside resolved root and rejects duplicate active stream_id
+    match rpc_call(
+        &mut ws,
+        10,
+        SystemRequest::LspStreamStart(LspStreamStart {
+            stream_id: 77,
+            language_id: "rust".to_owned(),
+            command: "python3".to_owned(),
+            args: vec![
+                "-u".to_owned(),
+                "-c".to_owned(),
+                "import os, time; print(os.getcwd(), flush=True); time.sleep(5)".to_owned(),
+            ],
+            root_uri: Some(file_uri(&sub_dir)),
+        }),
+    )
+    .await
+    {
+        SystemResponse::LspStreamStarted { stream_id } => assert_eq!(stream_id, 77),
+        other => panic!("expected LspStreamStarted, got {other:?}"),
+    }
+
+    let cwd_chunk = recv_lsp_event_until(&mut ws, Duration::from_secs(3), |resp| match resp {
+        SystemResponse::LspStreamChunk(chunk) if chunk.stream_id == 77 && !chunk.is_stderr => {
+            Some(chunk.payload)
+        }
+        _ => None,
+    })
+    .await
+    .unwrap_or_else(|| panic!("expected stdout cwd chunk"));
+    assert_eq!(cwd_chunk.trim(), sub_dir.to_string_lossy());
+
+    // Duplicate stream_id while active rejected
+    match rpc_call(
+        &mut ws,
+        11,
+        SystemRequest::LspStreamStart(LspStreamStart {
+            stream_id: 77,
+            language_id: "rust".to_owned(),
+            command: "python3".to_owned(),
+            args: vec!["-c".to_owned(), "pass".to_owned()],
+            root_uri: None,
+        }),
+    )
+    .await
+    {
+        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::InvalidRequest),
+        other => panic!("expected InvalidRequest for duplicate stream_id, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn lsp_stream_bidirectional_utf8_chunking_stderr_and_exit() {
+    let srv = spawn_daemon(|_| {}).await;
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|c| panic!("ws connect: {c}"));
+
+    // Python mock stdio child:
+    // 1. Writes stderr log
+    // 2. Writes multi-byte UTF-8 emoji 🦀 split across two raw os.write(1, ...) calls
+    // 3. Reads Content-Length frame from stdin, echoes response, and exits 0
+    let py_script = r#"
+import os, sys, time
+os.write(2, b"mock-lsp-stderr\n")
+crab = "🦀".encode("utf-8")
+os.write(1, b"PRE:" + crab[:2])
+time.sleep(0.05)
+os.write(1, crab[2:] + b":POST\n")
+hdr = b""
+while not hdr.endswith(b"\r\n\r\n"):
+    b = sys.stdin.buffer.read(1)
+    if not b:
+        sys.exit(1)
+    hdr += b
+clen = int(hdr.decode("ascii").split(":")[1].strip())
+body = sys.stdin.buffer.read(clen).decode("utf-8")
+resp = ('{"jsonrpc":"2.0","id":1,"result":{"echo":' + body + '}}').encode("utf-8")
+os.write(1, f"Content-Length: {len(resp)}\r\n\r\n".encode("ascii") + resp)
+"#;
+
+    match rpc_call(
+        &mut ws,
+        1,
+        SystemRequest::LspStreamStart(LspStreamStart {
+            stream_id: 42,
+            language_id: "rust".to_owned(),
+            command: "python3".to_owned(),
+            args: vec!["-u".to_owned(), "-c".to_owned(), py_script.to_owned()],
+            root_uri: None,
+        }),
+    )
+    .await
+    {
+        SystemResponse::LspStreamStarted { stream_id } => assert_eq!(stream_id, 42),
+        other => panic!("expected LspStreamStarted, got {other:?}"),
+    }
+
+    // Reject client chunk with is_stderr: true or unknown stream_id
+    match rpc_call(
+        &mut ws,
+        2,
+        SystemRequest::LspStreamChunk(LspStreamChunk {
+            stream_id: 42,
+            payload: "bad".to_owned(),
+            is_stderr: true,
+        }),
+    )
+    .await
+    {
+        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::InvalidRequest),
+        other => panic!("expected InvalidRequest for is_stderr=true, got {other:?}"),
+    }
+
+    match rpc_call(
+        &mut ws,
+        3,
+        SystemRequest::LspStreamChunk(LspStreamChunk {
+            stream_id: 9999,
+            payload: "missing".to_owned(),
+            is_stderr: false,
+        }),
+    )
+    .await
+    {
+        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::NotFound),
+        other => panic!("expected NotFound for unknown stream_id, got {other:?}"),
+    }
+
+    // Send framed multi-byte UTF-8 JSON-RPC payload split across two LspStreamChunks
+    let body = "{\"msg\":\"hello 🦀\"}";
+    let framed = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+    let mid = framed.len() / 2;
+    let first_half = framed.get(..mid).unwrap_or("").to_owned();
+    let second_half = framed.get(mid..).unwrap_or("").to_owned();
+
+    send_fire_and_forget(
+        &mut ws,
+        4,
+        SystemRequest::LspStreamChunk(LspStreamChunk {
+            stream_id: 42,
+            payload: first_half,
+            is_stderr: false,
+        }),
+    )
+    .await;
+    send_fire_and_forget(
+        &mut ws,
+        5,
+        SystemRequest::LspStreamChunk(LspStreamChunk {
+            stream_id: 42,
+            payload: second_half,
+            is_stderr: false,
+        }),
+    )
+    .await;
+
+    let mut stdout_acc = String::new();
+    let mut stderr_acc = String::new();
+    let mut exit_ev: Option<LspStreamExit> = None;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && exit_ev.is_none() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Some(Ok(Message::Text(txt)))) = tokio::time::timeout(remaining, ws.next()).await
+        else {
+            break;
+        };
+        let Ok(env) = serde_json::from_str::<SystemResponseEnvelope>(&txt) else {
+            continue;
+        };
+        if env.id.is_some() {
+            continue;
+        }
+        match env.response {
+            SystemResponse::LspStreamChunk(chunk) if chunk.stream_id == 42 => {
+                if chunk.is_stderr {
+                    stderr_acc.push_str(&chunk.payload);
+                } else {
+                    assert!(!chunk.payload.contains('\u{FFFD}'));
+                    stdout_acc.push_str(&chunk.payload);
+                }
+            }
+            SystemResponse::LspStreamExit(exit) if exit.stream_id == 42 => {
+                exit_ev = Some(exit);
+            }
+            _ => {}
+        }
+    }
+
+    assert!(stderr_acc.contains("mock-lsp-stderr"), "stderr: {stderr_acc:?}");
+    assert!(stdout_acc.contains("PRE:🦀:POST\n"), "stdout: {stdout_acc:?}");
+    assert!(stdout_acc.contains("\"msg\":\"hello 🦀\""), "stdout: {stdout_acc:?}");
+    assert_eq!(
+        exit_ev,
+        Some(LspStreamExit {
+            stream_id: 42,
+            exit_code: Some(0),
+            reason: None,
+        })
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lsp_stream_cancel_and_ws_disconnect_kill_and_reap_child_processes() {
+    let srv = spawn_daemon(|_| {}).await;
+    let pid_file_1 = srv.canon_root.join("child1.pid");
+    let pid_file_2 = srv.canon_root.join("child2.pid");
+
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|c| panic!("ws connect: {c}"));
+
+    let script = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)";
+
+    match rpc_call(
+        &mut ws,
+        1,
+        SystemRequest::LspStreamStart(LspStreamStart {
+            stream_id: 101,
+            language_id: "rust".to_owned(),
+            command: "python3".to_owned(),
+            args: vec![
+                "-u".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+                pid_file_1.to_string_lossy().into_owned(),
+            ],
+            root_uri: None,
+        }),
+    )
+    .await
+    {
+        SystemResponse::LspStreamStarted { stream_id } => assert_eq!(stream_id, 101),
+        other => panic!("expected LspStreamStarted 101, got {other:?}"),
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let pid1: u32 = loop {
+        if let Ok(raw) = std::fs::read_to_string(&pid_file_1)
+            && let Ok(p) = raw.trim().parse::<u32>()
+        {
+            break p;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timeout waiting for child1 pid");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(is_pid_alive(pid1));
+
+    match rpc_call(
+        &mut ws,
+        2,
+        SystemRequest::LspStreamCancel(LspStreamCancel { stream_id: 101 }),
+    )
+    .await
+    {
+        SystemResponse::LspStreamCanceled { stream_id } => assert_eq!(stream_id, 101),
+        other => panic!("expected LspStreamCanceled, got {other:?}"),
+    }
+    assert!(!is_pid_alive(pid1), "child1 pid {pid1} should be killed and reaped");
+
+    // Start second child and drop WebSocket without explicit cancel
+    match rpc_call(
+        &mut ws,
+        3,
+        SystemRequest::LspStreamStart(LspStreamStart {
+            stream_id: 102,
+            language_id: "rust".to_owned(),
+            command: "python3".to_owned(),
+            args: vec![
+                "-u".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+                pid_file_2.to_string_lossy().into_owned(),
+            ],
+            root_uri: None,
+        }),
+    )
+    .await
+    {
+        SystemResponse::LspStreamStarted { stream_id } => assert_eq!(stream_id, 102),
+        other => panic!("expected LspStreamStarted 102, got {other:?}"),
+    }
+
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    let pid2: u32 = loop {
+        if let Ok(raw) = std::fs::read_to_string(&pid_file_2)
+            && let Ok(p) = raw.trim().parse::<u32>()
+        {
+            break p;
+        }
+        assert!(tokio::time::Instant::now() < deadline2, "timeout waiting for child2 pid");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(is_pid_alive(pid2));
+
+    let _ = ws.close(None).await;
+    drop(ws);
+
+    let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while is_pid_alive(pid2) {
+        assert!(
+            tokio::time::Instant::now() < reap_deadline,
+            "child2 pid {pid2} should be killed and reaped on WS disconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

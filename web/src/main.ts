@@ -32,6 +32,33 @@ interface HealthPayload {
   workspace_root: string;
 }
 
+export interface OverlayItemDto {
+  id: string;
+  label: string;
+  detail: string | null;
+}
+
+export interface OverlaySpecDto {
+  id: string;
+  kind: 'command_line' | 'picker' | 'modal' | 'popup';
+  title: string;
+  prompt: string;
+  input: string;
+  items: OverlayItemDto[];
+  selected_index: number;
+  captures_focus: boolean;
+}
+
+export interface DecorationDto {
+  id: number;
+  namespace: string;
+  kind: unknown;
+  start_byte: number;
+  end_byte: number;
+  label: string | null;
+  style_token: string | null;
+}
+
 export interface SlimVimDebugHandle {
   isReady: () => boolean;
   isConnected: () => boolean;
@@ -44,6 +71,7 @@ export interface SlimVimDebugHandle {
   activeText: () => string;
   conflictSnapshot: () => ConflictSnapshot;
   openFile: (pathOrUri: string) => Promise<boolean>;
+  cursorByte: () => number | null;
   cols: () => number;
   rows: () => number;
   cellWidth: () => number;
@@ -61,6 +89,10 @@ export interface SlimVimDebugHandle {
   domTouchSnapshot: () => DomTouchSnapshot | null;
   undoNodeCount: () => number;
   fontUrlsFetched: () => string[];
+  decorations: () => DecorationDto[];
+  activeOverlay: () => OverlaySpecDto | null;
+  statusMessage: () => string | null;
+  dispatchCommand: (name: string, args?: string[]) => boolean;
   save: () => Promise<boolean>;
   flushWal: () => Promise<void>;
   takeOver: () => Promise<boolean>;
@@ -157,6 +189,7 @@ async function bootstrap(): Promise<void> {
   const recoveryBannerTextEl = document.getElementById('recovery-banner-text');
   const discardWalBtn = document.getElementById('discard-wal-btn') as HTMLButtonElement | null;
   const dismissRecoveryBtn = document.getElementById('dismiss-recovery-btn') as HTMLButtonElement | null;
+  const lspOverlayEl = document.getElementById('lsp-overlay');
 
   if (!appRoot || !canvas) {
     throw new Error('Missing #app or #editor-canvas');
@@ -249,6 +282,62 @@ async function bootstrap(): Promise<void> {
     }
   };
 
+  const renderOverlay = (): void => {
+    if (!lspOverlayEl) return;
+    const raw = editor.active_overlay_json();
+    if (!raw) {
+      lspOverlayEl.hidden = true;
+      lspOverlayEl.replaceChildren();
+      return;
+    }
+    const spec = JSON.parse(raw) as OverlaySpecDto;
+    lspOverlayEl.hidden = false;
+    lspOverlayEl.replaceChildren();
+
+    const titleEl = document.createElement('div');
+    titleEl.className = 'lsp-overlay-title';
+    titleEl.textContent = spec.title;
+    lspOverlayEl.appendChild(titleEl);
+
+    if (spec.kind === 'popup') {
+      const bodyEl = document.createElement('div');
+      bodyEl.className = 'lsp-overlay-body';
+      bodyEl.textContent = spec.input;
+      lspOverlayEl.appendChild(bodyEl);
+      return;
+    }
+
+    const listEl = document.createElement('ul');
+    listEl.className = 'lsp-overlay-list';
+    spec.items.forEach((item, idx) => {
+      const li = document.createElement('li');
+      li.className = idx === spec.selected_index ? 'lsp-overlay-item is-selected' : 'lsp-overlay-item';
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = item.label;
+      li.appendChild(labelSpan);
+      if (item.detail) {
+        const detailSpan = document.createElement('span');
+        detailSpan.className = 'lsp-overlay-detail';
+        detailSpan.textContent = item.detail;
+        li.appendChild(detailSpan);
+      }
+      li.addEventListener('click', () => {
+        editor.apply_edit_intent(
+          JSON.stringify({ Command: { name: 'lsp.completion_select', args: [String(idx)] } }),
+        );
+        editor.apply_edit_intent(
+          JSON.stringify({ Command: { name: 'lsp.completion_accept', args: [] } }),
+        );
+        void pumpOutboundRequests();
+        renderOverlay();
+        scheduleRender();
+        canvas.focus();
+      });
+      listEl.appendChild(li);
+    });
+    lspOverlayEl.appendChild(listEl);
+  };
+
   const renderNow = (): void => {
     rafScheduled = false;
     if (activeViewKind === 'dom-touch') {
@@ -257,6 +346,7 @@ async function bootstrap(): Promise<void> {
       view.render(editor);
     }
     updateToolbar();
+    renderOverlay();
   };
 
   const scheduleRender = (): void => {
@@ -414,12 +504,17 @@ async function bootstrap(): Promise<void> {
         if (reqs.length === 0) break;
         for (const req of reqs) {
           if (!client.isConnected()) break;
+          if (req.method === 'lsp_stream_chunk') {
+            client.sendRawEnvelope(req);
+            continue;
+          }
           const resp = await client.sendEnvelope(req);
           const changed = editor.handle_system_response_json(JSON.stringify(resp));
           await drainWalOps(true);
           if (changed) {
             syncLayout();
           }
+          renderOverlay();
           syncConflictUi();
         }
       }
@@ -436,6 +531,7 @@ async function bootstrap(): Promise<void> {
     if (changed) {
       syncLayout();
     }
+    renderOverlay();
     syncConflictUi();
     await pumpOutboundRequests();
   };
@@ -456,6 +552,9 @@ async function bootstrap(): Promise<void> {
       updateToolbar();
     },
     onWatchEvent: (envelope) => {
+      void handleIncomingEnvelope(envelope);
+    },
+    onSystemResponse: (envelope) => {
       void handleIncomingEnvelope(envelope);
     },
   });
@@ -662,6 +761,7 @@ async function bootstrap(): Promise<void> {
     activeText: () => editor.active_text(),
     conflictSnapshot: getConflictSnapshot,
     openFile,
+    cursorByte: () => editor.cursor_byte() ?? null,
     cols: () => editor.cols(),
     rows: () => editor.rows(),
     cellWidth: () => editor.cell_width(),
@@ -688,6 +788,26 @@ async function bootstrap(): Promise<void> {
         : null,
     undoNodeCount: () => editor.undo_node_count(),
     fontUrlsFetched: () => [...fetchedFontUrls],
+    decorations: () => JSON.parse(editor.decorations_json()) as DecorationDto[],
+    activeOverlay: () => {
+      const raw = editor.active_overlay_json();
+      return raw ? (JSON.parse(raw) as OverlaySpecDto) : null;
+    },
+    statusMessage: () => editor.status_message() ?? null,
+    dispatchCommand: (name: string, args: string[] = []) => {
+      const changed = editor.apply_edit_intent(
+        JSON.stringify({ Command: { name, args } }),
+      );
+      void pumpOutboundRequests();
+      renderOverlay();
+      if (changed) {
+        if (!editor.is_read_only()) {
+          void drainWalOps(false);
+        }
+        scheduleRender();
+      }
+      return changed;
+    },
     save: saveActiveDocument,
     flushWal: async () => {
       await drainWalOps(true);
@@ -735,6 +855,8 @@ async function bootstrap(): Promise<void> {
     if (!intent) return;
     ev.preventDefault();
     const changed = editor.apply_edit_intent(JSON.stringify(intent));
+    void pumpOutboundRequests();
+    renderOverlay();
     if (changed) {
       if (!editor.is_read_only()) {
         void drainWalOps(false);
@@ -758,6 +880,11 @@ async function bootstrap(): Promise<void> {
   if (!offline) {
     try {
       await client.connect();
+      const cfgResp = await client.request('get_config');
+      if (cfgResp.kind === 'config') {
+        await handleIncomingEnvelope({ ...cfgResp, id: null });
+        domTouchView.applyThemeVars(editor);
+      }
       const healthResp = await fetch('/health');
       if (healthResp.ok) {
         const health = (await healthResp.json()) as HealthPayload;
@@ -775,6 +902,7 @@ async function bootstrap(): Promise<void> {
           }
         }
       }
+      await pumpOutboundRequests();
     } catch (err) {
       if (wsStatusEl) {
         wsStatusEl.textContent = err instanceof Error ? err.message : 'connection failed';

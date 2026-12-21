@@ -91,6 +91,22 @@ pub fn utf8_byte_to_line_col_utf8(rope: &Rope, byte_offset: usize) -> (usize, us
     (line, aligned.saturating_sub(line_start_byte))
 }
 
+/// Convert `(0-based line, 0-based UTF-8 byte column)` in `rope` to a valid UTF-8 byte offset.
+/// Out-of-range lines or columns clamp safely and snap to char boundaries without panicking.
+#[must_use]
+pub fn line_col_utf8_to_utf8_byte(rope: &Rope, line: usize, utf8_col: usize) -> usize {
+    if rope.len_lines() == 0 {
+        return 0;
+    }
+    if line >= rope.len_lines() {
+        return rope.len_bytes();
+    }
+    let line_slice = rope.line(line);
+    let clamped_col = utf8_col.min(line_slice.len_bytes());
+    let line_start_byte = rope.line_to_byte(line);
+    clamp_byte_to_char_boundary(rope, line_start_byte.saturating_add(clamped_col))
+}
+
 /// Convert a UTF-8 byte offset in `s` to a UTF-16 code unit offset without panicking.
 #[must_use]
 pub fn str_utf8_to_utf16(s: &str, byte_offset: usize) -> usize {

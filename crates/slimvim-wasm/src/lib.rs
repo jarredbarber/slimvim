@@ -392,6 +392,26 @@ impl SlimVimEditor {
     pub fn undo_node_count(&self) -> usize {
         self.inner.undo_node_count()
     }
+
+    pub fn active_overlay_json(&self) -> Result<Option<String>, JsValue> {
+        self.inner
+            .active_overlay_json()
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn decorations_json(&self) -> Result<String, JsValue> {
+        self.inner
+            .decorations_json()
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn status_message(&self) -> Option<String> {
+        self.inner.status_message()
+    }
+
+    pub fn cursor_byte(&self) -> Option<usize> {
+        self.inner.cursor_byte()
+    }
 }
 
 fn parse_optional_base_revision(

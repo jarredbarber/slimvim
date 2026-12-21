@@ -7,10 +7,13 @@ use crate::keymap::{
 use crate::plugin::{Plugin, PluginDispatch, PluginState, TimeoutEvent};
 use crate::theme::{ResolvedTheme, ThemeError};
 use slimvim_core::{
-    CoreError, EditIntent, EditOrigin, Selection, SelectionSet, Transaction, TransactionReceipt,
-    ViewId, Workspace,
+    BufferId, BufferRevision, CoreError, EditIntent, EditOrigin, Selection, SelectionSet,
+    Transaction, TransactionReceipt, ViewId, Workspace,
 };
-use slimvim_protocol::{ConfigFile, KeymapBinding, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope};
+use slimvim_protocol::{
+    BaseRevision, ConfigFile, KeymapBinding, SystemRequestEnvelope, SystemResponse,
+    SystemResponseEnvelope, Uri,
+};
 use thiserror::Error;
 
 const MAX_EFFECT_DEPTH: usize = 16;
@@ -210,6 +213,114 @@ impl HostBootstrap {
     #[must_use]
     pub const fn workspace_mut(&mut self) -> &mut Workspace {
         &mut self.state.workspace
+    }
+
+    pub fn open_buffer(
+        &mut self,
+        uri: Uri,
+        text: &str,
+        base_revision: Option<BaseRevision>,
+        language_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(BufferId, ViewId), HostError> {
+        let (buffer_id, view_id) = self.state.workspace.open_buffer_with_language_id(
+            uri,
+            text,
+            base_revision,
+            language_id,
+        )?;
+        self.state
+            .focus_router
+            .sync_active_view(self.state.workspace.active_view_id());
+        let mut report = DispatchReport::default();
+        self.notify_buffer_open(buffer_id, now_ms, &mut report, 0)?;
+        Ok((buffer_id, view_id))
+    }
+
+    pub fn replace_or_open_buffer(
+        &mut self,
+        uri: Uri,
+        text: &str,
+        base_revision: Option<BaseRevision>,
+        buffer_revision: BufferRevision,
+        language_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(BufferId, ViewId), HostError> {
+        let existing = self.state.workspace.buffer_id_for_uri(&uri);
+        let (buffer_id, view_id) = self.state.workspace.replace_or_open_buffer(
+            uri.clone(),
+            text,
+            base_revision,
+            buffer_revision,
+            language_id,
+        )?;
+        self.state
+            .focus_router
+            .sync_active_view(self.state.workspace.active_view_id());
+        let mut report = DispatchReport::default();
+        if let Some(old_id) = existing {
+            self.notify_buffer_close(old_id, &uri, now_ms, &mut report, 0)?;
+        }
+        self.notify_buffer_open(buffer_id, now_ms, &mut report, 0)?;
+        Ok((buffer_id, view_id))
+    }
+
+    pub fn apply_transaction(
+        &mut self,
+        tx: Transaction,
+        now_ms: u64,
+    ) -> Result<TransactionReceipt, HostError> {
+        let receipt = self.state.workspace.apply_transaction(tx)?;
+        let mut report = DispatchReport::default();
+        self.notify_transaction(&receipt, now_ms, &mut report, 0)?;
+        Ok(receipt)
+    }
+
+    pub fn undo(
+        &mut self,
+        view_id: ViewId,
+        now_ms: u64,
+    ) -> Result<Option<TransactionReceipt>, HostError> {
+        let Some(receipt) = self.state.workspace.undo(view_id)? else {
+            return Ok(None);
+        };
+        let mut report = DispatchReport::default();
+        self.notify_transaction(&receipt, now_ms, &mut report, 0)?;
+        Ok(Some(receipt))
+    }
+
+    pub fn redo(
+        &mut self,
+        view_id: ViewId,
+        now_ms: u64,
+    ) -> Result<Option<TransactionReceipt>, HostError> {
+        let Some(receipt) = self.state.workspace.redo(view_id)? else {
+            return Ok(None);
+        };
+        let mut report = DispatchReport::default();
+        self.notify_transaction(&receipt, now_ms, &mut report, 0)?;
+        Ok(Some(receipt))
+    }
+
+    pub fn notify_buffer_saved(
+        &mut self,
+        buffer_id: BufferId,
+        now_ms: u64,
+    ) -> Result<DispatchReport, HostError> {
+        let mut report = DispatchReport::default();
+        self.notify_buffer_save(buffer_id, now_ms, &mut report, 0)?;
+        Ok(report)
+    }
+
+    pub fn notify_buffer_closed(
+        &mut self,
+        buffer_id: BufferId,
+        uri: &Uri,
+        now_ms: u64,
+    ) -> Result<DispatchReport, HostError> {
+        let mut report = DispatchReport::default();
+        self.notify_buffer_close(buffer_id, uri, now_ms, &mut report, 0)?;
+        Ok(report)
     }
 
     #[must_use]
@@ -783,6 +894,7 @@ impl HostBootstrap {
         }
 
         let had_view_actions = !effects.view_actions.is_empty();
+        let mut opened_buffers: Vec<BufferId> = Vec::new();
         for action in effects.view_actions {
             match action {
                 ViewAction::Focus(view_id) => {
@@ -809,12 +921,13 @@ impl HostBootstrap {
                     base_revision,
                     language_id,
                 } => {
-                    self.state.workspace.open_buffer_with_language_id(
+                    let (buffer_id, _view_id) = self.state.workspace.open_buffer_with_language_id(
                         uri,
                         &text,
                         base_revision,
                         language_id.as_deref(),
                     )?;
+                    opened_buffers.push(buffer_id);
                 }
                 ViewAction::JumpTo {
                     target_view,
@@ -891,6 +1004,9 @@ impl HostBootstrap {
             self.state
                 .focus_router
                 .sync_active_view(self.state.workspace.active_view_id());
+        }
+        for buffer_id in opened_buffers {
+            self.notify_buffer_open(buffer_id, now_ms, report, next_depth)?;
         }
 
         if let Some(mode) = effects.mode_update
@@ -972,6 +1088,26 @@ impl HostBootstrap {
         Ok(())
     }
 
+    fn notify_enabled_plugins<F>(
+        &mut self,
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+        mut f: F,
+    ) -> Result<(), HostError>
+    where
+        F: FnMut(&mut dyn Plugin, &mut PluginContext<'_>),
+    {
+        let count = self.plugins.len();
+        for idx in 0..count {
+            if !self.plugins.get(idx).is_some_and(|s| s.enabled) {
+                continue;
+            }
+            self.invoke_slot(idx, |p, ctx| f(p, ctx), now_ms, report, depth)?;
+        }
+        Ok(())
+    }
+
     fn notify_transaction(
         &mut self,
         receipt: &TransactionReceipt,
@@ -979,20 +1115,40 @@ impl HostBootstrap {
         report: &mut DispatchReport,
         depth: usize,
     ) -> Result<(), HostError> {
-        let count = self.plugins.len();
-        for idx in 0..count {
-            if !self.plugins.get(idx).is_some_and(|s| s.enabled) {
-                continue;
-            }
-            self.invoke_slot(
-                idx,
-                |p, ctx| p.on_transaction(receipt, ctx),
-                now_ms,
-                report,
-                depth,
-            )?;
-        }
-        Ok(())
+        self.notify_enabled_plugins(now_ms, report, depth, |p, ctx| p.on_transaction(receipt, ctx))
+    }
+
+    fn notify_buffer_open(
+        &mut self,
+        buffer_id: BufferId,
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+    ) -> Result<(), HostError> {
+        self.notify_enabled_plugins(now_ms, report, depth, |p, ctx| p.on_buffer_open(buffer_id, ctx))
+    }
+
+    fn notify_buffer_save(
+        &mut self,
+        buffer_id: BufferId,
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+    ) -> Result<(), HostError> {
+        self.notify_enabled_plugins(now_ms, report, depth, |p, ctx| p.on_buffer_save(buffer_id, ctx))
+    }
+
+    fn notify_buffer_close(
+        &mut self,
+        buffer_id: BufferId,
+        uri: &Uri,
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+    ) -> Result<(), HostError> {
+        self.notify_enabled_plugins(now_ms, report, depth, |p, ctx| {
+            p.on_buffer_close(buffer_id, uri, ctx);
+        })
     }
 
     fn notify_focus_change(
@@ -1003,20 +1159,9 @@ impl HostBootstrap {
         report: &mut DispatchReport,
         depth: usize,
     ) -> Result<(), HostError> {
-        let count = self.plugins.len();
-        for idx in 0..count {
-            if !self.plugins.get(idx).is_some_and(|s| s.enabled) {
-                continue;
-            }
-            self.invoke_slot(
-                idx,
-                |p, ctx| p.on_focus_change(previous, current, ctx),
-                now_ms,
-                report,
-                depth,
-            )?;
-        }
-        Ok(())
+        self.notify_enabled_plugins(now_ms, report, depth, |p, ctx| {
+            p.on_focus_change(previous, current, ctx);
+        })
     }
 
     fn notify_timeout(
@@ -1026,20 +1171,7 @@ impl HostBootstrap {
         report: &mut DispatchReport,
         depth: usize,
     ) -> Result<(), HostError> {
-        let count = self.plugins.len();
-        for idx in 0..count {
-            if !self.plugins.get(idx).is_some_and(|s| s.enabled) {
-                continue;
-            }
-            self.invoke_slot(
-                idx,
-                |p, ctx| p.on_timeout(event, ctx),
-                now_ms,
-                report,
-                depth,
-            )?;
-        }
-        Ok(())
+        self.notify_enabled_plugins(now_ms, report, depth, |p, ctx| p.on_timeout(event, ctx))
     }
 
     fn resolve_enabled_for(&self, id: &str, default_enabled: bool) -> bool {

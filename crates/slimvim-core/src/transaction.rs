@@ -143,6 +143,7 @@ impl TransactionBuilder {
 /// Receipt produced when a `Transaction` is committed to a `Buffer` (and `Workspace`).
 #[derive(Debug, Clone)]
 pub struct TransactionReceipt {
+    pub buffer_id: BufferId,
     pub from_rev: BufferRevision,
     pub to_rev: BufferRevision,
     pub delta: EditDelta,

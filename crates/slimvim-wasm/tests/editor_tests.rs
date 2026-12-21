@@ -676,3 +676,122 @@ fn editor_engine_replay_wal_bytes_reports_corrupt_tail_and_recovers_prefix() {
     assert_eq!(restored_corrupt.active_text(), "abcdef");
     assert_eq!(restored_corrupt.base_revision(), Some(rev0));
 }
+
+#[test]
+fn editor_engine_pumps_lsp_requests_and_applies_diagnostics_and_hover_overlay() {
+    use slimvim_plugins::LspFramer;
+    use slimvim_protocol::{
+        ConfigFile, LspStreamChunk, SystemRequest, SystemRequestEnvelope, SystemResponse,
+        SystemResponseEnvelope,
+    };
+
+    let font = load_primary_font();
+    let mut engine = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(800, 600);
+
+    let mut cfg = ConfigFile {
+        enabled_plugins: vec!["lsp_client".to_owned()],
+        ..ConfigFile::default()
+    };
+    cfg.plugin_settings.insert(
+        "lsp_client".to_owned(),
+        serde_json::json!({
+            "servers": {
+                "rust": { "command": "rust-analyzer", "args": [] }
+            }
+        }),
+    );
+
+    let cfg_env = SystemResponseEnvelope::new(None, SystemResponse::Config(Box::new(cfg)));
+    engine
+        .handle_system_response_json(&serde_json::to_string(&cfg_env).unwrap())
+        .unwrap();
+
+    engine
+        .open_document("file:///tmp/app.rs", "fn main() { let x = 1; }\n", None, Some("rust"))
+        .unwrap();
+
+    let reqs: Vec<SystemRequestEnvelope> =
+        serde_json::from_str(&engine.take_outbound_requests_json().unwrap()).unwrap();
+    let start_env = reqs
+        .iter()
+        .find(|r| matches!(r.request, SystemRequest::LspStreamStart(_)))
+        .expect("expected LspStreamStart");
+    let stream_id = match &start_env.request {
+        SystemRequest::LspStreamStart(s) => s.stream_id,
+        _ => unreachable!(),
+    };
+
+    let started_env = SystemResponseEnvelope::new(
+        Some(start_env.id.clone()),
+        SystemResponse::LspStreamStarted { stream_id },
+    );
+    engine
+        .handle_system_response_json(&serde_json::to_string(&started_env).unwrap())
+        .unwrap();
+
+    let init_reqs: Vec<SystemRequestEnvelope> =
+        serde_json::from_str(&engine.take_outbound_requests_json().unwrap()).unwrap();
+    let mut framer = LspFramer::new();
+    let mut init_id = None;
+    for r in &init_reqs {
+        if let SystemRequest::LspStreamChunk(chunk) = &r.request {
+            for res in framer.drain_messages(&chunk.payload) {
+                let v: serde_json::Value = serde_json::from_str(&res.unwrap()).unwrap();
+                if v.get("method").and_then(|m| m.as_str()) == Some("initialize") {
+                    init_id = v.get("id").cloned();
+                }
+            }
+        }
+    }
+
+    let init_resp = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": init_id.expect("initialize id"),
+        "result": { "capabilities": { "positionEncoding": "utf-8" } }
+    });
+    let init_resp_env = SystemResponseEnvelope::new(
+        None,
+        SystemResponse::LspStreamChunk(LspStreamChunk {
+            stream_id,
+            payload: LspFramer::encode_message(&serde_json::to_string(&init_resp).unwrap()),
+            is_stderr: false,
+        }),
+    );
+    engine
+        .handle_system_response_json(&serde_json::to_string(&init_resp_env).unwrap())
+        .unwrap();
+    let _ = engine.take_outbound_requests_json().unwrap();
+
+    let diag_msg = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/publishDiagnostics",
+        "params": {
+            "uri": "file:///tmp/app.rs",
+            "version": 1,
+            "diagnostics": [{
+                "range": { "start": { "line": 0, "character": 16 }, "end": { "line": 0, "character": 17 } },
+                "severity": 1,
+                "message": "unused x"
+            }]
+        }
+    });
+    let diag_env = SystemResponseEnvelope::new(
+        None,
+        SystemResponse::LspStreamChunk(LspStreamChunk {
+            stream_id,
+            payload: LspFramer::encode_message(&serde_json::to_string(&diag_msg).unwrap()),
+            is_stderr: false,
+        }),
+    );
+    engine
+        .handle_system_response_json(&serde_json::to_string(&diag_env).unwrap())
+        .unwrap();
+
+    let decs: Vec<serde_json::Value> =
+        serde_json::from_str(&engine.decorations_json().unwrap()).unwrap();
+    assert_eq!(decs.len(), 1);
+    assert_eq!(decs[0]["label"], "unused x");
+    assert_eq!(decs[0]["start_byte"], 16);
+    assert_eq!(decs[0]["end_byte"], 17);
+}

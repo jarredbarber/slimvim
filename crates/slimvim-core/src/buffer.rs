@@ -2,7 +2,7 @@ use crate::{
     BufferId, BufferRevision, CoreError, DEFAULT_DELTA_RING_CAPACITY, Decoration, DecorationOp,
     DeltaRing, EditDelta, MappingBias, SelectionSet, StaleRevisionError, SyntaxEngine, TextChange,
     Transaction, TransactionReceipt, UndoStep, UndoTree, clamp_byte_to_char_boundary,
-    line_col_utf16_to_utf8_byte,
+    line_col_utf8_to_utf8_byte, line_col_utf16_to_utf8_byte,
     utf16::{rope_line_content_byte_len, rope_line_content_char_len},
     utf8_byte_to_line_col_utf8, utf8_byte_to_line_col_utf16, utf8_byte_to_utf16_offset,
     utf16_offset_to_utf8_byte,
@@ -198,6 +198,11 @@ impl Buffer {
         utf8_byte_to_line_col_utf8(&self.rope, byte_offset)
     }
 
+    #[must_use]
+    pub fn line_col_utf8_to_utf8_byte(&self, line: usize, utf8_col: usize) -> usize {
+        line_col_utf8_to_utf8_byte(&self.rope, line, utf8_col)
+    }
+
     pub fn map_byte_from_revision(
         &self,
         from_rev: BufferRevision,
@@ -332,6 +337,7 @@ impl Buffer {
         self.apply_decoration_ops(&tx.decoration_ops);
 
         Ok(TransactionReceipt {
+            buffer_id: self.id,
             from_rev,
             to_rev,
             delta,

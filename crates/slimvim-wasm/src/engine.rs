@@ -10,9 +10,10 @@ use slimvim_core::{
     next_char_byte, prev_char_byte, rope_line_content_byte_len,
 };
 use slimvim_plugins::{
-    ConflictHandle, ConflictPlugin, HostBootstrap, HostError, PluginDispatch, ResolvedTheme,
+    ConflictHandle, ConflictPlugin, FocusTarget, HostBootstrap, HostError, LspClientPlugin,
+    PluginDispatch, ResolvedTheme,
 };
-use slimvim_protocol::{BaseRevision, SystemResponseEnvelope, ThemeTokens, Uri, UriError};
+use slimvim_protocol::{BaseRevision, SystemResponse, SystemResponseEnvelope, ThemeTokens, Uri, UriError};
 use slimvim_render::RenderError;
 use slimvim_render::atlas::GlyphAtlas;
 use slimvim_render::frame::{
@@ -21,9 +22,6 @@ use slimvim_render::frame::{
 use slimvim_render::primitives::PRIMITIVE_STRIDE_FLOATS;
 use std::collections::{BTreeSet, VecDeque};
 use thiserror::Error;
-
-#[cfg(feature = "syntax")]
-use slimvim_syntax::SyntaxLanguage;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -122,6 +120,7 @@ impl EditorEngine {
         let conflict_plugin = ConflictPlugin::new();
         let conflict = conflict_plugin.handle();
         host.register_plugin(Box::new(conflict_plugin), 0)?;
+        host.register_plugin(Box::new(LspClientPlugin::new()), 0)?;
         let mut engine = Self {
             host,
             conflict,
@@ -138,6 +137,16 @@ impl EditorEngine {
         };
         engine.rebuild_frame();
         Ok(engine)
+    }
+
+    #[must_use]
+    pub const fn host(&self) -> &HostBootstrap {
+        &self.host
+    }
+
+    #[must_use]
+    pub const fn host_mut(&mut self) -> &mut HostBootstrap {
+        &mut self.host
     }
 
     pub fn set_metrics(&mut self, font_size_css: f32, line_height: f32, dpr: f32) -> bool {
@@ -175,15 +184,14 @@ impl EditorEngine {
     ) -> Result<(), EngineError> {
         let uri = Uri::parse(uri_str)?;
         #[cfg(feature = "syntax")]
-        let lang = language_id.and_then(SyntaxLanguage::from_id);
+        let lang = language_id;
         #[cfg(not(feature = "syntax"))]
         let lang = {
             let _ = language_id;
             None
         };
         self.host
-            .workspace_mut()
-            .open_buffer(uri, text, base_revision, lang)?;
+            .open_buffer(uri, text, base_revision, lang, 0)?;
         self.sync_active_viewport_dimensions();
         self.rebuild_frame();
         Ok(())
@@ -197,12 +205,13 @@ impl EditorEngine {
         language_id: Option<&str>,
     ) -> Result<(), EngineError> {
         let uri = Uri::parse(uri_str)?;
-        self.host.workspace_mut().replace_or_open_buffer(
+        self.host.replace_or_open_buffer(
             uri.clone(),
             text,
             base_revision,
             BufferRevision(0),
             language_id,
+            0,
         )?;
         let _ = self.host.dispatch_command(
             "conflict.dismiss_external",
@@ -277,6 +286,36 @@ impl EditorEngine {
         Ok(report)
     }
 
+    pub fn active_overlay_json(&self) -> Result<Option<String>, EngineError> {
+        match self.host.active_overlay() {
+            Some(spec) => Ok(Some(serde_json::to_string(spec)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn decorations_json(&self) -> Result<String, EngineError> {
+        let decs = self
+            .host
+            .workspace()
+            .active_view()
+            .and_then(|v| self.host.workspace().buffer(v.buffer_id))
+            .map(Buffer::decorations)
+            .unwrap_or(&[]);
+        Ok(serde_json::to_string(decs)?)
+    }
+
+    #[must_use]
+    pub fn status_message(&self) -> Option<String> {
+        self.host.status_message().map(str::to_owned)
+    }
+
+    #[must_use]
+    pub fn cursor_byte(&self) -> Option<usize> {
+        let view = self.host.workspace().active_view()?;
+        let buf = self.host.workspace().buffer(view.buffer_id)?;
+        Some(view.selections().primary().head.min(buf.len_bytes()))
+    }
+
     pub fn set_theme_json(&mut self, theme_json: &str) -> Result<(), EngineError> {
         self.theme = serde_json::from_str(theme_json)?;
         self.rebuild_frame();
@@ -285,21 +324,28 @@ impl EditorEngine {
 
     pub fn handle_system_response_json(&mut self, envelope_json: &str) -> Result<bool, EngineError> {
         let envelope: SystemResponseEnvelope = serde_json::from_str(envelope_json)?;
+        let mut theme_updated = false;
+        if let SystemResponse::Config(ref cfg) = envelope.response {
+            self.theme = cfg.theme.clone();
+            theme_updated = true;
+        }
         let prev_uri = self.active_uri();
         let prev_snapshot = self.conflict.snapshot();
+        let prev_overlay = self.host.active_overlay().cloned();
         let report = self.host.handle_system_response(envelope, 0)?;
         self.drain_conflict_wal_clears();
         let next_uri = self.active_uri();
         let next_snapshot = self.conflict.snapshot();
+        let overlay_changed = prev_overlay.as_ref() != self.host.active_overlay();
         let workspace_changed = !report.transactions.is_empty() || prev_uri != next_uri;
-        if workspace_changed {
+        if workspace_changed || theme_updated || overlay_changed {
             self.sync_active_viewport_dimensions();
             if let Some(view_id) = self.host.workspace().active_view_id() {
                 self.ensure_cursor_visible(view_id);
             }
             self.rebuild_frame();
         }
-        Ok(workspace_changed || prev_snapshot != next_snapshot)
+        Ok(workspace_changed || theme_updated || overlay_changed || prev_snapshot != next_snapshot)
     }
 
     pub fn take_outbound_requests_json(&mut self) -> Result<String, EngineError> {
@@ -361,6 +407,34 @@ impl EditorEngine {
             return Ok(false);
         }
 
+        let overlay_focused = matches!(
+            self.host.focus_target(),
+            FocusTarget::Overlay(_) | FocusTarget::CommandLine
+        );
+        let should_try_plugins = overlay_focused
+            || matches!(intent, EditIntent::Command { .. })
+            || matches!(
+                intent,
+                EditIntent::KeyChord(ref chord) if chord.modifiers.ctrl || chord.modifiers.alt
+            );
+
+        if should_try_plugins {
+            let report = self.host.dispatch_intent(intent.clone(), 0)?;
+            if report.dispatch != PluginDispatch::Pass {
+                let mut changed = !report.transactions.is_empty();
+                if !report.transactions.is_empty() {
+                    self.sync_active_viewport_dimensions();
+                    if let Some(vid) = self.host.workspace().active_view_id() {
+                        self.ensure_cursor_visible(vid);
+                    }
+                }
+                if overlay_focused || self.host.active_overlay().is_some() {
+                    changed = true;
+                }
+                self.rebuild_frame();
+                return Ok(changed);
+            }
+        }
         let Some(view_id) = self.host.workspace().active_view_id() else {
             return Ok(false);
         };
@@ -703,7 +777,8 @@ impl EditorEngine {
             .mark_dirty(false)
             .base_revision(base_revision)
             .build();
-        self.host.workspace_mut().apply_transaction(tx)?;
+        self.host.apply_transaction(tx, 0)?;
+        self.host.notify_buffer_saved(buffer_id, 0)?;
         if let Some(ref uri) = uri_str {
             let _ = self
                 .host
@@ -1049,19 +1124,19 @@ impl EditorEngine {
             mark_dirty: tx.mark_dirty,
             base_revision_update: tx.base_revision_update.clone(),
         };
-        let receipt = self.host.workspace_mut().apply_transaction(tx)?;
+        let receipt = self.host.apply_transaction(tx, 0)?;
         Ok(IntentOutcome::changed(receipt, wal_kind))
     }
 
     fn apply_undo_with_wal(&mut self, view_id: ViewId) -> Result<IntentOutcome, EngineError> {
-        let Some(receipt) = self.host.workspace_mut().undo(view_id)? else {
+        let Some(receipt) = self.host.undo(view_id, 0)? else {
             return Ok(IntentOutcome::no_change());
         };
         Ok(IntentOutcome::changed(receipt, WalTxKind::Undo))
     }
 
     fn apply_redo_with_wal(&mut self, view_id: ViewId) -> Result<IntentOutcome, EngineError> {
-        let Some(receipt) = self.host.workspace_mut().redo(view_id)? else {
+        let Some(receipt) = self.host.redo(view_id, 0)? else {
             return Ok(IntentOutcome::no_change());
         };
         Ok(IntentOutcome::changed(receipt, WalTxKind::Redo))

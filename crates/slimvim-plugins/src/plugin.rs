@@ -75,6 +75,9 @@ pub trait Plugin {
         PluginDispatch::Pass
     }
     fn on_transaction(&mut self, _receipt: &TransactionReceipt, _ctx: &mut PluginContext<'_>) {}
+    fn on_buffer_open(&mut self, _buffer_id: BufferId, _ctx: &mut PluginContext<'_>) {}
+    fn on_buffer_save(&mut self, _buffer_id: BufferId, _ctx: &mut PluginContext<'_>) {}
+    fn on_buffer_close(&mut self, _buffer_id: BufferId, _uri: &Uri, _ctx: &mut PluginContext<'_>) {}
     fn on_system_response(
         &mut self,
         _id: Option<&RequestId>,
