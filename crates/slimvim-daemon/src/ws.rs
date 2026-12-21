@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -9,11 +8,11 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
-use slimvim_config::parse_config_auto;
 use slimvim_protocol::{
     ErrorCode, JSONRPC_VERSION, ProtocolError, RequestId, SystemRequest, SystemRequestEnvelope,
     SystemResponse, SystemResponseEnvelope, WatchEvent,
 };
+use slimvim_system::config_service::load_workspace_config_response;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
@@ -21,7 +20,6 @@ use tracing::debug;
 
 use crate::AppState;
 use crate::exec_service::{ExecParams, run_exec};
-use crate::path_guard::{PathGuardError, resolve_within_root};
 use crate::search_service::{SearchParams, run_search};
 
 const OUTBOUND_CHANNEL_CAP: usize = 512;
@@ -438,7 +436,7 @@ async fn dispatch_request(
                 .unwatch(conn_id, &uri)
                 .map(|canon_uri| SystemResponse::UnwatchAck { uri: canon_uri }),
             SystemRequest::GetConfig => {
-                return load_workspace_config(fs.canon_root());
+                return load_workspace_config_response(fs.canon_root());
             }
             SystemRequest::LspStreamStart(_)
             | SystemRequest::LspStreamChunk(_)
@@ -477,70 +475,6 @@ async fn dispatch_request(
             .send(SystemResponseEnvelope::new(Some(req_id), response))
             .await;
     }
-}
-
-const WORKSPACE_CONFIG_CANDIDATES: &[&str] =
-    &[".slimvim.toml", ".slimvim.json", "slimvim.toml", "slimvim.json"];
-
-fn load_workspace_config(workspace_root: &Path) -> SystemResponse {
-    for candidate in WORKSPACE_CONFIG_CANDIDATES {
-        match resolve_within_root(workspace_root, Path::new(candidate)) {
-            Ok(path) => {
-                let meta = match std::fs::metadata(&path) {
-                    Ok(meta) => meta,
-                    Err(err) => {
-                        return SystemResponse::Error(ProtocolError {
-                            code: ErrorCode::IoError,
-                            message: format!("failed to stat config '{candidate}': {err}"),
-                            retryable: false,
-                        });
-                    }
-                };
-                if !meta.is_file() {
-                    return SystemResponse::Error(ProtocolError {
-                        code: ErrorCode::InvalidRequest,
-                        message: format!("config path '{candidate}' is not a regular file"),
-                        retryable: false,
-                    });
-                }
-                let raw = match std::fs::read_to_string(&path) {
-                    Ok(raw) => raw,
-                    Err(err) => {
-                        return SystemResponse::Error(ProtocolError {
-                            code: ErrorCode::InvalidRequest,
-                            message: format!("failed to read config '{candidate}': {err}"),
-                            retryable: false,
-                        });
-                    }
-                };
-                return match parse_config_auto(&raw) {
-                    Ok(config) => SystemResponse::Config(Box::new(config)),
-                    Err(err) => SystemResponse::Error(ProtocolError {
-                        code: ErrorCode::InvalidRequest,
-                        message: format!("invalid config '{candidate}': {err}"),
-                        retryable: false,
-                    }),
-                };
-            }
-            Err(PathGuardError::NotFound) => continue,
-            Err(PathGuardError::OutsideRoot | PathGuardError::Traversal) => {
-                return SystemResponse::Error(ProtocolError {
-                    code: ErrorCode::PathOutsideRoot,
-                    message: format!("config path '{candidate}' resolves outside workspace root"),
-                    retryable: false,
-                });
-            }
-            Err(err) => {
-                return SystemResponse::Error(ProtocolError {
-                    code: ErrorCode::InvalidRequest,
-                    message: format!("invalid config path '{candidate}': {err}"),
-                    retryable: false,
-                });
-            }
-        }
-    }
-
-    SystemResponse::Config(Box::default())
 }
 
 #[cfg(test)]
