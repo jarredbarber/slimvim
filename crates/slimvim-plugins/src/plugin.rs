@@ -86,3 +86,11 @@ pub trait Plugin {
     }
     fn on_timeout(&mut self, _event: &TimeoutEvent, _ctx: &mut PluginContext<'_>) {}
 }
+
+pub(crate) const fn apply_signed_shift(base: usize, shift: isize) -> usize {
+    if shift >= 0 {
+        base.saturating_add(shift.unsigned_abs())
+    } else {
+        base.saturating_sub(shift.unsigned_abs())
+    }
+}

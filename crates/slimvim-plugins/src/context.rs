@@ -20,6 +20,13 @@ pub enum ViewAction {
         base_revision: Option<BaseRevision>,
         language_id: Option<String>,
     },
+    JumpTo {
+        target_view: Option<ViewId>,
+        /// 0-based logical line index (clamped to valid buffer lines).
+        line: usize,
+        /// 0-based UTF-8 byte column within the line (clamped to line end & char boundary).
+        column_byte: usize,
+    },
     Undo(Option<ViewId>),
     Redo(Option<ViewId>),
     CycleBuffer {

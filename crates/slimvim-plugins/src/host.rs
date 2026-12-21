@@ -6,7 +6,10 @@ use crate::keymap::{
 };
 use crate::plugin::{Plugin, PluginDispatch, PluginState, TimeoutEvent};
 use crate::theme::{ResolvedTheme, ThemeError};
-use slimvim_core::{CoreError, EditIntent, TransactionReceipt, ViewId, Workspace};
+use slimvim_core::{
+    CoreError, EditIntent, EditOrigin, Selection, SelectionSet, Transaction, TransactionReceipt,
+    ViewId, Workspace,
+};
 use slimvim_protocol::{ConfigFile, KeymapBinding, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope};
 use thiserror::Error;
 
@@ -812,6 +815,51 @@ impl HostBootstrap {
                         base_revision,
                         language_id.as_deref(),
                     )?;
+                }
+                ViewAction::JumpTo {
+                    target_view,
+                    line,
+                    column_byte,
+                } => {
+                    let target = target_view
+                        .or_else(|| self.state.workspace.active_view_id())
+                        .ok_or(HostError::NoActiveView)?;
+                    let (buf_id, target_byte, next_viewport) = {
+                        let view = self
+                            .state
+                            .workspace
+                            .view(target)
+                            .ok_or(CoreError::ViewNotFound(target))?;
+                        let buf = self
+                            .state
+                            .workspace
+                            .buffer(view.buffer_id)
+                            .ok_or(CoreError::BufferNotFound(view.buffer_id))?;
+                        let total_lines = buf.len_lines().max(1);
+                        let clamped_line = line.min(total_lines.saturating_sub(1));
+                        let line_start = buf.rope().line_to_byte(clamped_line);
+                        let max_col = buf.line_content_byte_len(clamped_line).unwrap_or(0);
+                        let byte = buf.clamp_byte_to_char_boundary(
+                            line_start.saturating_add(column_byte.min(max_col)),
+                        );
+                        let mut vp = view.viewport;
+                        if clamped_line < vp.scroll_line {
+                            vp.scroll_line = clamped_line;
+                        } else if vp.height_rows > 0
+                            && clamped_line >= vp.scroll_line.saturating_add(vp.height_rows)
+                        {
+                            vp.scroll_line = clamped_line.saturating_sub(vp.height_rows / 2);
+                        }
+                        (view.buffer_id, byte, vp)
+                    };
+                    let tx = Transaction::builder(buf_id)
+                        .target_view(target)
+                        .origin(EditOrigin::Plugin(source_plugin_id.to_owned()))
+                        .record_undo(false)
+                        .set_selections(SelectionSet::single(Selection::cursor(target_byte)))
+                        .viewport(next_viewport)
+                        .build();
+                    self.state.workspace.apply_transaction(tx)?;
                 }
                 ViewAction::Undo(view_id) => {
                     let target = view_id
