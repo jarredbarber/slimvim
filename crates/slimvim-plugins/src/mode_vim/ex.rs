@@ -424,6 +424,9 @@ pub enum ExCommand {
     },
     FoldOpen,
     FoldClose,
+    Explore,
+    Settings,
+    Colorscheme(Option<String>),
     ParseError(String),
     Noop,
     Unknown(String),
@@ -671,6 +674,9 @@ impl ExCommand {
             "diffget" | "diffg" => Self::DiffGet,
             "diffput" | "diffpu" => Self::DiffPut,
             "diffupdate" | "diffu" => Self::DiffUpdate,
+            "Ex" | "Explore" => Self::Explore,
+            "Settings" => Self::Settings,
+            "colo" | "colorscheme" => Self::Colorscheme(rest.map(ToOwned::to_owned)),
             _ => Self::Unknown(trimmed.to_owned()),
         }
     }

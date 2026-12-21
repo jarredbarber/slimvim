@@ -122,6 +122,7 @@ pub(crate) struct PluginEffects {
     pub config_update: Option<ConfigFile>,
     pub system_requests: Vec<SystemRequestEnvelope>,
     pub replay_intents: Vec<EditIntent>,
+    pub commands: Vec<(String, Vec<String>)>,
 }
 
 pub struct PluginContext<'a> {
@@ -298,5 +299,9 @@ impl<'a> PluginContext<'a> {
 
     pub fn queue_replay_intents(&mut self, intents: impl IntoIterator<Item = EditIntent>) {
         self.effects.replay_intents.extend(intents);
+    }
+
+    pub fn queue_command(&mut self, name: impl Into<String>, args: Vec<String>) {
+        self.effects.commands.push((name.into(), args));
     }
 }

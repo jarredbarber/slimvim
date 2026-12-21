@@ -4603,3 +4603,40 @@ fn set_scrolloff_keeps_viewport_margin() {
     assert_eq!(cursor_line(&host), 28);
     assert_eq!(scroll_line(&host), 25);
 }
+
+#[test]
+fn ex_command_aliases_parse_and_viewport_options_sync() {
+    assert_eq!(ExCommand::parse(":Ex"), ExCommand::Explore);
+    assert_eq!(ExCommand::parse(":Explore"), ExCommand::Explore);
+    assert_eq!(ExCommand::parse(":Settings"), ExCommand::Settings);
+    assert_eq!(ExCommand::parse(":colorscheme"), ExCommand::Colorscheme(None));
+    assert_eq!(
+        ExCommand::parse(":colo tokyonight-night"),
+        ExCommand::Colorscheme(Some("tokyonight-night".to_owned()))
+    );
+
+    let uri = Uri::mem("test/rnu_scrolloff.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "one\ntwo\nthree\nfour");
+
+    type_str(&mut host, ":set rnu\n", 10);
+    assert!(
+        host.workspace()
+            .active_view()
+            .is_some_and(|v| v.viewport.relativenumber)
+    );
+
+    type_str(&mut host, ":set scrolloff=4\n", 20);
+    assert_eq!(
+        host.workspace()
+            .active_view()
+            .map(|v| v.viewport.scrolloff),
+        Some(4)
+    );
+
+    type_str(&mut host, ":set nornu\n", 30);
+    assert!(
+        host.workspace()
+            .active_view()
+            .is_some_and(|v| !v.viewport.relativenumber)
+    );
+}

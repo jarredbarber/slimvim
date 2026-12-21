@@ -901,6 +901,9 @@ impl HostBootstrap {
         report: &mut DispatchReport,
         depth: usize,
     ) -> Result<PluginDispatch, HostError> {
+        if depth > MAX_EFFECT_DEPTH {
+            return Err(HostError::EffectRecursionLimit);
+        }
         let order = self.focused_plugin_order();
         for idx in order {
             let mut result = PluginDispatch::Pass;
@@ -1342,6 +1345,10 @@ impl HostBootstrap {
         let new_focus = self.state.focus_router.current().clone();
         if new_focus != prev_focus {
             self.notify_focus_change(&prev_focus, &new_focus, now_ms, report, next_depth)?;
+        }
+
+        for (name, args) in effects.commands {
+            self.dispatch_command_into(&name, &args, now_ms, report, next_depth)?;
         }
 
         let mut pending_replay = effects.replay_intents.into_iter();
