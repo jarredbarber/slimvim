@@ -43,7 +43,7 @@ function sanitizeSessionFileName(sessionId: string): string {
   return `${safe || 'default'}.wal`;
 }
 
-function crc32Ieee(bytes: Uint8Array): number {
+export function crc32Ieee(bytes: Uint8Array): number {
   let crc = 0xffffffff;
   for (let i = 0; i < bytes.length; i += 1) {
     crc ^= bytes[i];
@@ -291,7 +291,10 @@ export class OpfsSyncWalBackend implements WalStorageBackend {
     if (this.readOnly || !this.syncHandle) {
       throw new Error('WAL writer is read-only');
     }
-    if (!this.activeBuffers.delete(uri) && this.writeOffset === 0) {
+    if (!this.activeBuffers.delete(uri)) {
+      if (this.writeOffset > 0 && this.activeBuffers.size === 0) {
+        this.rewriteCompacted();
+      }
       return;
     }
     this.rewriteCompacted();

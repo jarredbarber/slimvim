@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import { test, expect } from '@playwright/test';
-import { createWalBackend, OpfsSyncWalBackend } from '../src/wal/storageBackend';
+import { crc32Ieee, createWalBackend, OpfsSyncWalBackend } from '../src/wal/storageBackend';
+import { SessionLockManager } from '../src/wal/sessionLock';
+import { inferLanguageId } from '../src/main';
 import { startDaemon } from './helpers';
 
 function makeTestFrame(record: unknown): Uint8Array {
@@ -14,19 +16,24 @@ function makeTestFrame(record: unknown): Uint8Array {
   out[5] = 0; // flags
   const view = new DataView(out.buffer);
   view.setUint32(6, payload.length, true);
-
-  let crc = 0xffffffff;
-  for (let i = 0; i < payload.length; i += 1) {
-    crc ^= payload[i];
-    for (let b = 0; b < 8; b += 1) {
-      const mask = -(crc & 1);
-      crc = (crc >>> 1) ^ (0xedb88320 & mask);
-    }
-  }
-  view.setUint32(10, (crc ^ 0xffffffff) >>> 0, true);
+  view.setUint32(10, crc32Ieee(payload), true);
   out.set(payload, 14);
   return out;
 }
+
+test('inferLanguageId aligns with Rust extension table and only inspects final path segment', () => {
+  expect(inferLanguageId('file:///app/Component.tsx')).toBe('tsx');
+  expect(inferLanguageId('file:///app/Component.jsx')).toBe('javascript');
+  expect(inferLanguageId('file:///app/index.js')).toBe('javascript');
+  expect(inferLanguageId('file:///app/mod.mjs')).toBe('javascript');
+  expect(inferLanguageId('file:///app/mod.cjs')).toBe('javascript');
+  expect(inferLanguageId('file:///app/README.markdown')).toBe('markdown');
+  expect(inferLanguageId('file:///app/README.md')).toBe('markdown');
+  expect(inferLanguageId('rs')).toBeNull();
+  expect(inferLanguageId('/dir.rs/Makefile')).toBeNull();
+  expect(inferLanguageId('file:///dir.rs/Makefile')).toBeNull();
+  expect(inferLanguageId('mem://scratch')).toBeNull();
+});
 
 test('OpfsSyncWalBackend appends, compacts on clearBuffer, and releases/reacquires SyncAccessHandle', async () => {
   let backingBytes = new Uint8Array(0);
@@ -114,6 +121,12 @@ test('OpfsSyncWalBackend appends, compacts on clearBuffer, and releases/reacquir
     expect(handleOpen).toBe(false);
     await backend.setReadOnly(false);
     expect(handleOpen).toBe(true);
+
+    // Clear buffer not in activeBuffers while other buffers are dirty -> must NOT rewrite/flush
+    const flushesBeforeUnknownClear = flushCount;
+    await backend.clearBuffer('file:///unknown.txt');
+    expect(flushCount).toBe(flushesBeforeUnknownClear);
+    expect((await backend.loadSessionBytes()).byteLength).toBe(f3.byteLength);
 
     await backend.clearBuffer('file:///b.txt');
     expect((await backend.loadSessionBytes()).byteLength).toBe(0);
@@ -551,6 +564,329 @@ test('two-tab navigator.locks opens Tab 2 read-only and Take Over transfers lock
     expect(pageErrors).toEqual([]);
     expect(unhandledRejections).toEqual([]);
   } finally {
+    await tab2.close();
+    await tab1.close();
+    await daemon.stop();
+  }
+});
+
+test('SessionLockManager concurrent takeOver() resolves without deadlock and times out cleanly if owner hangs', async () => {
+  const prevNavigator = globalThis.navigator;
+  const heldLocks = new Set<string>();
+  const waitersByName = new Map<string, Array<() => void>>();
+
+  const releaseLockName = (name: string): void => {
+    heldLocks.delete(name);
+    const next = waitersByName.get(name)?.shift();
+    next?.();
+  };
+
+  const mockLocks = {
+    request: async (
+      name: string,
+      optionsOrCb: LockOptions | ((lock: Lock | null) => Promise<unknown>),
+      maybeCb?: (lock: Lock | null) => Promise<unknown>,
+    ) => {
+      const options = typeof optionsOrCb === 'function' ? {} : optionsOrCb;
+      const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb!;
+
+      if (options.ifAvailable) {
+        if (heldLocks.has(name)) {
+          return cb(null);
+        }
+        heldLocks.add(name);
+        try {
+          return await cb({ name, mode: 'exclusive' } as Lock);
+        } finally {
+          releaseLockName(name);
+        }
+      }
+
+      while (heldLocks.has(name)) {
+        await new Promise<void>((resolve) => {
+          const queue = waitersByName.get(name) ?? [];
+          queue.push(resolve);
+          waitersByName.set(name, queue);
+        });
+      }
+      heldLocks.add(name);
+      try {
+        return await cb({ name, mode: 'exclusive' } as Lock);
+      } finally {
+        releaseLockName(name);
+      }
+    },
+  };
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { locks: mockLocks },
+  });
+
+  const sessionId = `unit-lock-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const owner = new SessionLockManager(sessionId, { onOwnershipChange: () => {} });
+  const contenderA = new SessionLockManager(sessionId, { onOwnershipChange: () => {} });
+  const contenderB = new SessionLockManager(sessionId, { onOwnershipChange: () => {} });
+
+  try {
+    expect(await owner.acquireInitial()).toBe(true);
+    expect(await contenderA.acquireInitial()).toBe(false);
+    expect(await contenderB.acquireInitial()).toBe(false);
+
+    const results = await Promise.race([
+      Promise.all([contenderA.takeOver(), contenderB.takeOver()]),
+      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 1500)),
+    ]);
+
+    expect(results).not.toBe('timeout');
+    const managers = [owner, contenderA, contenderB];
+    const owners = managers.filter((m) => m.isOwner());
+    expect(owners).toHaveLength(1);
+    expect(owner.isOwner()).toBe(false);
+
+    // Timeout cleanly when an owner does not release within timeoutMs
+    let unreleasable = true;
+    const hungLockSession = `unit-hung-${Date.now()}`;
+    const hungWaiter = new SessionLockManager(hungLockSession, { onOwnershipChange: () => {} });
+    await mockLocks.request(
+      `slimvim:wal-session:${hungLockSession}`,
+      { ifAvailable: true },
+      async () => {
+        const timedOut = await hungWaiter.takeOver({ timeoutMs: 60, retryIntervalMs: 10 });
+        expect(timedOut).toBe(false);
+        expect(hungWaiter.isOwner()).toBe(false);
+        unreleasable = false;
+      },
+    );
+    expect(unreleasable).toBe(false);
+    await hungWaiter.dispose();
+
+    // dispose() on current owner invokes onOwnershipChange(false)
+    let ownerNotified = false;
+    const disposeSession = `unit-dispose-${Date.now()}`;
+    const disposableOwner = new SessionLockManager(disposeSession, {
+      onOwnershipChange: (isOwner) => {
+        if (!isOwner) ownerNotified = true;
+      },
+    });
+    expect(await disposableOwner.acquireInitial()).toBe(true);
+    await disposableOwner.dispose();
+    expect(disposableOwner.isOwner()).toBe(false);
+    expect(ownerNotified).toBe(true);
+  } finally {
+    await owner.dispose();
+    await contenderA.dispose();
+    await contenderB.dispose();
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: prevNavigator,
+    });
+  }
+});
+
+test('startup WAL recovery preserves focus on non-default buffer (mem://scratch) on daemon connect', async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  const daemon = await startDaemon({ initialContent: 'workspace default\n' });
+  try {
+    // First visit offline so user edits mem://scratch and flushes to WAL
+    await page.goto(`${daemon.url}/?offline=1&session=e2e-scratch-recover`);
+    await page.waitForFunction(() => Boolean(window.__slimvim?.isReady()));
+    expect(await page.evaluate(() => window.__slimvim!.activeUri())).toBe('mem://scratch');
+
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.type('unsaved scratch note', { delay: 5 });
+    await page.waitForFunction(() => window.__slimvim?.activeText().includes('unsaved scratch note'));
+    await page.evaluate(() => window.__slimvim!.flushWal());
+
+    // Reload online without ?file=... -> daemon connects and resolves default target (note.txt)
+    await page.goto(`${daemon.url}/?session=e2e-scratch-recover`);
+    await page.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected());
+    });
+    // Give any async post-connect open_document a moment if buggy
+    await page.waitForTimeout(150);
+
+    expect(await page.evaluate(() => window.__slimvim!.activeUri())).toBe('mem://scratch');
+    expect(await page.evaluate(() => window.__slimvim!.activeText())).toBe('unsaved scratch note');
+    expect(await page.evaluate(() => window.__slimvim!.isDirty())).toBe(true);
+    await expect(page.locator('#recovery-banner')).toBeVisible();
+    await expect(page.locator('#recovery-banner-text')).toContainText('mem://scratch');
+
+    // Discarding recovery clears mem://scratch rather than clobbering/clearing note.txt
+    await page.locator('#discard-wal-btn').click();
+    await page.waitForFunction(() => window.__slimvim?.isDirty() === false);
+    expect(await page.evaluate(() => window.__slimvim!.activeUri())).toBe('mem://scratch');
+    expect(await page.evaluate(() => window.__slimvim!.activeText())).toBe('');
+    await expect(page.locator('#recovery-banner')).toBeHidden();
+
+    // Reloading after discard opens default workspace file cleanly with no recovery banner
+    await page.reload();
+    await page.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.startsWith('file://'));
+    });
+    expect(await page.evaluate(() => window.__slimvim!.activeText())).toBe('workspace default\n');
+    expect(await page.evaluate(() => window.__slimvim!.isDirty())).toBe(false);
+    await expect(page.locator('#recovery-banner')).toBeHidden();
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('beforeunload / persisted pagehide keep editor writable and WAL consistent; non-persisted pagehide demotes consistently', async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  const daemon = await startDaemon({ initialContent: 'bfcache baseline\n' });
+  try {
+    const url = `${daemon.url}/?file=${encodeURIComponent(daemon.targetFile)}&session=e2e-pagehide`;
+    await page.goto(url);
+    await page.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.startsWith('file://'));
+    });
+
+    // Simulate canceled navigation (beforeunload) and bfcache enter (pagehide persisted=true)
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    });
+    await page.waitForTimeout(50);
+
+    expect(await page.evaluate(() => window.__slimvim!.isReadOnly())).toBe(false);
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.press('End');
+    await page.keyboard.type(' + persisted_ok', { delay: 5 });
+    await page.waitForFunction(() => window.__slimvim?.activeText().includes('persisted_ok'));
+    // Must flush to WAL without "WAL writer is read-only" error
+    await page.evaluate(() => window.__slimvim!.flushWal());
+    await expect(page.locator('#ws-status')).toHaveText('connected');
+
+    // Reloading proves persisted_ok actually reached WAL, and non-persisted pagehide demotes cleanly
+    await page.reload();
+    await page.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeText().includes('persisted_ok'));
+    });
+
+    // Simulate non-persisted pagehide -> must keep editor.isReadOnly() consistent with WAL disposal
+    await page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }));
+    });
+    await page.waitForFunction(() => window.__slimvim?.isReadOnly() === true);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('concurrent takeOver() across two read-only tabs resolves cleanly without deadlock', async ({
+  context,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  const unhandledRejections: string[] = [];
+
+  const daemon = await startDaemon({ initialContent: 'contend doc\n' });
+  const tab1 = await context.newPage();
+  const tab2 = await context.newPage();
+  const tab3 = await context.newPage();
+  for (const p of [tab1, tab2, tab3]) {
+    p.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    p.on('pageerror', (err) => pageErrors.push(err.message));
+    await p.addInitScript(() => {
+      window.addEventListener('unhandledrejection', (ev) => {
+        const list = ((window as unknown as { __unhandledRejections?: string[] }).__unhandledRejections ??=
+          []);
+        list.push(ev.reason instanceof Error ? ev.reason.message : String(ev.reason));
+      });
+    });
+  }
+
+  try {
+    const url = `${daemon.url}/?file=${encodeURIComponent(daemon.targetFile)}&session=e2e-concurrent-takeover`;
+    await tab1.goto(url);
+    await tab1.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.startsWith('file://'));
+    });
+
+    await tab1.locator('#editor-canvas').click();
+    await tab1.keyboard.press('End');
+    await tab1.keyboard.type(' + edit1', { delay: 5 });
+    await tab1.waitForFunction(() => window.__slimvim?.activeText().includes('edit1'));
+    await tab1.evaluate(() => window.__slimvim!.flushWal());
+
+    await Promise.all([tab2.goto(url), tab3.goto(url)]);
+    await Promise.all([
+      tab2.waitForFunction(() => {
+        const s = window.__slimvim;
+        return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.startsWith('file://'));
+      }),
+      tab3.waitForFunction(() => {
+        const s = window.__slimvim;
+        return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.startsWith('file://'));
+      }),
+    ]);
+
+    expect(await tab2.evaluate(() => window.__slimvim!.isReadOnly())).toBe(true);
+    expect(await tab3.evaluate(() => window.__slimvim!.isReadOnly())).toBe(true);
+
+    // Concurrent takeOver() from tab2 and tab3 must both settle without hanging
+    const results = await Promise.race([
+      Promise.all([
+        tab2.evaluate(() => window.__slimvim!.takeOver()),
+        tab3.evaluate(() => window.__slimvim!.takeOver()),
+      ]),
+      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 8000)),
+    ]);
+
+    expect(results).not.toBe('timeout');
+    await tab1.waitForFunction(() => window.__slimvim?.isReadOnly() === true);
+
+    const readOnlyStates = await Promise.all([
+      tab1.evaluate(() => window.__slimvim!.isReadOnly()),
+      tab2.evaluate(() => window.__slimvim!.isReadOnly()),
+      tab3.evaluate(() => window.__slimvim!.isReadOnly()),
+    ]);
+    expect(readOnlyStates.filter((ro) => !ro)).toHaveLength(1);
+    await expect(tab2.locator('#takeover-btn')).toBeEnabled();
+    await expect(tab3.locator('#takeover-btn')).toBeEnabled();
+
+    for (const p of [tab1, tab2, tab3]) {
+      const reasons = await p.evaluate(
+        () => (window as unknown as { __unhandledRejections?: string[] }).__unhandledRejections ?? [],
+      );
+      unhandledRejections.push(...reasons);
+    }
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    expect(unhandledRejections).toEqual([]);
+  } finally {
+    await tab3.close();
     await tab2.close();
     await tab1.close();
     await daemon.stop();

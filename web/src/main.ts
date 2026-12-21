@@ -86,19 +86,43 @@ function toFileUri(pathOrUri: string): string {
   return `file://${normalized}`;
 }
 
-function inferLanguageId(uri: string): string | null {
-  const lower = uri.toLowerCase();
-  if (lower.endsWith('.rs')) return 'rust';
-  if (lower.endsWith('.ts')) return 'typescript';
-  if (lower.endsWith('.tsx')) return 'tsx';
-  if (lower.endsWith('.js') || lower.endsWith('.mjs')) return 'javascript';
-  if (lower.endsWith('.py')) return 'python';
-  if (lower.endsWith('.lua')) return 'lua';
-  if (lower.endsWith('.json')) return 'json';
-  if (lower.endsWith('.toml')) return 'toml';
-  if (lower.endsWith('.sh') || lower.endsWith('.bash')) return 'bash';
-  if (lower.endsWith('.md')) return 'markdown';
-  return null;
+export function inferLanguageId(uri: string): string | null {
+  const slashIdx = uri.lastIndexOf('/');
+  const fileName = slashIdx >= 0 ? uri.slice(slashIdx + 1) : uri;
+  const dotIdx = fileName.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx === fileName.length - 1) {
+    return null;
+  }
+  const ext = fileName.slice(dotIdx + 1).toLowerCase();
+  switch (ext) {
+    case 'rs':
+      return 'rust';
+    case 'ts':
+      return 'typescript';
+    case 'tsx':
+      return 'tsx';
+    case 'js':
+    case 'jsx':
+    case 'mjs':
+    case 'cjs':
+      return 'javascript';
+    case 'py':
+      return 'python';
+    case 'lua':
+      return 'lua';
+    case 'json':
+      return 'json';
+    case 'toml':
+      return 'toml';
+    case 'sh':
+    case 'bash':
+      return 'bash';
+    case 'md':
+    case 'markdown':
+      return 'markdown';
+    default:
+      return null;
+  }
 }
 
 function parseBackendPreference(raw: string | null): WalBackendPreference {
@@ -192,6 +216,7 @@ async function bootstrap(): Promise<void> {
   const walClient = new WalClient();
   let rafScheduled = false;
   let recoveryActive = false;
+  let recoveredUris: string[] = [];
   let resolvedTargetUri: string | null = requestedFile ? toFileUri(requestedFile) : null;
 
   const updateToolbar = (): void => {
@@ -252,8 +277,8 @@ async function bootstrap(): Promise<void> {
     updateToolbar();
   };
 
-  const drainWalOps = (awaitWrites: boolean): Promise<void> => {
-    if (editor.is_read_only()) {
+  const drainWalOps = (awaitWrites: boolean, allowWhenReadOnly = false): Promise<void> => {
+    if (editor.is_read_only() && !allowWhenReadOnly) {
       while (editor.pop_wal_op_json()) {
         editor.take_wal_frame_bytes();
       }
@@ -293,9 +318,11 @@ async function bootstrap(): Promise<void> {
   const showRecoveryBanner = (report: WalReplayReport): void => {
     if (report.restored_uris.length === 0) {
       recoveryActive = false;
+      recoveredUris = [];
       return;
     }
     recoveryActive = true;
+    recoveredUris = [...report.restored_uris];
     if (recoveryBannerTextEl) {
       const target = report.active_uri ?? report.restored_uris[0];
       recoveryBannerTextEl.textContent = `Recovered unsaved edits from local WAL (${target}).`;
@@ -323,12 +350,12 @@ async function bootstrap(): Promise<void> {
       scheduleRender();
     },
     onBeforeRelease: async () => {
-      await drainWalOps(true);
+      await drainWalOps(true, true);
       await walClient.flush();
       await walClient.setReadOnly(true);
     },
     onSyncWalRequest: async () => {
-      await drainWalOps(true);
+      await drainWalOps(true, true);
       await walClient.flush();
       const bytes = await walClient.loadSession();
       return bytes.byteLength > 0 ? bytes : null;
@@ -355,14 +382,21 @@ async function bootstrap(): Promise<void> {
     if (takeoverBtn) takeoverBtn.disabled = true;
     try {
       const acquired = await sessionLock.takeOver();
-      if (!acquired) {
+      if (!acquired || !sessionLock.isOwner()) {
         return false;
       }
 
       editor.set_read_only(false);
       try {
         await walClient.setReadOnly(false);
+        if (!sessionLock.isOwner()) {
+          await walClient.setReadOnly(true);
+          return false;
+        }
         const walBytes = await walClient.loadSession();
+        if (!sessionLock.isOwner()) {
+          return false;
+        }
         if (walBytes.byteLength > 0) {
           const report = JSON.parse(editor.replay_wal_bytes(walBytes)) as WalReplayReport;
           showRecoveryBanner(report);
@@ -380,6 +414,7 @@ async function bootstrap(): Promise<void> {
             await drainWalOps(true);
           }
           recoveryActive = false;
+          recoveredUris = [];
         }
       } finally {
         editor.set_read_only(!sessionLock.isOwner());
@@ -399,21 +434,32 @@ async function bootstrap(): Promise<void> {
 
   const discardRecovery = async (): Promise<void> => {
     if (editor.is_read_only()) return;
-    const uri = editor.active_uri();
-    if (!uri) return;
+    const activeUri = editor.active_uri();
+    const candidates = recoveredUris.length > 0 ? [...recoveredUris] : activeUri ? [activeUri] : [];
+    if (candidates.length === 0) return;
 
-    await walClient.clearBuffer(uri);
-    await walClient.flush();
+    const ordered = activeUri && candidates.includes(activeUri)
+      ? [...candidates.filter((u) => u !== activeUri), activeUri]
+      : candidates;
 
-    if (uri.startsWith('file://') && client.isConnected()) {
-      const doc = await client.read(uri);
-      const lang = inferLanguageId(doc.uri) ?? undefined;
-      editor.reload_document(doc.uri, doc.content, JSON.stringify(doc.base_revision), lang);
-    } else {
-      editor.reload_document(uri, '', undefined, inferLanguageId(uri) ?? undefined);
+    for (const uri of ordered) {
+      await walClient.clearBuffer(uri);
+      if (uri.startsWith('file://') && client.isConnected()) {
+        try {
+          const doc = await client.read(uri);
+          const lang = inferLanguageId(doc.uri) ?? undefined;
+          editor.reload_document(doc.uri, doc.content, JSON.stringify(doc.base_revision), lang);
+        } catch {
+          editor.reload_document(uri, '', undefined, inferLanguageId(uri) ?? undefined);
+        }
+      } else {
+        editor.reload_document(uri, '', undefined, inferLanguageId(uri) ?? undefined);
+      }
     }
+    await walClient.flush();
     await drainWalOps(true);
     recoveryActive = false;
+    recoveredUris = [];
     syncLayout();
   };
 
@@ -431,7 +477,8 @@ async function bootstrap(): Promise<void> {
     if (outcome.ok) {
       editor.mark_saved(JSON.stringify(outcome.result.base_revision));
       await drainWalOps(true);
-      recoveryActive = false;
+      recoveredUris = recoveredUris.filter((u) => u !== uri);
+      recoveryActive = recoveredUris.length > 0;
       scheduleRender();
       return true;
     }
@@ -534,6 +581,7 @@ async function bootstrap(): Promise<void> {
   });
   dismissRecoveryBtn?.addEventListener('click', () => {
     recoveryActive = false;
+    recoveredUris = [];
     updateToolbar();
   });
 
@@ -561,27 +609,31 @@ async function bootstrap(): Promise<void> {
   resizeObserver.observe(canvas);
   resizeObserver.observe(domTouchEl);
   window.addEventListener('resize', syncLayout);
-  window.addEventListener('beforeunload', () => {
-    void sessionLock.dispose();
+  window.addEventListener('pagehide', (ev) => {
+    if (!ev.persisted) {
+      void sessionLock.dispose();
+    }
   });
 
   if (!offline) {
     try {
       await client.connect();
-      const targetUri = await resolveDefaultTargetUri();
-      if (targetUri) {
-        const alreadyRestoredDirty =
-          editor.has_open_buffer(targetUri) && editor.is_buffer_dirty(targetUri);
-        if (!alreadyRestoredDirty) {
-          const doc = await client.read(targetUri);
-          const lang = inferLanguageId(doc.uri) ?? undefined;
-          editor.open_document(
-            doc.uri,
-            doc.content,
-            JSON.stringify(doc.base_revision),
-            lang,
-          );
-          syncLayout();
+      if (!recoveryActive) {
+        const targetUri = await resolveDefaultTargetUri();
+        if (targetUri) {
+          const alreadyRestoredDirty =
+            editor.has_open_buffer(targetUri) && editor.is_buffer_dirty(targetUri);
+          if (!alreadyRestoredDirty) {
+            const doc = await client.read(targetUri);
+            const lang = inferLanguageId(doc.uri) ?? undefined;
+            editor.open_document(
+              doc.uri,
+              doc.content,
+              JSON.stringify(doc.base_revision),
+              lang,
+            );
+            syncLayout();
+          }
         }
       }
     } catch (err) {
@@ -593,4 +645,6 @@ async function bootstrap(): Promise<void> {
   }
 }
 
-void bootstrap();
+if (typeof document !== 'undefined') {
+  void bootstrap();
+}
