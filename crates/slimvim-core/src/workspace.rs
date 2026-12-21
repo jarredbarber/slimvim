@@ -294,10 +294,7 @@ impl Workspace {
             && let Some(active) = self.views.get_mut(&active_id)
             && let Some(buf) = self.buffers.get(&buffer_id)
         {
-            active.buffer_id = buffer_id;
-            active.set_selections(SelectionSet::default(), buf);
-            active.clear_folds();
-            active.clear_virtual_lines();
+            assign_view_buffer(active, buf);
             return Ok((buffer_id, active_id));
         }
 

@@ -467,6 +467,48 @@ impl QuickfixState {
         }
     }
 
+    pub fn select_index(&mut self, index: usize, ctx: &mut PluginContext<'_>) {
+        let Some(target) = self.open_overlay.as_ref().map(|o| o.target) else {
+            return;
+        };
+        let len = self.list(target).map_or(0, |l| l.entries.len());
+        if let Some(open) = &mut self.open_overlay {
+            open.selected_index = if len == 0 {
+                0
+            } else {
+                index.min(len.saturating_sub(1))
+            };
+        }
+        self.refresh_overlay(ctx);
+    }
+
+    pub fn scroll_overlay(&mut self, delta: isize, ctx: &mut PluginContext<'_>) {
+        let Some(target) = self.open_overlay.as_ref().map(|o| o.target) else {
+            return;
+        };
+        let len = self.list(target).map_or(0, |l| l.entries.len());
+        if let Some(open) = &mut self.open_overlay {
+            open.selected_index = if len == 0 {
+                0
+            } else if delta >= 0 {
+                open.selected_index
+                    .saturating_add(delta.unsigned_abs())
+                    .min(len.saturating_sub(1))
+            } else {
+                open.selected_index.saturating_sub(delta.unsigned_abs())
+            };
+        }
+        self.refresh_overlay(ctx);
+    }
+
+    pub fn confirm_overlay(&mut self, ctx: &mut PluginContext<'_>) {
+        let Some(open) = self.open_overlay.take() else {
+            return;
+        };
+        ctx.clear_overlay();
+        self.jump_to_index(open.target, open.selected_index, ctx);
+    }
+
     fn move_overlay_selection(&mut self, delta: isize, ctx: &mut PluginContext<'_>) {
         let Some(target) = self.open_overlay.as_ref().map(|o| o.target) else {
             return;

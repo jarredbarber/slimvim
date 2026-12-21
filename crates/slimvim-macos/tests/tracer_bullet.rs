@@ -1121,3 +1121,90 @@ fn macos_session_syncs_plus_and_star_registers_with_clipboard_adapter() -> TestR
     assert_eq!(active_buffer_text(&session), "first line\nsOS_CLIPecond");
     Ok(())
 }
+
+#[test]
+fn macos_session_applies_display_options_for_number_relativenumber_and_cursorline() -> TestResult {
+    let fonts = load_fonts(None, None)?;
+    let mut session = EditorSession::new_in_memory(
+        &fonts.primary,
+        fonts.fallback.as_deref(),
+        14.0,
+        1.25,
+        1.0,
+        ClipboardAdapter::new(Box::new(MemoryClipboard::default())),
+    )?;
+    session.open_document(Uri::parse("mem://macos-opts")?, "one\ntwo\nthree\n", None, None)?;
+    session.resize(800, 600);
+
+    let default_gutter = session.frame().gutter_cols;
+    let default_width_cols = session.workspace().active_view().map(|v| v.viewport.width_cols);
+    assert!(default_gutter > 0);
+    assert_eq!(session.frame().cursor_visual_col, Some(default_gutter));
+
+    // `:set nonumber` hides the gutter and expands viewport.width_cols on macOS
+    session.dispatch_intent(
+        EditIntent::Command {
+            name: "vim.ex".to_owned(),
+            args: vec!["set nonumber".to_owned()],
+        },
+        10,
+    )?;
+    assert_eq!(session.frame().gutter_cols, 0);
+    assert_eq!(session.frame().cursor_visual_col, Some(0));
+    assert_eq!(
+        session.workspace().active_view().map(|v| v.viewport.width_cols),
+        default_width_cols.map(|w| w + default_gutter)
+    );
+
+    // `:set relativenumber` restores the gutter with relative numbering (cursor on line 0 -> " 0 ")
+    session.dispatch_intent(
+        EditIntent::Command {
+            name: "vim.ex".to_owned(),
+            args: vec!["set relativenumber".to_owned()],
+        },
+        20,
+    )?;
+    assert_eq!(session.frame().gutter_cols, default_gutter);
+    assert_eq!(session.frame().cursor_visual_col, Some(default_gutter));
+    assert_eq!(
+        session.frame().gutter_texts.get(0..3),
+        Some(&[" 0 ".to_owned(), " 1 ".to_owned(), " 2 ".to_owned()][..])
+    );
+
+    // `:set nocursorline` removes line_highlight quad emission from the pane layer
+    let hl_rgba = slimvim_plugins::ResolvedTheme::default()
+        .line_highlight
+        .to_f32_array();
+    let pane_bg_has_highlight = |frame: &slimvim_render::frame::RenderFrame| {
+        let pane_layer = frame
+            .layers
+            .iter()
+            .find(|l| l.kind == slimvim_render::frame::LayerKind::Pane);
+        let Some(pane) = pane_layer else {
+            return false;
+        };
+        let quads = frame
+            .bg_instances
+            .as_chunks::<{ slimvim_render::frame::QUAD_STRIDE_FLOATS }>()
+            .0;
+        quads
+            .get(pane.bg.start..pane.bg.start + pane.bg.count)
+            .is_some_and(|slice| slice.iter().any(|q| q[4..8] == hl_rgba))
+    };
+    assert!(
+        pane_bg_has_highlight(session.frame()),
+        "expected line_highlight quad in pane layer before nocursorline"
+    );
+    session.dispatch_intent(
+        EditIntent::Command {
+            name: "vim.ex".to_owned(),
+            args: vec!["set nocursorline".to_owned()],
+        },
+        30,
+    )?;
+    assert!(
+        !pane_bg_has_highlight(session.frame()),
+        "expected no line_highlight quad in pane layer after :set nocursorline"
+    );
+    Ok(())
+}

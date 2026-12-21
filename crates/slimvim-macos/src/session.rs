@@ -17,7 +17,7 @@ use slimvim_protocol::{
 use slimvim_render::atlas::GlyphAtlas;
 use slimvim_render::frame::{
     FrameContext, RenderFrame, ensure_view_cursor_visible, format_display_path,
-    sync_workspace_viewports,
+    sync_workspace_viewports_with_gutter,
 };
 use slimvim_system::{SystemBridge, SystemError, SystemProvider, WriteCasResult};
 use thiserror::Error;
@@ -685,6 +685,7 @@ impl EditorSession {
             active_overlay: self.host.active_overlay(),
             read_only: false,
             workspace_root: self.workspace_root.as_deref(),
+            options: self.host.display_options(),
         };
         self.frame.rebuild_with_context(
             self.host.workspace(),
@@ -791,12 +792,15 @@ impl EditorSession {
     }
 
     fn sync_active_viewport_dimensions(&mut self) {
-        sync_workspace_viewports(
+        let display = self.host.display_options();
+        let show_gutter = display.number || display.relativenumber;
+        sync_workspace_viewports_with_gutter(
             self.host.workspace_mut(),
             &self.atlas,
             self.width_px,
             self.height_px,
             None,
+            show_gutter,
         );
     }
 

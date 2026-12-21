@@ -47,12 +47,13 @@ pub use keymap::{
 pub use lsp_client::{LspClientPlugin, LspFrameError, LspFramer, LspServerConfig, PositionEncoding};
 pub use mode_touch::ModeTouchPlugin;
 pub use mode_vim::{
-    ExCommand, ModeVimPlugin, Motion, Operator, RegisterEntry, RegisterKind, RegisterStore,
-    SearchDirection, TextObject, VimMode,
+    ExCommand, ModeVimPlugin, Motion, Operator, QF_OVERLAY_ID, RegisterEntry, RegisterKind,
+    RegisterStore, SPELL_OVERLAY_ID, SearchDirection, TextObject, VimMode,
 };
 pub use picker::{DEFAULT_MAX_SEARCH_RESULTS, PICKER_OVERLAY_ID, PickerMode, PickerPlugin};
 pub use plugin::{
-    Plugin, PluginDescriptor, PluginDispatch, PluginState, TimeoutEvent, infer_language_id,
+    DisplayOptions, Plugin, PluginDescriptor, PluginDispatch, PluginState, TimeoutEvent,
+    infer_language_id,
 };
 pub use settings::{SETTINGS_OVERLAY_ID, SettingsPlugin, UiSettings};
 pub use theme::{ResolvedTheme, RgbaColor, ThemeError};

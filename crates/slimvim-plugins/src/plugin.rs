@@ -29,6 +29,24 @@ pub struct PluginState {
     pub enabled: bool,
 }
 
+/// Display flags exported by an active mode plugin for frame rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayOptions {
+    pub number: bool,
+    pub relativenumber: bool,
+    pub cursorline: bool,
+}
+
+impl Default for DisplayOptions {
+    fn default() -> Self {
+        Self {
+            number: true,
+            relativenumber: false,
+            cursorline: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimeoutEvent {
     pub expired_sequence: Vec<KeyChord>,
@@ -93,6 +111,10 @@ pub trait Plugin {
     ) {
     }
     fn on_timeout(&mut self, _event: &TimeoutEvent, _ctx: &mut PluginContext<'_>) {}
+
+    fn display_options(&self) -> Option<DisplayOptions> {
+        None
+    }
 }
 
 /// Infer a Tree-sitter `language_id` from the extension of `path`'s final segment.

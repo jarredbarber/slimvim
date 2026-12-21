@@ -16,7 +16,7 @@ use slimvim_render::atlas::{
 };
 use slimvim_render::frame::{
     FrameContext, GLYPH_STRIDE_FLOATS, HitTarget, LayerKind, QUAD_STRIDE_FLOATS, RenderClipRect,
-    RenderFrame, SplitLayout, compute_split_layout, cursor_line_and_display_col,
+    RenderFrame, RenderOptions, SplitLayout, compute_split_layout, cursor_line_and_display_col,
     format_display_path,
 };
 use slimvim_render::primitives::{
@@ -901,6 +901,7 @@ fn render_frame_packs_command_line_picker_overlay_and_status_bar() {
         active_overlay: Some(&cmd_overlay),
         read_only: false,
         workspace_root: None,
+        ..FrameContext::default()
     };
     frame.rebuild_with_context(&ws, &theme, &cmd_ctx, &mut atlas, 800, 600);
     assert!(frame.status_text().contains("COMMAND"));
@@ -925,6 +926,7 @@ fn render_frame_packs_command_line_picker_overlay_and_status_bar() {
         active_overlay: None,
         read_only: false,
         workspace_root: None,
+        ..FrameContext::default()
     };
     frame.rebuild_with_context(&ws, &theme, &long_ctx, &mut atlas, 400, 300);
     assert!(frame.status_text().contains("Ln 1, Col 4"));
@@ -958,6 +960,7 @@ fn render_frame_packs_command_line_picker_overlay_and_status_bar() {
         active_overlay: Some(&picker_overlay),
         read_only: false,
         workspace_root: None,
+        ..FrameContext::default()
     };
     frame.rebuild_with_context(&ws, &theme, &picker_ctx, &mut atlas, 800, 600);
     let picker_layer = frame
@@ -1004,6 +1007,7 @@ fn folded_summary_end_of_line_cursor_placed_before_fold_badge() {
         active_overlay: None,
         read_only: false,
         workspace_root: None,
+        ..FrameContext::default()
     };
     frame.rebuild_with_context(&ws, &theme, &ctx, &mut atlas, 800, 600);
 
@@ -1496,4 +1500,105 @@ fn push_gutter_cells_renders_relativenumber_with_absolute_cursor_line() {
             "expected gutter digit '{expected_digit}' on row {row_idx}"
         );
     }
+}
+
+#[test]
+fn render_options_control_relativenumber_nonumber_and_nocursorline() {
+    let primary = load_primary_font();
+    let mut atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let tokens = ThemeTokens {
+        background: "#101010".to_owned(),
+        gutter_bg: "#101010".to_owned(),
+        line_highlight: "#2a2e38".to_owned(),
+        ..ThemeTokens::default()
+    };
+    let theme = ResolvedTheme::from_tokens(&tokens).unwrap();
+
+    let mut ws = Workspace::new();
+    let uri = Uri::parse("file:///tmp/render_opts.txt").unwrap();
+    let (buf_id, view_id) = ws
+        .open_buffer(uri, "alpha\nbeta\ngamma\ndelta\n", None, None)
+        .unwrap();
+    // Put cursor on line 1 ("beta", byte offset 6)
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .set_selections(SelectionSet::single(Selection::cursor(6)))
+            .build(),
+    )
+    .unwrap();
+
+    let mut frame = RenderFrame::default();
+    let hl_rgba = theme.line_highlight.to_f32_array();
+
+    // Default options: number=true, relativenumber=false, cursorline=true
+    frame.rebuild_with_context(&ws, &theme, &FrameContext::default(), &mut atlas, 800, 600);
+    assert!(frame.gutter_cols > 0);
+    assert_eq!(
+        frame.gutter_texts.get(0..4),
+        Some(&[" 1 ".to_owned(), " 2 ".to_owned(), " 3 ".to_owned(), " 4 ".to_owned()][..])
+    );
+    assert!(
+        frame
+            .bg_instances
+            .as_chunks::<QUAD_STRIDE_FLOATS>()
+            .0
+            .iter()
+            .any(|q| q[4..8] == hl_rgba),
+        "default cursorline=true must emit line_highlight quad"
+    );
+
+    // Hybrid relativenumber: number=true, relativenumber=true -> cursor line shows 2, neighbors show 1, 1, 2
+    let rnu_hybrid_ctx = FrameContext {
+        options: RenderOptions {
+            number: true,
+            relativenumber: true,
+            cursorline: true,
+        },
+        ..FrameContext::default()
+    };
+    frame.rebuild_with_context(&ws, &theme, &rnu_hybrid_ctx, &mut atlas, 800, 600);
+    assert!(frame.gutter_cols > 0);
+    assert_eq!(
+        frame.gutter_texts.get(0..4),
+        Some(&[" 1 ".to_owned(), " 2 ".to_owned(), " 1 ".to_owned(), " 2 ".to_owned()][..])
+    );
+
+    // Pure relativenumber: number=false, relativenumber=true -> cursor line shows 0
+    let rnu_only_ctx = FrameContext {
+        options: RenderOptions {
+            number: false,
+            relativenumber: true,
+            cursorline: true,
+        },
+        ..FrameContext::default()
+    };
+    frame.rebuild_with_context(&ws, &theme, &rnu_only_ctx, &mut atlas, 800, 600);
+    assert!(frame.gutter_cols > 0);
+    assert_eq!(
+        frame.gutter_texts.get(0..4),
+        Some(&[" 1 ".to_owned(), " 0 ".to_owned(), " 1 ".to_owned(), " 2 ".to_owned()][..])
+    );
+
+    // nonumber + norelativenumber + nocursorline -> gutter_cols=0, no line_highlight quad
+    let off_ctx = FrameContext {
+        options: RenderOptions {
+            number: false,
+            relativenumber: false,
+            cursorline: false,
+        },
+        ..FrameContext::default()
+    };
+    frame.rebuild_with_context(&ws, &theme, &off_ctx, &mut atlas, 800, 600);
+    assert_eq!(frame.gutter_cols, 0);
+    assert_eq!(frame.cursor_visual_col, Some(0));
+    assert!(
+        !frame
+            .bg_instances
+            .as_chunks::<QUAD_STRIDE_FLOATS>()
+            .0
+            .iter()
+            .any(|q| q[4..8] == hl_rgba),
+        "cursorline=false must not emit line_highlight quad"
+    );
 }

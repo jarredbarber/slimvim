@@ -1877,3 +1877,325 @@ fn editor_engine_settings_overlay_pointer_wheel_metrics_and_local_prefs() {
     assert!(restored_json.contains("\"font_size\":18"));
     assert!(restored_json.contains("\"backdrop_blur\":false"));
 }
+
+fn submit_ex_via_cmdline(engine: &mut EditorEngine, cmd: &str, ts: f64) -> bool {
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char(':')), ts)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_edit_intent_json(&insert_intent_json(cmd))
+            .unwrap()
+    );
+    let accepted = engine
+        .apply_key_chord_json(&key_intent_json(KeyCode::Enter), ts + 1.0)
+        .unwrap();
+    if !accepted && engine.active_overlay().is_some() {
+        let _ = engine.apply_key_chord_json(&key_intent_json(KeyCode::Escape), ts + 2.0);
+    }
+    accepted
+}
+
+#[test]
+fn editor_engine_readonly_blocks_all_mutating_ex_and_spell_suggest_while_allowing_nav() {
+    let font = load_primary_font();
+    let mut engine = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(800, 600);
+    engine
+        .open_document(
+            "file:///tmp/ro_all.txt",
+            "helo world\nsecond line\nthird line\n",
+            Some(BaseRevision::new(34, "sha_ro")),
+            None,
+        )
+        .unwrap();
+    engine
+        .open_document(
+            "file:///tmp/ro_other.txt",
+            "other file\n",
+            Some(BaseRevision::new(11, "sha_other")),
+            None,
+        )
+        .unwrap();
+    assert!(
+        engine
+            .dispatch_command("vim.ex", &["bp".to_owned()], 10.0)
+            .unwrap()
+    );
+    assert_eq!(engine.active_uri().as_deref(), Some("file:///tmp/ro_all.txt"));
+    let _ = engine.drain_system_requests();
+
+    // Open spell_suggest overlay BEFORE enabling read_only so we can test read-only protection on an open overlay
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('z')), 20.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('=')), 21.0)
+            .unwrap()
+    );
+    let spell_ov = engine.active_overlay().expect("expected spell_suggest overlay");
+    assert_eq!(spell_ov.id, "mode_vim.spell_suggest");
+    assert!(!spell_ov.items.is_empty());
+
+    engine.set_read_only(true);
+    assert!(engine.is_read_only());
+
+    // Pressing Enter or '1' or clicking an item in spell_suggest must be blocked in read-only mode
+    assert!(
+        !engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Enter), 30.0)
+            .unwrap()
+    );
+    assert!(
+        !engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('1')), 31.0)
+            .unwrap()
+    );
+    let ov_clip = engine
+        .layers()
+        .iter()
+        .find(|l| l.kind == LayerKind::Overlay)
+        .unwrap()
+        .clip_rect;
+    let ch = engine.cell_height();
+    assert!(!engine.pointer_down(
+        ov_clip.x + ov_clip.w * 0.5,
+        ov_clip.y + 2.5 * ch,
+        0,
+        false,
+        false,
+        false,
+    ));
+    assert!(
+        !engine
+            .dispatch_command("mode_vim.spell_suggest.confirm", &[], 32.0)
+            .unwrap()
+    );
+    assert_eq!(
+        engine.active_text(),
+        "helo world\nsecond line\nthird line\n",
+        "spell_suggest must not mutate buffer in read-only mode"
+    );
+
+    // Dismiss spell_suggest with Escape
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Escape), 35.0)
+            .unwrap()
+    );
+    assert!(engine.active_overlay().is_none());
+
+    // All mutating Ex commands must be rejected via both vim.ex and ':' cmdline overlay
+    for payload in [
+        "%s/helo/hello/g",
+        "s/helo/hello/",
+        "&",
+        "g/second/d",
+        "v/helo/d",
+        "norm dd",
+        "!cat",
+        "1,2d",
+        "diffget",
+        "diffput",
+        "1,2fold",
+    ] {
+        assert!(
+            !engine
+                .dispatch_command("vim.ex", &[payload.to_owned()], 40.0)
+                .unwrap(),
+            "vim.ex({payload:?}) must be rejected in read-only mode"
+        );
+        assert!(
+            !submit_ex_via_cmdline(&mut engine, payload, 50.0),
+            ":{payload} via cmdline must be rejected in read-only mode"
+        );
+        assert_eq!(
+            engine.active_text(),
+            "helo world\nsecond line\nthird line\n",
+            "{payload:?} must not modify buffer in read-only mode"
+        );
+        assert!(engine.drain_system_requests().is_empty());
+    }
+
+    // Non-mutating Ex commands (:q, :bn, :e, :copen) still work in read-only mode
+    assert!(
+        engine
+            .dispatch_command("vim.ex", &["q".to_owned()], 60.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .dispatch_command("vim.ex", &["bn".to_owned()], 61.0)
+            .unwrap()
+    );
+    assert_eq!(engine.active_uri().as_deref(), Some("file:///tmp/ro_other.txt"));
+    assert!(
+        engine
+            .dispatch_command("vim.ex", &["copen".to_owned()], 62.0)
+            .unwrap()
+    );
+    assert_eq!(
+        engine.active_overlay().map(|o| o.id.as_str()),
+        Some("mode_vim.quickfix")
+    );
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Escape), 63.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .dispatch_command("vim.ex", &["e /tmp/ro_new.txt".to_owned()], 64.0)
+            .unwrap()
+    );
+    let read_reqs = engine.drain_system_requests();
+    assert!(matches!(
+        read_reqs.first().map(|r| &r.request),
+        Some(slimvim_protocol::SystemRequest::Read { .. })
+    ));
+}
+
+#[test]
+fn editor_engine_quickfix_and_spell_suggest_overlay_pointer_and_wheel_routing() {
+    let font = load_primary_font();
+    let mut engine = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(800, 600);
+    engine
+        .open_document(
+            "file:///tmp/qf_spell.txt",
+            "helo line one\nhelo line two\nhelo line three\n",
+            None,
+            None,
+        )
+        .unwrap();
+
+    // 1. Quickfix overlay: populate with :grep helo, then :copen
+    assert!(
+        engine
+            .dispatch_command("vim.ex", &["grep helo".to_owned()], 10.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .dispatch_command("vim.ex", &["copen".to_owned()], 15.0)
+            .unwrap()
+    );
+    let qf_ov = engine.active_overlay().expect("expected quickfix overlay");
+    assert_eq!(qf_ov.id, "mode_vim.quickfix");
+    assert_eq!(qf_ov.items.len(), 3);
+    assert_eq!(qf_ov.selected_index, 0);
+
+    // Wheel scroll moves selection down & up inside quickfix overlay
+    assert!(engine.wheel_scroll(400.0, 200.0, 1, 0));
+    assert_eq!(engine.active_overlay().unwrap().selected_index, 1);
+    assert!(engine.wheel_scroll(400.0, 200.0, 1, 0));
+    assert_eq!(engine.active_overlay().unwrap().selected_index, 2);
+    assert!(engine.wheel_scroll(400.0, 200.0, -2, 0));
+    assert_eq!(engine.active_overlay().unwrap().selected_index, 0);
+
+    // Click row 2 ("helo line three") -> jumps cursor to line 2 and closes overlay
+    let ov_clip = engine
+        .layers()
+        .iter()
+        .find(|l| l.kind == LayerKind::Overlay)
+        .unwrap()
+        .clip_rect;
+    let ch = engine.cell_height();
+    assert!(engine.pointer_down(
+        ov_clip.x + ov_clip.w * 0.5,
+        ov_clip.y + 4.5 * ch,
+        0,
+        false,
+        false,
+        false,
+    ));
+    assert!(engine.active_overlay().is_none());
+    let byte = engine.cursor_byte().unwrap();
+    assert!(
+        byte >= "helo line one\nhelo line two\n".len(),
+        "clicking 3rd quickfix entry should jump to line 3, cursor_byte={byte}"
+    );
+
+    // 2. Spell suggest overlay: `z=` on "helo"
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('z')), 30.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('=')), 31.0)
+            .unwrap()
+    );
+    let spell_ov = engine.active_overlay().expect("expected spell_suggest overlay");
+    assert_eq!(spell_ov.id, "mode_vim.spell_suggest");
+    assert!(spell_ov.items.len() >= 2);
+    assert_eq!(spell_ov.selected_index, 0);
+
+    // Wheel scroll moves selection in spell_suggest overlay
+    assert!(engine.wheel_scroll(400.0, 200.0, 1, 0));
+    assert_eq!(engine.active_overlay().unwrap().selected_index, 1);
+    assert!(engine.wheel_scroll(400.0, 200.0, -1, 0));
+    assert_eq!(engine.active_overlay().unwrap().selected_index, 0);
+
+    // Click row 1 (item index 1) -> replaces "helo" with suggestion[1] and closes overlay
+    let second_word = engine.active_overlay().unwrap().items[1].label.clone();
+    let spell_clip = engine
+        .layers()
+        .iter()
+        .find(|l| l.kind == LayerKind::Overlay)
+        .unwrap()
+        .clip_rect;
+    assert!(engine.pointer_down(
+        spell_clip.x + spell_clip.w * 0.5,
+        spell_clip.y + 3.5 * ch,
+        0,
+        false,
+        false,
+        false,
+    ));
+    assert!(engine.active_overlay().is_none());
+    assert!(
+        engine.active_text().contains(&format!("{second_word} line three")),
+        "expected '{second_word}' replacement in '{}'",
+        engine.active_text()
+    );
+}
+
+#[test]
+fn editor_engine_set_number_relativenumber_and_cursorline_update_rendered_frame() {
+    let font = load_primary_font();
+    let mut engine = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(800, 600);
+    engine
+        .open_document("file:///tmp/opts.txt", "one\ntwo\nthree\n", None, None)
+        .unwrap();
+
+    // Default: number=true -> gutter_cols > 0
+    let default_gutter = engine.gutter_cols();
+    assert!(default_gutter > 0);
+    assert_eq!(engine.cursor_visual_col(), Some(default_gutter));
+
+    // `:set nonumber` hides the line number gutter
+    assert!(
+        engine
+            .dispatch_command("vim.ex", &["set nonumber".to_owned()], 10.0)
+            .unwrap()
+    );
+    assert_eq!(engine.gutter_cols(), 0);
+    assert_eq!(engine.cursor_visual_col(), Some(0));
+
+    // `:set relativenumber` restores the gutter
+    assert!(
+        engine
+            .dispatch_command("vim.ex", &["set relativenumber".to_owned()], 20.0)
+            .unwrap()
+    );
+    assert_eq!(engine.gutter_cols(), default_gutter);
+    assert_eq!(engine.cursor_visual_col(), Some(default_gutter));
+}
