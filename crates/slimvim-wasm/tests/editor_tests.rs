@@ -2476,3 +2476,69 @@ fn editor_engine_workspace_root_does_not_leak_into_saved_slimvim_toml() {
     );
     assert!(content.contains("[plugin_settings.ui]"));
 }
+
+fn type_ex_keys(engine: &mut EditorEngine, text: &str, start_ms: f64) {
+    for (idx, ch) in text.chars().enumerate() {
+        let key = match ch {
+            '\n' => KeyCode::Enter,
+            '\x1b' => KeyCode::Escape,
+            c => KeyCode::Char(c),
+        };
+        let ts = start_ms + (idx as f64) * 5.0;
+        engine
+            .apply_key_chord_json(&key_intent_json(key), ts)
+            .unwrap();
+    }
+}
+
+#[test]
+fn editor_engine_ex_aliases_open_overlays_set_colorscheme_and_sync_rnu() {
+    let primary = load_primary_font();
+    let mut engine = EditorEngine::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(900, 600);
+    engine.set_workspace_root("file:///workspace").unwrap();
+    engine
+        .open_document("file:///workspace/main.rs", "one\ntwo\nthree\n", None, None)
+        .unwrap();
+    let _ = engine.drain_system_requests();
+
+    // `:Ex\n` opens `file_browser.overlay`
+    type_ex_keys(&mut engine, ":Ex\n", 10.0);
+    assert_eq!(
+        engine.active_overlay().map(|o| o.id.as_str()),
+        Some("file_browser.overlay")
+    );
+    let _ = engine.drain_system_requests();
+    type_ex_keys(&mut engine, "\x1b", 100.0);
+    assert!(engine.active_overlay().is_none());
+
+    // `:Settings\n` opens `settings.overlay`
+    type_ex_keys(&mut engine, ":Settings\n", 200.0);
+    assert_eq!(
+        engine.active_overlay().map(|o| o.id.as_str()),
+        Some("settings.overlay")
+    );
+    type_ex_keys(&mut engine, "\x1b", 300.0);
+    assert!(engine.active_overlay().is_none());
+
+    // `:colorscheme tokyonight-night\n` updates active theme
+    type_ex_keys(&mut engine, ":colorscheme tokyonight-night\n", 400.0);
+    assert_eq!(engine.resolved_theme().name, "tokyonight-night");
+
+    // `:colo\n` lists available colorschemes in status message
+    type_ex_keys(&mut engine, ":colo\n", 600.0);
+    assert!(
+        engine
+            .status_message()
+            .is_some_and(|m| m.contains("tokyonight-night"))
+    );
+
+    // `:set rnu\n` and `:set scrolloff=3\n` update active viewport immediately
+    type_ex_keys(&mut engine, ":set rnu\n", 700.0);
+    assert!(engine.active_viewport().unwrap().relativenumber);
+    assert!(engine.ui_settings().relativenumber);
+
+    type_ex_keys(&mut engine, ":set scrolloff=3\n", 800.0);
+    assert_eq!(engine.active_viewport().unwrap().scrolloff, 3);
+    assert_eq!(engine.ui_settings().scrolloff, 3);
+}

@@ -1118,6 +1118,7 @@ impl ModeVimPlugin {
                 let prev_hls = self.options.hlsearch;
                 let prev_spell = self.options.spell;
                 let prev_scrolloff = self.options.scrolloff;
+                let prev_relativenumber = self.options.relativenumber;
                 match self.options.apply_set_ops(ops) {
                     Ok(msg) => {
                         if self.options.wrap != prev_wrap {
@@ -1134,7 +1135,17 @@ impl ModeVimPlugin {
                             self.spell.set_spell(Some(self.options.spell), self.origin(), ctx);
                             self.options.spell = self.spell.is_enabled();
                         }
-                        if self.options.scrolloff != prev_scrolloff
+                        let scrolloff_changed = self.options.scrolloff != prev_scrolloff;
+                        let rnu_changed = self.options.relativenumber != prev_relativenumber;
+                        if scrolloff_changed || rnu_changed {
+                            ctx.queue_view_action(ViewAction::UpdateViewportOptions {
+                                target_view: None,
+                                soft_wrap: None,
+                                scrolloff: scrolloff_changed.then_some(self.options.scrolloff),
+                                relativenumber: rnu_changed.then_some(self.options.relativenumber),
+                            });
+                        }
+                        if scrolloff_changed
                             && let Some(snap) = ActiveSnapshot::capture(ctx)
                             && let Some(vp) =
                                 self.ensure_visible(&snap.rope, snap.viewport, snap.selection.head)
@@ -1206,6 +1217,18 @@ impl ModeVimPlugin {
                 if let Some(snap) = ActiveSnapshot::capture(ctx) {
                     self.close_fold_at_cursor(&snap, ctx);
                 }
+            }
+            ExCommand::Explore => {
+                ctx.queue_command("file_browser.open", Vec::new());
+            }
+            ExCommand::Settings => {
+                ctx.queue_command("settings.open", Vec::new());
+            }
+            ExCommand::Colorscheme(Some(name)) => {
+                ctx.queue_command("colorscheme.set", vec![name.clone()]);
+            }
+            ExCommand::Colorscheme(None) => {
+                ctx.queue_command("colorscheme.list", Vec::new());
             }
             ExCommand::ParseError(err) => {
                 ctx.set_status_message(Some(err.clone()));
