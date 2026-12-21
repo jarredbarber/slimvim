@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/slimvim-syntax",
+    "crates/slimvim-wasm",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+rust-version = "1.90"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
