@@ -3,7 +3,6 @@ import { KeyboardController } from './input/keyEncode';
 import { CanvasMetricsCache, MouseController } from './input/mouse';
 import {
   SystemClient,
-  type BaseRevision,
   type SystemRequestEnvelope,
   type SystemResponseEnvelope,
 } from './net/systemClient';
@@ -320,7 +319,7 @@ async function bootstrap(): Promise<void> {
         void pumpOutboundRequests();
         renderOverlay();
         scheduleRender();
-        canvas.focus();
+        focusActiveView();
       });
       listEl.appendChild(li);
     });
@@ -377,10 +376,19 @@ async function bootstrap(): Promise<void> {
     }, CHORD_TIMEOUT_MS + 16);
   };
 
+  const focusActiveView = (): void => {
+    if (activeViewKind === 'dom-touch') {
+      domTouchView.focus();
+    } else {
+      canvas.focus();
+    }
+  };
+
   const syncLayout = (): void => {
     if (activeViewKind === 'dom-touch') {
       domTouchView.syncLayout(editor, false);
       updateToolbar();
+      renderOverlay();
       return;
     }
     view.measureAndResizeCanvas(editor, DEFAULT_FONT_SIZE_CSS, DEFAULT_LINE_HEIGHT);
@@ -401,6 +409,7 @@ async function bootstrap(): Promise<void> {
       view.render(editor);
     }
     updateToolbar();
+    renderOverlay();
   };
 
   const getConflictSnapshot = (): ConflictSnapshot =>
@@ -432,7 +441,7 @@ async function bootstrap(): Promise<void> {
 
   const conflictModal = new ConflictModalController({
     appRoot,
-    returnFocusEl: canvas,
+    returnFocusEl: () => (activeViewKind === 'dom-touch' ? domTouchView : canvas),
     callbacks: {
       onDiff: (uri) => {
         void runConflictCommand('conflict.diff', [uri]);
@@ -461,6 +470,20 @@ async function bootstrap(): Promise<void> {
     },
   });
 
+  const clearRecoveredUris = (uris: string[]): void => {
+    if (uris.length === 0 || recoveredUris.length === 0) return;
+    const clearedSet = new Set(uris);
+    const remaining = recoveredUris.filter((u) => !clearedSet.has(u));
+    if (remaining.length === recoveredUris.length) return;
+    recoveredUris = remaining;
+    recoveryActive = recoveredUris.length > 0;
+    if (recoveryActive && recoveryBannerTextEl) {
+      const active = editor.active_uri();
+      const target = active && recoveredUris.includes(active) ? active : recoveredUris[0];
+      recoveryBannerTextEl.textContent = `Recovered unsaved edits from local WAL (${target}).`;
+    }
+  };
+
   const drainWalOps = (awaitWrites: boolean, allowWhenReadOnly = false): Promise<void> => {
     if (editor.is_read_only() && !allowWhenReadOnly) {
       while (editor.pop_wal_op_json()) {
@@ -470,6 +493,7 @@ async function bootstrap(): Promise<void> {
     }
 
     const ops: Array<Promise<void>> = [];
+    const clearedUris: string[] = [];
     while (true) {
       const metaJson = editor.pop_wal_op_json();
       if (!metaJson) break;
@@ -481,13 +505,21 @@ async function bootstrap(): Promise<void> {
         const frame = editor.take_wal_frame_bytes();
         ops.push(walClient.appendTx(meta.uri, frame));
       } else if (meta.kind === 'clear') {
+        clearedUris.push(meta.uri);
         ops.push(walClient.clearBuffer(meta.uri));
       }
     }
     if (ops.length === 0) {
       return Promise.resolve();
     }
-    const batch = Promise.all(ops).then(() => walClient.flush());
+    const batch = Promise.all(ops)
+      .then(() => walClient.flush())
+      .then(() => {
+        if (clearedUris.length > 0) {
+          clearRecoveredUris(clearedUris);
+          updateToolbar();
+        }
+      });
     if (!awaitWrites) {
       return batch.catch((err) => {
         if (wsStatusEl) {
@@ -523,6 +555,62 @@ async function bootstrap(): Promise<void> {
     }
   };
 
+  const lastSaveOutcome = new Map<string, boolean>();
+
+  const applySystemResponse = async (
+    resp: SystemResponseEnvelope,
+    requestMethod?: string,
+    requestUri?: string | null,
+  ): Promise<void> => {
+    const beforeNoticeId = getConflictSnapshot().notices.at(-1)?.id ?? 0;
+    const changed = editor.handle_system_response_json(JSON.stringify(resp));
+    if (resp.kind === 'config') {
+      domTouchView.applyThemeVars(editor);
+    }
+    if (requestMethod === 'write_cas') {
+      if (resp.kind === 'write_cas_ok') {
+        if (requestUri) {
+          lastSaveOutcome.set(requestUri, true);
+        }
+        if (wsStatusEl && client.isConnected()) {
+          wsStatusEl.textContent = 'connected';
+          wsStatusEl.classList.remove('is-error');
+          wsStatusEl.classList.add('is-connected');
+        }
+      } else if (resp.kind === 'write_cas_conflict') {
+        if (requestUri) {
+          lastSaveOutcome.set(requestUri, false);
+        }
+        if (wsStatusEl) {
+          wsStatusEl.textContent = `conflict: ${resp.result.message}`;
+          wsStatusEl.classList.add('is-error');
+        }
+      } else if (resp.kind === 'error') {
+        if (requestUri) {
+          lastSaveOutcome.set(requestUri, false);
+        }
+        if (wsStatusEl) {
+          wsStatusEl.textContent = `save error: ${resp.result.message}`;
+          wsStatusEl.classList.add('is-error');
+        }
+        const afterNoticeId = getConflictSnapshot().notices.at(-1)?.id ?? 0;
+        if (afterNoticeId === beforeNoticeId) {
+          editor.dispatch_conflict_command(
+            'conflict.report_error',
+            JSON.stringify([resp.result.code, resp.result.message, requestUri ?? '']),
+          );
+        }
+      }
+    }
+    await drainWalOps(true);
+    if (changed) {
+      syncLayout();
+      scheduleIdleSyntax();
+    }
+    renderOverlay();
+    syncConflictUi();
+  };
+
   const pumpOutboundRequests = (): Promise<void> => {
     if (pumpPromise) {
       return pumpPromise;
@@ -548,14 +636,8 @@ async function bootstrap(): Promise<void> {
               },
             };
           }
-          const changed = editor.handle_system_response_json(JSON.stringify(resp));
-          await drainWalOps(true);
-          if (changed) {
-            syncLayout();
-            scheduleIdleSyntax();
-          }
-          renderOverlay();
-          syncConflictUi();
+          const reqUri = typeof req.params.uri === 'string' ? req.params.uri : null;
+          await applySystemResponse(resp, req.method, reqUri);
         }
       }
     };
@@ -566,13 +648,7 @@ async function bootstrap(): Promise<void> {
   };
 
   const handleIncomingEnvelope = async (envelope: SystemResponseEnvelope): Promise<void> => {
-    const changed = editor.handle_system_response_json(JSON.stringify(envelope));
-    await drainWalOps(true);
-    if (changed) {
-      syncLayout();
-    }
-    renderOverlay();
-    syncConflictUi();
+    await applySystemResponse(envelope);
     await pumpOutboundRequests();
   };
 
@@ -673,11 +749,7 @@ async function bootstrap(): Promise<void> {
         syncConflictUi();
       }
       canvas.hidden = activeViewKind === 'dom-touch';
-      if (activeViewKind === 'dom-touch') {
-        domTouchView.focus();
-      } else {
-        canvas.focus();
-      }
+      focusActiveView();
       return true;
     } finally {
       if (takeoverBtn) takeoverBtn.disabled = false;
@@ -722,25 +794,9 @@ async function bootstrap(): Promise<void> {
     if (!uri || !uri.startsWith('file://') || !client.isConnected()) {
       return false;
     }
-    const baseRevRaw = editor.base_revision_json();
-    const expectedBase = baseRevRaw ? (JSON.parse(baseRevRaw) as BaseRevision) : null;
-    const resp = await client.request('write_cas', {
-      uri,
-      expected_base: expectedBase,
-      content: editor.active_text(),
-    });
-    await handleIncomingEnvelope(resp);
-    if (resp.kind === 'write_cas_ok') {
-      recoveredUris = recoveredUris.filter((u) => u !== uri);
-      recoveryActive = recoveredUris.length > 0;
-      syncConflictUi();
-      return true;
-    }
-    if (resp.kind === 'write_cas_conflict' && wsStatusEl) {
-      wsStatusEl.textContent = `conflict: ${resp.result.message}`;
-      wsStatusEl.classList.add('is-error');
-    }
-    return false;
+    lastSaveOutcome.delete(uri);
+    await runConflictCommand('conflict.save', [uri]);
+    return lastSaveOutcome.get(uri) ?? false;
   };
 
   const openFile = async (pathOrUri: string): Promise<boolean> => {
@@ -1008,7 +1064,6 @@ async function bootstrap(): Promise<void> {
       const cfgResp = await client.request('get_config');
       if (cfgResp.kind === 'config') {
         await handleIncomingEnvelope({ ...cfgResp, id: null });
-        domTouchView.applyThemeVars(editor);
       }
       let rootUri: string | null = null;
       const healthResp = await fetch('/health');

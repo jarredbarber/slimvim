@@ -288,6 +288,131 @@ test('PWA manifest and icons load with HTTP 200, valid slimvim metadata, and #16
   }
 });
 
+test('direct write_cas PermissionDenied error surfaces dismissible notice and status feedback', async ({
+  page,
+}) => {
+  const { consoleErrors, pageErrors } = attachErrorCollectors(page);
+  const daemon = await startDaemon({ initialContent: 'locked content\n' });
+  const roDir = path.join(daemon.workdir, 'ro-dir');
+  const roFile = path.join(roDir, 'locked.txt');
+  fs.mkdirSync(roDir, { recursive: true });
+  fs.writeFileSync(roFile, 'locked content\n', 'utf8');
+  try {
+    await page.goto(`${daemon.url}/?file=${encodeURIComponent(roFile)}`);
+    await page.waitForFunction((target) => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.endsWith(target));
+    }, 'locked.txt');
+
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await page.keyboard.press('A');
+    await page.keyboard.type(' unsaved', { delay: 5 });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__slimvim?.activeText().includes('locked content unsaved'));
+
+    fs.chmodSync(roDir, 0o555);
+    const saved = await page.evaluate(() => window.__slimvim!.save());
+    expect(saved).toBe(false);
+
+    const notice = page.locator('#notice-banner');
+    await expect(notice).toBeVisible();
+    await expect(notice).toHaveAttribute('data-error-code', 'permission_denied');
+    await expect(page.locator('#ws-status')).toContainText('save error:');
+    await expect(page.locator('#ws-status')).toHaveClass(/is-error/);
+    expect(await page.evaluate(() => window.__slimvim!.isDirty())).toBe(true);
+    expect(await page.evaluate(() => window.__slimvim!.activeText())).toBe('locked content unsaved\n');
+
+    await page.locator('#notice-dismiss-btn').click();
+    await expect(notice).toBeHidden();
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    fs.chmodSync(roDir, 0o755);
+    await daemon.stop();
+  }
+});
+
+test('recovery banner clears after :w, Keep Local, and Adopt Remote', async ({ page }) => {
+  const { consoleErrors, pageErrors } = attachErrorCollectors(page);
+  const daemon = await startDaemon({ initialContent: 'v0\n' });
+  try {
+    await page.goto(`${daemon.url}/?file=${encodeURIComponent(daemon.targetFile)}&session=e2e-recovery-clear`);
+    await page.waitForFunction(() => {
+      const s = window.__slimvim;
+      return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.startsWith('file://'));
+    });
+
+    // 1. Recover WAL edit -> :w clears #recovery-banner
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await page.keyboard.press('A');
+    await page.keyboard.type(' via-ex', { delay: 5 });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__slimvim?.activeText() === 'v0 via-ex\n');
+    await page.evaluate(() => window.__slimvim!.flushWal());
+
+    await page.reload();
+    await page.waitForFunction(() => window.__slimvim?.isConnected() === true);
+    await expect(page.locator('#recovery-banner')).toBeVisible();
+
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await page.keyboard.type(':w\n', { delay: 5 });
+    await page.waitForFunction(() => window.__slimvim?.isDirty() === false);
+    await expect(page.locator('#recovery-banner')).toBeHidden();
+    expect(fs.readFileSync(daemon.targetFile, 'utf8')).toBe('v0 via-ex\n');
+
+    // 2. Recover WAL edit -> conflict -> Keep Local clears #recovery-banner
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await page.keyboard.press('A');
+    await page.keyboard.type(' keep', { delay: 5 });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__slimvim?.activeText() === 'v0 via-ex keep\n');
+    await page.evaluate(() => window.__slimvim!.flushWal());
+
+    await page.reload();
+    await page.waitForFunction(() => window.__slimvim?.isConnected() === true);
+    await expect(page.locator('#recovery-banner')).toBeVisible();
+
+    fs.writeFileSync(daemon.targetFile, 'disk-before-keep\n', 'utf8');
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await page.keyboard.press('Control+s');
+    const modal = page.locator('#conflict-modal');
+    await expect(modal).toBeVisible();
+    await modal.locator('[data-conflict-action="keep-local"]').click();
+    await expect(modal).toBeHidden();
+    await page.waitForFunction(() => window.__slimvim?.isDirty() === false);
+    await expect(page.locator('#recovery-banner')).toBeHidden();
+
+    // 3. Recover WAL edit -> conflict -> Adopt Remote clears #recovery-banner
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await page.keyboard.press('A');
+    await page.keyboard.type(' adopt', { delay: 5 });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__slimvim?.activeText() === 'v0 via-ex keep adopt\n');
+    await page.evaluate(() => window.__slimvim!.flushWal());
+
+    await page.reload();
+    await page.waitForFunction(() => window.__slimvim?.isConnected() === true);
+    await expect(page.locator('#recovery-banner')).toBeVisible();
+
+    fs.writeFileSync(daemon.targetFile, 'disk-adopted\n', 'utf8');
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await page.keyboard.press('Control+s');
+    await expect(modal).toBeVisible();
+    await modal.locator('[data-conflict-action="adopt-remote"]').click();
+    await expect(modal).toBeHidden();
+    await page.waitForFunction(
+      () => window.__slimvim?.activeText() === 'disk-adopted\n' && window.__slimvim?.isDirty() === false,
+    );
+    await expect(page.locator('#recovery-banner')).toBeHidden();
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+});
+
 test('read-only tab disables mutating conflict modal and external-banner buttons until Take Over', async ({
   context,
 }) => {

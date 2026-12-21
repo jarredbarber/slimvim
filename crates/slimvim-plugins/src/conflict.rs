@@ -97,6 +97,9 @@ enum PendingRequest {
         uri: Uri,
         language_id: Option<String>,
     },
+    Save {
+        uri: Uri,
+    },
     ConflictRemote {
         uri: Uri,
     },
@@ -263,10 +266,79 @@ impl ConflictPlugin {
             .cloned()
             .or_else(|| infer_language_id(uri.path()).map(str::to_owned));
         let req_id = ctx.send_system_request(SystemRequest::Read { uri: uri.clone() });
-        let mut guard = self.lock_state();
-        guard
+        self.lock_state()
             .pending_requests
             .insert(req_id, PendingRequest::OpenFile { uri, language_id });
+        PluginDispatch::Handled
+    }
+
+    fn cmd_save(&self, args: &[String], ctx: &mut PluginContext<'_>) -> PluginDispatch {
+        let target_uri = if let Some(raw) = args.first() {
+            match Uri::parse(raw) {
+                Ok(uri) => uri,
+                Err(_) => match Uri::file(raw) {
+                    Ok(uri) => uri,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.lock_state()
+                            .push_notice(ErrorCode::InvalidRequest, msg.clone(), None);
+                        ctx.set_status_message(Some(msg));
+                        return PluginDispatch::Handled;
+                    }
+                },
+            }
+        } else if let Some(buf) = ctx.active_buffer() {
+            buf.uri().clone()
+        } else {
+            return PluginDispatch::Handled;
+        };
+
+        if !target_uri.is_file() {
+            let msg = format!("Cannot save non-file buffer {target_uri}");
+            self.lock_state().push_notice(
+                ErrorCode::InvalidRequest,
+                msg.clone(),
+                Some(target_uri),
+            );
+            ctx.set_status_message(Some(msg));
+            return PluginDispatch::Handled;
+        }
+
+        let Some(content) = buffer_text_for_uri(ctx, &target_uri) else {
+            let msg = format!("Buffer not open for {target_uri}");
+            self.lock_state()
+                .push_notice(ErrorCode::NotFound, msg.clone(), Some(target_uri));
+            ctx.set_status_message(Some(msg));
+            return PluginDispatch::Handled;
+        };
+        let expected_base = buffer_base_for_uri(ctx, &target_uri);
+
+        let req_id = ctx.send_system_request(SystemRequest::WriteCas {
+            uri: target_uri.clone(),
+            expected_base,
+            content,
+        });
+        self.lock_state()
+            .pending_requests
+            .insert(req_id, PendingRequest::Save { uri: target_uri });
+        PluginDispatch::Handled
+    }
+
+    fn cmd_report_error(&self, args: &[String], ctx: &mut PluginContext<'_>) -> PluginDispatch {
+        let code = args
+            .first()
+            .map_or(ErrorCode::IoError, |raw| parse_error_code(raw));
+        let Some(message) = args.get(1).cloned().filter(|m| !m.is_empty()) else {
+            return PluginDispatch::Handled;
+        };
+        let uri = args
+            .get(2)
+            .filter(|raw| !raw.is_empty())
+            .and_then(|raw| Uri::parse(raw).ok());
+
+        self.lock_state()
+            .push_notice(code, message.clone(), uri);
+        ctx.set_status_message(Some(message));
         PluginDispatch::Handled
     }
 
@@ -446,7 +518,11 @@ impl ConflictPlugin {
             Ok(_) => {
                 let mut guard = self.lock_state();
                 let msg = "Save As requires a file:// destination URI".to_owned();
-                if let Some(active) = guard.active_conflict.as_mut() {
+                if let Some(active) = guard
+                    .active_conflict
+                    .as_mut()
+                    .filter(|c| c.uri == source_uri)
+                {
                     active.modal_error = Some(msg.clone());
                 }
                 guard.push_notice(ErrorCode::InvalidRequest, msg, Some(source_uri));
@@ -454,7 +530,11 @@ impl ConflictPlugin {
             }
             Err(err) => {
                 let mut guard = self.lock_state();
-                if let Some(active) = guard.active_conflict.as_mut() {
+                if let Some(active) = guard
+                    .active_conflict
+                    .as_mut()
+                    .filter(|c| c.uri == source_uri)
+                {
                     active.modal_error = Some(err.clone());
                 }
                 guard.push_notice(ErrorCode::InvalidRequest, err, Some(source_uri));
@@ -467,13 +547,18 @@ impl ConflictPlugin {
             guard
                 .active_conflict
                 .as_ref()
+                .filter(|c| c.uri == source_uri)
                 .map(|c| c.local_text.clone())
                 .unwrap_or_default()
         });
 
         {
             let mut guard = self.lock_state();
-            if let Some(active) = guard.active_conflict.as_mut() {
+            if let Some(active) = guard
+                .active_conflict
+                .as_mut()
+                .filter(|c| c.uri == source_uri)
+            {
                 active.modal_error = None;
             }
         }
@@ -653,7 +738,8 @@ impl ConflictPlugin {
                     format!("Save As failed for {target_uri}: {}", err.message),
                 )),
             ),
-            Some(PendingRequest::OpenFile { uri, .. }) => (Some(uri), None),
+            Some(PendingRequest::OpenFile { uri, .. })
+            | Some(PendingRequest::Save { uri }) => (Some(uri), None),
             Some(
                 PendingRequest::ConflictRemote { uri }
                 | PendingRequest::KeepLocal { uri }
@@ -696,6 +782,8 @@ impl Plugin for ConflictPlugin {
     ) -> PluginDispatch {
         match name {
             "conflict.open_file" => self.cmd_open_file(args, ctx),
+            "conflict.save" => self.cmd_save(args, ctx),
+            "conflict.report_error" => self.cmd_report_error(args, ctx),
             "conflict.diff" => self.cmd_diff(args, ctx),
             "conflict.keep_local" => self.cmd_keep_local(args, ctx),
             "conflict.adopt_remote" => self.cmd_adopt_remote(args, ctx),
@@ -868,7 +956,13 @@ impl Plugin for ConflictPlugin {
                         ctx.queue_transaction(clear_src_tx);
                     }
                     let mut guard = self.lock_state();
-                    guard.active_conflict = None;
+                    if guard
+                        .active_conflict
+                        .as_ref()
+                        .is_some_and(|c| c.uri == source_uri || c.uri == *uri)
+                    {
+                        guard.active_conflict = None;
+                    }
                     guard.clear_external_for(&source_uri);
                     guard.clear_external_for(uri);
                     guard.queue_wal_clear(source_uri);
@@ -960,6 +1054,21 @@ const fn notice_title(code: ErrorCode) -> &'static str {
         ErrorCode::Canceled => "Request canceled",
         ErrorCode::IoError => "Filesystem I/O error",
         ErrorCode::Internal => "Internal daemon error",
+    }
+}
+
+fn parse_error_code(raw: &str) -> ErrorCode {
+    match raw {
+        "invalid_request" => ErrorCode::InvalidRequest,
+        "not_found" => ErrorCode::NotFound,
+        "permission_denied" => ErrorCode::PermissionDenied,
+        "conflict" => ErrorCode::Conflict,
+        "path_outside_root" => ErrorCode::PathOutsideRoot,
+        "binary_file" => ErrorCode::BinaryFile,
+        "file_too_large" => ErrorCode::FileTooLarge,
+        "canceled" => ErrorCode::Canceled,
+        "internal" => ErrorCode::Internal,
+        _ => ErrorCode::IoError,
     }
 }
 
@@ -1889,5 +1998,135 @@ mod tests {
         host.dispatch_command("conflict.dismiss_notice", &[first_id.to_string()], 5)
             .unwrap_or_else(|e| panic!("dismiss: {e}"));
         assert_eq!(handle.snapshot().notices.len(), 1);
+    }
+
+    #[test]
+    fn save_surfaces_permission_denied_and_io_error_notices_and_status_feedback() {
+        let uri_str = "file:///ws/readonly.txt";
+        let rev0 = BaseRevision::new(4, "sha0");
+        let (mut host, handle) = make_host_with_file(uri_str, "init", rev0);
+        dirty_buffer(&mut host, uri_str, "edited");
+        let uri = Uri::parse(uri_str).unwrap_or_else(|e| panic!("uri: {e}"));
+
+        host.dispatch_command("conflict.save", &[uri_str.to_owned()], 1)
+            .unwrap_or_else(|e| panic!("save: {e}"));
+        let req1 = host
+            .drain_system_requests()
+            .pop()
+            .unwrap_or_else(|| panic!("expected WriteCas request"));
+        assert!(matches!(req1.request, SystemRequest::WriteCas { .. }));
+
+        host.handle_system_response(
+            SystemResponseEnvelope::new(
+                Some(req1.id),
+                SystemResponse::Error(ProtocolError {
+                    code: ErrorCode::PermissionDenied,
+                    message: "permission denied".to_owned(),
+                    retryable: false,
+                }),
+            ),
+            2,
+        )
+        .unwrap_or_else(|e| panic!("err resp: {e}"));
+
+        let snap = handle.snapshot();
+        assert_eq!(snap.notices.len(), 1);
+        let notice = snap.notices.first().unwrap_or_else(|| panic!("notice"));
+        assert_eq!(notice.code, ErrorCode::PermissionDenied);
+        assert_eq!(notice.uri.as_ref(), Some(&uri));
+        assert_eq!(notice.message, "permission denied");
+        assert_eq!(host.status_message(), Some("permission denied"));
+
+        host.dispatch_command("conflict.save", &[], 3)
+            .unwrap_or_else(|e| panic!("save 2: {e}"));
+        let req2 = host
+            .drain_system_requests()
+            .pop()
+            .unwrap_or_else(|| panic!("expected WriteCas request 2"));
+        host.handle_system_response(
+            SystemResponseEnvelope::new(
+                Some(req2.id),
+                SystemResponse::Error(ProtocolError {
+                    code: ErrorCode::IoError,
+                    message: "disk full".to_owned(),
+                    retryable: true,
+                }),
+            ),
+            4,
+        )
+        .unwrap_or_else(|e| panic!("err resp 2: {e}"));
+
+        let snap2 = handle.snapshot();
+        assert_eq!(snap2.notices.len(), 2);
+        assert_eq!(snap2.notices.get(1).map(|n| n.code), Some(ErrorCode::IoError));
+        assert_eq!(host.status_message(), Some("disk full"));
+
+        host.dispatch_command(
+            "conflict.report_error",
+            &[
+                "io_error".to_owned(),
+                "reported write failure".to_owned(),
+                uri_str.to_owned(),
+            ],
+            5,
+        )
+        .unwrap_or_else(|e| panic!("report_error: {e}"));
+        let snap3 = handle.snapshot();
+        assert_eq!(snap3.notices.len(), 3);
+        assert_eq!(
+            snap3.notices.get(2).map(|n| n.message.as_str()),
+            Some("reported write failure")
+        );
+        assert_eq!(host.status_message(), Some("reported write failure"));
+    }
+
+    #[test]
+    fn save_as_fallback_ignores_active_conflict_from_different_uri() {
+        let conflict_uri_str = "file:///ws/conflict.txt";
+        let other_uri_str = "file:///ws/other.txt";
+        let copy_uri_str = "file:///ws/copy.txt";
+        let rev0 = BaseRevision::new(4, "sha0");
+        let rev1 = BaseRevision::new(4, "sha1");
+        let (mut host, handle) = make_host_with_file(conflict_uri_str, "orig", rev0.clone());
+        dirty_buffer(&mut host, conflict_uri_str, "conflict-local-secret");
+
+        let conflict_uri = Uri::parse(conflict_uri_str).unwrap_or_else(|e| panic!("uri: {e}"));
+        let copy_uri = Uri::parse(copy_uri_str).unwrap_or_else(|e| panic!("uri: {e}"));
+        host.handle_system_response(
+            SystemResponseEnvelope::new(
+                None,
+                SystemResponse::WriteCasConflict(ConflictInfo {
+                    uri: conflict_uri,
+                    expected_base: Some(rev0),
+                    current_base: Some(rev1),
+                    exists: true,
+                    message: "mismatch".to_owned(),
+                }),
+            ),
+            1,
+        )
+        .unwrap_or_else(|e| panic!("conflict: {e}"));
+        let _ = host.drain_system_requests();
+
+        // other_uri_str has no open buffer; save_as fallback must NOT leak conflict_uri's local_text
+        host.dispatch_command(
+            "conflict.save_as",
+            &[other_uri_str.to_owned(), copy_uri_str.to_owned()],
+            2,
+        )
+        .unwrap_or_else(|e| panic!("save_as: {e}"));
+        let req = host
+            .drain_system_requests()
+            .pop()
+            .unwrap_or_else(|| panic!("expected WriteCas"));
+        assert_eq!(
+            req.request,
+            SystemRequest::WriteCas {
+                uri: copy_uri,
+                expected_base: None,
+                content: String::new(),
+            }
+        );
+        assert!(handle.snapshot().active_conflict.is_some());
     }
 }
