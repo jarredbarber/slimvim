@@ -7,7 +7,7 @@ use crate::mode_vim::{ModeVimPlugin, VimMode};
 use ropey::Rope;
 use slimvim_core::{
     BufferId, EditIntent, EditOrigin, KeyChord, KeyCode, KeyModifiers, MappingBias, Selection,
-    SelectionSet, TextChange, Transaction, ViewId, Workspace,
+    SelectionSet, TextChange, Transaction, ViewId, Workspace, diff_utf8_strings,
 };
 use slimvim_protocol::Uri;
 use std::borrow::Cow;
@@ -268,38 +268,13 @@ pub(crate) fn execute_normal_on_lines(
         .view(view_id)
         .map_or(0, |v| v.selections().primary().head);
 
-    let change = minimal_text_change(&orig_text, &final_text);
+    let change = diff_utf8_strings(&orig_text, &final_text, None)
+        .map(|(start, end, text)| TextChange::new(start, end, text));
     let final_rope = Rope::from_str(&final_text);
     NormOutcome {
         change,
         cursor: clamp_normal_cursor(&final_rope, final_cursor),
     }
-}
-
-fn minimal_text_change(orig: &str, updated: &str) -> Option<TextChange> {
-    if orig == updated {
-        return None;
-    }
-    let mut prefix = 0usize;
-    for (a, b) in orig.chars().zip(updated.chars()) {
-        if a != b {
-            break;
-        }
-        prefix = prefix.saturating_add(a.len_utf8());
-    }
-    let orig_tail = orig.get(prefix..).unwrap_or("");
-    let upd_tail = updated.get(prefix..).unwrap_or("");
-    let mut suffix = 0usize;
-    for (a, b) in orig_tail.chars().rev().zip(upd_tail.chars().rev()) {
-        if a != b {
-            break;
-        }
-        suffix = suffix.saturating_add(a.len_utf8());
-    }
-    let old_end = orig.len().saturating_sub(suffix);
-    let new_end = updated.len().saturating_sub(suffix);
-    let inserted = updated.get(prefix..new_end).unwrap_or("").to_owned();
-    Some(TextChange::new(prefix, old_end, inserted))
 }
 
 #[must_use]

@@ -1072,7 +1072,7 @@ fn parse_error_code(raw: &str) -> ErrorCode {
     }
 }
 
-fn split_lines_lossless(text: &str) -> Vec<&str> {
+pub(crate) fn split_lines_lossless(text: &str) -> Vec<&str> {
     if text.is_empty() {
         return Vec::new();
     }

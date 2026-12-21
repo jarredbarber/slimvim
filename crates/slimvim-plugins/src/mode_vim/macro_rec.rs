@@ -32,11 +32,6 @@ impl MacroRecorder {
     }
 
     #[must_use]
-    pub fn recording_register(&self) -> Option<char> {
-        self.recording.as_ref().map(|r| r.reg)
-    }
-
-    #[must_use]
     pub const fn is_replaying(&self) -> bool {
         self.replay_depth > 0
     }

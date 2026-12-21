@@ -1,4 +1,4 @@
-use crate::conflict::{DiffLineKind, compute_line_diff};
+use crate::conflict::{DiffLineKind, compute_line_diff, split_lines_lossless};
 use crate::context::{PluginContext, ViewAction};
 use crate::mode_vim::ex::resolve_path_to_uri;
 use crate::mode_vim::motion::{ensure_cursor_visible, first_non_blank_byte};
@@ -6,7 +6,8 @@ use crate::plugin::infer_language_id;
 use ropey::Rope;
 use slimvim_core::{
     Buffer, BufferId, Decoration, DecorationId, DecorationKind, DecorationOp, EditOrigin,
-    MappingBias, Selection, SelectionSet, SplitDirection, Transaction, ViewId, VirtualLine,
+    MappingBias, Selection, SelectionSet, SplitDirection, Transaction, ViewId, ViewState,
+    VirtualLine,
 };
 use slimvim_protocol::{RequestId, SystemRequest, SystemResponse, Uri};
 use std::collections::HashSet;
@@ -27,6 +28,14 @@ struct PendingDiffSplitRead {
     request_id: RequestId,
     orig_view_id: ViewId,
     direction: SplitDirection,
+}
+
+struct ResolvedDiffPair<'a> {
+    active_vid: ViewId,
+    active_view: &'a ViewState,
+    active_buf: &'a Buffer,
+    partner_vid: ViewId,
+    partner_buf: &'a Buffer,
 }
 
 #[derive(Debug, Default)]
@@ -319,6 +328,28 @@ impl DiffState {
         });
     }
 
+    fn resolve_pair<'a>(
+        &self,
+        missing_pair_msg: &str,
+        ctx: &'a mut PluginContext<'_>,
+    ) -> Option<ResolvedDiffPair<'a>> {
+        let Some((active_vid, partner_vid)) = self.active_pair(ctx) else {
+            ctx.set_status_message(Some(missing_pair_msg.to_owned()));
+            return None;
+        };
+        let active_view = ctx.workspace().view(active_vid)?;
+        let active_buf = ctx.workspace().buffer(active_view.buffer_id)?;
+        let partner_view = ctx.workspace().view(partner_vid)?;
+        let partner_buf = ctx.workspace().buffer(partner_view.buffer_id)?;
+        Some(ResolvedDiffPair {
+            active_vid,
+            active_view,
+            active_buf,
+            partner_vid,
+            partner_buf,
+        })
+    }
+
     pub fn jump_hunk(
         &self,
         forward: bool,
@@ -327,22 +358,13 @@ impl DiffState {
         origin: EditOrigin,
         ctx: &mut PluginContext<'_>,
     ) {
-        let Some((active_vid, partner_vid)) = self.active_pair(ctx) else {
-            ctx.set_status_message(Some("Not in diff mode with 2 views".to_owned()));
+        let Some(pair) = self.resolve_pair("Not in diff mode with 2 views", ctx) else {
             return;
         };
-        let Some(active_view) = ctx.workspace().view(active_vid) else {
-            return;
-        };
-        let Some(active_buf) = ctx.workspace().buffer(active_view.buffer_id) else {
-            return;
-        };
-        let Some(partner_view) = ctx.workspace().view(partner_vid) else {
-            return;
-        };
-        let Some(partner_buf) = ctx.workspace().buffer(partner_view.buffer_id) else {
-            return;
-        };
+        let active_vid = pair.active_vid;
+        let active_view = pair.active_view;
+        let active_buf = pair.active_buf;
+        let partner_buf = pair.partner_buf;
 
         let hunks = extract_hunks(&active_buf.text(), &partner_buf.text());
         if hunks.is_empty() {
@@ -398,22 +420,14 @@ impl DiffState {
         origin: EditOrigin,
         ctx: &mut PluginContext<'_>,
     ) {
-        let Some((active_vid, partner_vid)) = self.active_pair(ctx) else {
-            ctx.set_status_message(Some("E99: Current buffer is not in diff mode".to_owned()));
+        let Some(pair) = self.resolve_pair("E99: Current buffer is not in diff mode", ctx) else {
             return;
         };
-        let Some(active_view) = ctx.workspace().view(active_vid) else {
-            return;
-        };
-        let Some(active_buf) = ctx.workspace().buffer(active_view.buffer_id) else {
-            return;
-        };
-        let Some(partner_view) = ctx.workspace().view(partner_vid) else {
-            return;
-        };
-        let Some(partner_buf) = ctx.workspace().buffer(partner_view.buffer_id) else {
-            return;
-        };
+        let active_vid = pair.active_vid;
+        let active_view = pair.active_view;
+        let active_buf = pair.active_buf;
+        let partner_vid = pair.partner_vid;
+        let partner_buf = pair.partner_buf;
 
         let active_text = active_buf.text();
         let partner_text = partner_buf.text();
@@ -733,17 +747,6 @@ fn find_hunk_at_line(hunks: &[DiffHunk], cur_line: usize) -> Option<&DiffHunk> {
         h.a_count == 0
             && (cur_line == h.a_start || cur_line.saturating_add(1) == h.a_start)
     })
-}
-
-fn split_lines_lossless(text: &str) -> Vec<&str> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if text.ends_with('\n') {
-        lines.pop();
-    }
-    lines
 }
 
 fn slice_lines<'a>(lines: &'a [&'a str], start: usize, count: usize) -> &'a [&'a str] {

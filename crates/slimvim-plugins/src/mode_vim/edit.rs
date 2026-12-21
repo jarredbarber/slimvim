@@ -1,4 +1,6 @@
-use crate::mode_vim::motion::{char_len_at_byte, clamp_normal_cursor, line_bounds};
+use crate::mode_vim::motion::{
+    clamp_normal_cursor, inclusive_char_end_byte, line_bounds, visual_line_range,
+};
 use ropey::Rope;
 use slimvim_core::{TextChange, clamp_byte_to_char_boundary, next_char_byte, prev_char_byte};
 
@@ -831,21 +833,15 @@ pub fn plan_adjust_number_visual(
     let total_lines = rope.len_lines().max(1);
 
     let (lo_line, hi_line, char_bounds) = if linewise {
-        let l1 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, anchor));
-        let l2 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, head));
-        (l1.min(l2), l1.max(l2).min(total_lines.saturating_sub(1)), None)
+        let (lo, hi) = visual_line_range(rope, anchor, head);
+        (lo, hi.min(total_lines.saturating_sub(1)), None)
     } else {
         let a = clamp_normal_cursor(rope, anchor);
         let b = clamp_normal_cursor(rope, head);
         let lo = a.min(b);
         let hi = a.max(b);
         let hi_line = rope.byte_to_line(hi);
-        let (_, hi_content_end, _) = line_bounds(rope, hi_line);
-        let end = if hi < hi_content_end {
-            hi.saturating_add(char_len_at_byte(rope, hi))
-        } else {
-            hi
-        };
+        let end = inclusive_char_end_byte(rope, hi, false);
         (rope.byte_to_line(lo), hi_line, Some((lo, end)))
     };
 

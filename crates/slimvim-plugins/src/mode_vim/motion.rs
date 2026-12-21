@@ -1,6 +1,6 @@
 use ropey::Rope;
 use slimvim_core::{
-    Viewport, clamp_byte_to_char_boundary, next_char_byte, prev_char_byte,
+    Selection, Viewport, clamp_byte_to_char_boundary, next_char_byte, prev_char_byte,
     rope_line_content_byte_len,
 };
 
@@ -937,12 +937,7 @@ fn resolve_matching_bracket(
     let col = char_col_on_line(rope, target_line, cursor);
     let lo = head.min(cursor);
     let hi = head.max(cursor);
-    let (_, hi_content_end, _) = line_bounds(rope, rope.byte_to_line(hi));
-    let op_end = if hi < hi_content_end {
-        hi.saturating_add(char_len_at_byte(rope, hi))
-    } else {
-        hi
-    };
+    let op_end = inclusive_char_end_byte(rope, hi, false);
     let op_range = (op_end > lo).then_some((lo, op_end, false));
 
     MotionOutcome {
@@ -1186,4 +1181,36 @@ fn resolve_find_backward(
         viewport: None,
         op_range,
     }
+}
+
+/// Return the exclusive end byte covering the character (or newline when `include_newline`) at `hi`.
+#[must_use]
+pub(crate) fn inclusive_char_end_byte(rope: &Rope, hi: usize, include_newline: bool) -> usize {
+    let hi_line = rope.byte_to_line(hi);
+    let (_, hi_content_end, hi_full_end) = line_bounds(rope, hi_line);
+    if hi < hi_content_end {
+        hi.saturating_add(char_len_at_byte(rope, hi))
+    } else if include_newline && hi < hi_full_end {
+        hi_full_end
+    } else {
+        hi
+    }
+}
+
+/// Return the inclusive charwise byte range `(start, end_exclusive)` for a visual `Selection`.
+#[must_use]
+pub(crate) fn visual_charwise_range(rope: &Rope, sel: Selection) -> (usize, usize) {
+    let a = clamp_byte_to_char_boundary(rope, sel.anchor);
+    let b = clamp_byte_to_char_boundary(rope, sel.head);
+    let lo = a.min(b);
+    let hi = a.max(b);
+    (lo, inclusive_char_end_byte(rope, hi, true))
+}
+
+/// Return the ordered 0-based line range `(lo, hi)` spanned by `anchor` and `head`.
+#[must_use]
+pub(crate) fn visual_line_range(rope: &Rope, anchor: usize, head: usize) -> (usize, usize) {
+    let l1 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, anchor));
+    let l2 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, head));
+    (l1.min(l2), l1.max(l2))
 }

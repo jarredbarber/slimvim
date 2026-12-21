@@ -3,7 +3,7 @@ use crate::host::FocusTarget;
 use crate::keymap::PendingOperator;
 use ropey::Rope;
 use slimvim_core::{
-    BufferId, DeleteDirection, EditIntent, EditOrigin, KeyChord, Selection, SelectionSet,
+    BufferId, DeleteDirection, EditIntent, EditOrigin, KeyChord, KeyCode, Selection, SelectionSet,
     TextChange, TextIntent, Transaction, TransactionReceipt, ViewId, apply_signed_shift,
     clamp_byte_to_char_boundary, next_char_byte, prev_char_byte, utf16_offset_to_utf8_byte,
 };
@@ -153,6 +153,145 @@ pub(crate) fn parent_dir_uri(uri: &Uri) -> Option<Uri> {
     Uri::file(parent).ok()
 }
 
+/// Step `current` circularly by `delta` within `0..len` (returning `0` when `len == 0`).
+pub(crate) fn wrap_index_delta(current: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let cur = current % len;
+    let step = delta.unsigned_abs() % len;
+    if delta >= 0 {
+        cur.saturating_add(step) % len
+    } else {
+        cur.saturating_add(len).saturating_sub(step) % len
+    }
+}
+
+/// Step `current` linearly by `delta`, clamped to `0..len` (returning `0` when `len == 0`).
+pub(crate) fn clamp_index_delta(current: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let last = len.saturating_sub(1);
+    if delta >= 0 {
+        current.saturating_add(delta.unsigned_abs()).min(last)
+    } else {
+        current.saturating_sub(delta.unsigned_abs()).min(last)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PickerNavAction {
+    Close,
+    Move(isize),
+    Confirm,
+    Digit(usize),
+    Ignore,
+}
+
+/// Classify standard modal picker overlay navigation intents (`q`/`Esc`, `j`/`k`/`Down`/`Up`/`<C-n>`/`<C-p>`, `1..=9`, `Enter`).
+pub(crate) fn classify_picker_overlay_intent(intent: &EditIntent) -> Option<PickerNavAction> {
+    match intent {
+        EditIntent::KeyChord(chord) => {
+            if chord.modifiers.alt || chord.modifiers.meta {
+                return Some(PickerNavAction::Ignore);
+            }
+            let action = match chord.key {
+                KeyCode::Escape => PickerNavAction::Close,
+                KeyCode::Char('q') if !chord.modifiers.ctrl => PickerNavAction::Close,
+                KeyCode::Down => PickerNavAction::Move(1),
+                KeyCode::Up => PickerNavAction::Move(-1),
+                KeyCode::Char('j') if !chord.modifiers.ctrl => PickerNavAction::Move(1),
+                KeyCode::Char('k') if !chord.modifiers.ctrl => PickerNavAction::Move(-1),
+                KeyCode::Char('n') if chord.modifiers.ctrl => PickerNavAction::Move(1),
+                KeyCode::Char('p') if chord.modifiers.ctrl => PickerNavAction::Move(-1),
+                KeyCode::Char(c @ '1'..='9') if !chord.modifiers.ctrl => {
+                    PickerNavAction::Digit((c as usize).saturating_sub('1' as usize))
+                }
+                KeyCode::Enter => PickerNavAction::Confirm,
+                _ => PickerNavAction::Ignore,
+            };
+            Some(action)
+        }
+        EditIntent::Text(TextIntent::Insert { .. }) => Some(PickerNavAction::Ignore),
+        _ => None,
+    }
+}
+
+/// Build a multi-selection `Transaction` from `(start, end, replacement)` byte spans,
+/// tracking signed byte shifts for post-edit cursor placement.
+pub(crate) fn build_multi_selection_transaction<'a, I>(
+    buf_id: BufferId,
+    view_id: ViewId,
+    origin: EditOrigin,
+    primary_index: usize,
+    skip_noop_ranges: bool,
+    items: I,
+) -> Option<Transaction>
+where
+    I: IntoIterator<Item = (usize, usize, &'a str)>,
+{
+    let mut changes = Vec::new();
+    let mut next_sels = Vec::new();
+    let mut shift: isize = 0;
+
+    for (start, end, replacement) in items {
+        let new_start = apply_signed_shift(start, shift);
+        next_sels.push(Selection::cursor(new_start.saturating_add(replacement.len())));
+        if !skip_noop_ranges || start < end || !replacement.is_empty() {
+            changes.push(TextChange::new(start, end, replacement));
+            let old_len = isize::try_from(end.saturating_sub(start)).unwrap_or(isize::MAX);
+            let new_len = isize::try_from(replacement.len()).unwrap_or(isize::MAX);
+            shift = shift.saturating_add(new_len.saturating_sub(old_len));
+        }
+    }
+
+    if skip_noop_ranges && changes.is_empty() {
+        return None;
+    }
+
+    Some(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .origin(origin)
+            .changes(changes)
+            .set_selections(SelectionSet::from_vec(next_sels, primary_index))
+            .build(),
+    )
+}
+
+/// Clamp each selection in `current_selections` to char boundaries and build a multi-selection `Transaction`.
+pub(crate) fn build_selection_replacement_tx<'a, F>(
+    buf_id: BufferId,
+    view_id: ViewId,
+    rope: &Rope,
+    current_selections: &SelectionSet,
+    origin: EditOrigin,
+    skip_noop_ranges: bool,
+    mut replacement_for: F,
+) -> Option<Transaction>
+where
+    F: FnMut(usize) -> &'a str,
+{
+    let items = current_selections
+        .selections()
+        .iter()
+        .enumerate()
+        .map(|(idx, sel)| {
+            let start = clamp_byte_to_char_boundary(rope, sel.start());
+            let end = clamp_byte_to_char_boundary(rope, sel.end()).max(start);
+            (start, end, replacement_for(idx))
+        });
+    build_multi_selection_transaction(
+        buf_id,
+        view_id,
+        origin,
+        current_selections.primary_index(),
+        skip_noop_ranges,
+        items,
+    )
+}
+
 pub(crate) enum TextIntentOutcome {
     Transaction(Transaction),
     ViewAction(ViewAction),
@@ -168,36 +307,16 @@ pub(crate) fn build_text_intent_outcome(
     text_intent: &TextIntent,
 ) -> TextIntentOutcome {
     match text_intent {
-        TextIntent::Insert { text } => {
-            let mut changes = Vec::with_capacity(current_selections.selections().len());
-            let mut next_sels = Vec::with_capacity(current_selections.selections().len());
-            let mut shift: isize = 0;
-
-            for sel in current_selections.selections() {
-                let start = clamp_byte_to_char_boundary(rope, sel.start());
-                let end = clamp_byte_to_char_boundary(rope, sel.end()).max(start);
-                changes.push(TextChange::new(start, end, text.as_str()));
-
-                let new_start = apply_signed_shift(start, shift);
-                next_sels.push(Selection::cursor(new_start.saturating_add(text.len())));
-
-                let old_len = isize::try_from(end.saturating_sub(start)).unwrap_or(isize::MAX);
-                let new_len = isize::try_from(text.len()).unwrap_or(isize::MAX);
-                shift = shift.saturating_add(new_len.saturating_sub(old_len));
-            }
-
-            TextIntentOutcome::Transaction(
-                Transaction::builder(buf_id)
-                    .target_view(view_id)
-                    .origin(origin)
-                    .changes(changes)
-                    .set_selections(SelectionSet::from_vec(
-                        next_sels,
-                        current_selections.primary_index(),
-                    ))
-                    .build(),
-            )
-        }
+        TextIntent::Insert { text } => build_selection_replacement_tx(
+            buf_id,
+            view_id,
+            rope,
+            current_selections,
+            origin,
+            false,
+            |_| text.as_str(),
+        )
+        .map_or(TextIntentOutcome::Noop, TextIntentOutcome::Transaction),
         TextIntent::Delete { range, direction } => {
             if let Some(explicit) = range {
                 let start = clamp_byte_to_char_boundary(rope, explicit.start);
@@ -235,36 +354,15 @@ pub(crate) fn build_text_intent_outcome(
             }
 
             let merged = merge_sorted_ranges(raw_ranges);
-            let mut changes = Vec::new();
-            let mut next_sels = Vec::with_capacity(merged.len());
-            let mut shift: isize = 0;
-
-            for (start, end) in merged {
-                let new_cursor = apply_signed_shift(start, shift);
-                next_sels.push(Selection::cursor(new_cursor));
-                if start < end {
-                    changes.push(TextChange::new(start, end, ""));
-                    let removed =
-                        isize::try_from(end.saturating_sub(start)).unwrap_or(isize::MAX);
-                    shift = shift.saturating_sub(removed);
-                }
-            }
-
-            if changes.is_empty() {
-                TextIntentOutcome::Noop
-            } else {
-                TextIntentOutcome::Transaction(
-                    Transaction::builder(buf_id)
-                        .target_view(view_id)
-                        .origin(origin)
-                        .changes(changes)
-                        .set_selections(SelectionSet::from_vec(
-                            next_sels,
-                            current_selections.primary_index(),
-                        ))
-                        .build(),
-                )
-            }
+            build_multi_selection_transaction(
+                buf_id,
+                view_id,
+                origin,
+                current_selections.primary_index(),
+                true,
+                merged.into_iter().map(|(s, e)| (s, e, "")),
+            )
+            .map_or(TextIntentOutcome::Noop, TextIntentOutcome::Transaction)
         }
         TextIntent::ReplaceRange {
             start_byte,

@@ -16,11 +16,10 @@ pub mod spell;
 pub mod text_object;
 
 use block::{
-    BlockAnchor, BlockCaseOp, BlockInsertSession, BlockRect, block_rect_from_repeat,
-    compute_block_case, compute_block_delete, compute_block_indent, compute_block_insert_repeat,
-    compute_block_put, compute_block_replace, extract_block_text, finish_block_insert,
-    project_block_selections, start_block_change_insert, start_block_insert, swap_block_corners,
-    top_left_cursor,
+    BlockAnchor, BlockInsertSession, BlockRect, block_rect_from_repeat, compute_block_case,
+    compute_block_delete, compute_block_indent, compute_block_insert_repeat, compute_block_put,
+    compute_block_replace, extract_block_text, finish_block_insert, project_block_selections,
+    start_block_change_insert, start_block_insert, swap_block_corners, top_left_cursor,
 };
 pub use ex::{ExCommand, VimOptions};
 pub use macro_rec::MacroRecorder;
@@ -37,7 +36,7 @@ use crate::host::FocusTarget;
 use crate::keymap::PendingOperatorSpec;
 use crate::plugin::{
     DisplayOptions, Plugin, PluginDispatch, TimeoutEvent, build_text_intent_outcome,
-    infer_language_id, queue_text_intent_outcome,
+    infer_language_id, queue_text_intent_outcome, wrap_index_delta,
 };
 use edit::{
     CaseTransform, IndentAction, PlannedEdit, char_range_to_indent_lines,
@@ -52,9 +51,9 @@ use ex_exec::{
 };
 use expr::{ExprContext, eval_expression};
 use motion::{
-    byte_at_line_char_col, char_col_on_line, char_len_at_byte, clamp_insert_cursor,
-    clamp_normal_cursor, ensure_cursor_visible, first_non_blank_byte, line_bounds, linewise_span,
-    resolve_motion, resolve_motion_with_scrolloff,
+    byte_at_line_char_col, char_col_on_line, clamp_insert_cursor, clamp_normal_cursor,
+    ensure_cursor_visible, first_non_blank_byte, line_bounds, linewise_span, resolve_motion,
+    resolve_motion_with_scrolloff, visual_charwise_range, visual_line_range,
 };
 use regex::Regex;
 use repeat::{
@@ -69,7 +68,7 @@ use search::{
 use slimvim_core::{
     Buffer, BufferId, BufferRevision, Decoration, DecorationId, DecorationKind, DecorationOp,
     DeleteDirection, EditIntent, EditOrigin, FoldRange, KeyChord, KeyCode, MappingBias, Selection,
-    SelectionSet, SplitDirection, SplitNode, TextChange, TextIntent, Transaction,
+    SelectionSet, SplitDirection, SplitNode, TabPage, TextChange, TextIntent, Transaction,
     TransactionReceipt, ViewId, Viewport, Workspace, clamp_byte_to_char_boundary, next_char_byte,
     prev_char_byte,
 };
@@ -1183,7 +1182,7 @@ impl ModeVimPlugin {
                 pattern,
                 command,
             } => self.exec_global(range.as_ref(), *invert, pattern, command, ctx),
-            ExCommand::Normal { range, keys, .. } => {
+            ExCommand::Normal { range, keys } => {
                 self.exec_normal(range.as_ref(), keys, ctx);
             }
             ExCommand::Exec { range, command } => {
@@ -1508,7 +1507,7 @@ impl ModeVimPlugin {
                     ctx.queue_transaction(tx);
                 }
             }
-            ExCommand::Normal { keys, .. } => {
+            ExCommand::Normal { keys, range: _ } => {
                 let out = execute_normal_on_lines(
                     &snap.rope,
                     &matched,
@@ -1842,6 +1841,16 @@ impl ModeVimPlugin {
             }
         }
 
+        self.queue_step_back_normal_cursor(rope, head, snap, ctx);
+    }
+
+    fn queue_step_back_normal_cursor(
+        &self,
+        rope: &Rope,
+        head: usize,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
         let line = rope.byte_to_line(head);
         let (line_start, _, _) = line_bounds(rope, line);
         let stepped = if head > line_start {
@@ -2762,7 +2771,8 @@ impl ModeVimPlugin {
                     if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
                         self.clear_pending(ctx);
                         self.record_visual_marks(snap);
-                        let (l1, l2) = visual_line_range(&snap.rope, snap.selection);
+                        let (l1, l2) =
+                            visual_line_range(&snap.rope, snap.selection.anchor, snap.selection.head);
                         self.transition_mode(VimMode::Normal, ctx);
                         self.create_fold_range(l1, l2, snap, ctx);
                         return PluginDispatch::Handled;
@@ -3262,41 +3272,9 @@ impl ModeVimPlugin {
                 self.open_cmdline_overlay(":", "Command", ctx);
                 PluginDispatch::Handled
             }
-            '/' | '?' => {
-                self.cmdline_input.clear();
-                self.search_direction = if c == '/' {
-                    SearchDirection::Forward
-                } else {
-                    SearchDirection::Backward
-                };
-                self.pre_search_mode = VimMode::Normal;
-                self.transition_mode(VimMode::Search, ctx);
-                self.open_cmdline_overlay(self.search_direction.prompt(), "Search", ctx);
-                PluginDispatch::Handled
-            }
-            '*' => {
-                self.search_word_under_cursor(SearchDirection::Forward, count, snap, ctx);
-                PluginDispatch::Handled
-            }
-            '#' => {
-                self.search_word_under_cursor(SearchDirection::Backward, count, snap, ctx);
-                PluginDispatch::Handled
-            }
-            'n' => {
-                if let Some(dir) = self.last_search.as_ref().map(|q| q.direction) {
-                    self.run_search(dir, count, ctx);
-                } else {
-                    ctx.set_status_message(Some("No previous search pattern".to_owned()));
-                }
-                PluginDispatch::Handled
-            }
-            'N' => {
-                if let Some(dir) = self.last_search.as_ref().map(|q| q.direction.opposite()) {
-                    self.run_search(dir, count, ctx);
-                } else {
-                    ctx.set_status_message(Some("No previous search pattern".to_owned()));
-                }
-                PluginDispatch::Handled
+            '/' | '?' | '*' | '#' | 'n' | 'N' => {
+                self.try_handle_search_key(c, count, true, true, snap, ctx)
+                    .unwrap_or(PluginDispatch::Pass)
             }
             _ => PluginDispatch::Pass,
         }
@@ -3446,6 +3424,24 @@ impl ModeVimPlugin {
                 self.put_visual_register(reg, snap, ctx);
                 PluginDispatch::Handled
             }
+            '/' | '?' | '*' | '#' | 'n' | 'N' => {
+                self.try_handle_search_key(c, count, true, false, snap, ctx)
+                    .unwrap_or(PluginDispatch::Handled)
+            }
+            _ => PluginDispatch::Handled,
+        }
+    }
+
+    fn try_handle_search_key(
+        &mut self,
+        c: char,
+        count: usize,
+        allow_word_search: bool,
+        warn_if_missing: bool,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) -> Option<PluginDispatch> {
+        match c {
             '/' | '?' => {
                 self.cmdline_input.clear();
                 self.search_direction = if c == '/' {
@@ -3456,29 +3452,30 @@ impl ModeVimPlugin {
                 self.pre_search_mode = self.mode;
                 self.transition_mode(VimMode::Search, ctx);
                 self.open_cmdline_overlay(self.search_direction.prompt(), "Search", ctx);
-                PluginDispatch::Handled
+                Some(PluginDispatch::Handled)
             }
-            '*' => {
+            '*' if allow_word_search => {
                 self.search_word_under_cursor(SearchDirection::Forward, count, snap, ctx);
-                PluginDispatch::Handled
+                Some(PluginDispatch::Handled)
             }
-            '#' => {
+            '#' if allow_word_search => {
                 self.search_word_under_cursor(SearchDirection::Backward, count, snap, ctx);
-                PluginDispatch::Handled
+                Some(PluginDispatch::Handled)
             }
-            'n' => {
-                if let Some(dir) = self.last_search.as_ref().map(|q| q.direction) {
+            'n' | 'N' => {
+                if let Some(q) = self.last_search.as_ref() {
+                    let dir = if c == 'N' {
+                        q.direction.opposite()
+                    } else {
+                        q.direction
+                    };
                     self.run_search(dir, count, ctx);
+                } else if warn_if_missing {
+                    ctx.set_status_message(Some("No previous search pattern".to_owned()));
                 }
-                PluginDispatch::Handled
+                Some(PluginDispatch::Handled)
             }
-            'N' => {
-                if let Some(dir) = self.last_search.as_ref().map(|q| q.direction.opposite()) {
-                    self.run_search(dir, count, ctx);
-                }
-                PluginDispatch::Handled
-            }
-            _ => PluginDispatch::Handled,
+            _ => None,
         }
     }
 
@@ -3634,29 +3631,15 @@ impl ModeVimPlugin {
         snap: &ActiveSnapshot,
         ctx: &mut PluginContext<'_>,
     ) {
-        if let Some((start_line, end_line)) =
-            resolve_paragraph_lines(&snap.rope, snap.selection.head, obj, count)
-        {
-            if op == Operator::Change {
-                self.repeat.begin_session(
-                    false,
-                    InsertEntryKind::ChangeTextObj { obj, count },
-                    1,
-                );
-            } else if op.is_repeatable() {
-                self.repeat.record(RepeatableEdit::OperatorTextObj {
-                    op,
-                    obj,
-                    count,
-                    register: reg,
-                });
-            }
-            self.apply_line_range_operator(op, start_line, end_line, reg, 1, snap, ctx);
-            return;
-        }
-        let Some((start, end)) = resolve_text_object(&snap.rope, snap.selection.head, obj, count)
-        else {
-            return;
+        let line_range = resolve_paragraph_lines(&snap.rope, snap.selection.head, obj, count);
+        let char_range = if line_range.is_none() {
+            let Some(range) = resolve_text_object(&snap.rope, snap.selection.head, obj, count)
+            else {
+                return;
+            };
+            Some(range)
+        } else {
+            None
         };
         if op == Operator::Change {
             self.repeat.begin_session(
@@ -3672,7 +3655,11 @@ impl ModeVimPlugin {
                 register: reg,
             });
         }
-        self.apply_char_range_operator(op, start, end, reg, snap, ctx);
+        if let Some((start_line, end_line)) = line_range {
+            self.apply_line_range_operator(op, start_line, end_line, reg, 1, snap, ctx);
+        } else if let Some((start, end)) = char_range {
+            self.apply_char_range_operator(op, start, end, reg, snap, ctx);
+        }
     }
 
     fn resolve_char_motion(&self, c: char, count: Option<usize>) -> Option<Motion> {
@@ -4015,10 +4002,7 @@ impl ModeVimPlugin {
             || op == Operator::Fold;
 
         if is_linewise {
-            let l1 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, sel.anchor));
-            let l2 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, sel.head));
-            let lo = l1.min(l2);
-            let hi = l1.max(l2);
+            let (lo, hi) = visual_line_range(rope, sel.anchor, sel.head);
             let line_count = hi.saturating_sub(lo).saturating_add(1);
             if op == Operator::Change {
                 self.repeat.begin_session(
@@ -4048,19 +4032,7 @@ impl ModeVimPlugin {
             return;
         }
 
-        let a = clamp_byte_to_char_boundary(rope, sel.anchor);
-        let b = clamp_byte_to_char_boundary(rope, sel.head);
-        let lo = a.min(b);
-        let hi = a.max(b);
-        let hi_line = rope.byte_to_line(hi);
-        let (_, hi_content_end, hi_full_end) = line_bounds(rope, hi_line);
-        let end = if hi < hi_content_end {
-            hi.saturating_add(char_len_at_byte(rope, hi))
-        } else if hi < hi_full_end {
-            hi_full_end
-        } else {
-            hi
-        };
+        let (lo, end) = visual_charwise_range(rope, sel);
         let char_len = rope
             .get_byte_slice(lo..end)
             .map_or(1, |s| s.chars().count().max(1));
@@ -4216,25 +4188,12 @@ impl ModeVimPlugin {
         let sel = snap.selection;
 
         let (s, e, replaced_kind) = if self.mode == VimMode::VisualLine {
-            let l1 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, sel.anchor));
-            let l2 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, sel.head));
-            let (first_start, _, _) = line_bounds(rope, l1.min(l2));
-            let (_, last_content_end, _) = line_bounds(rope, l1.max(l2));
+            let (lo, hi) = visual_line_range(rope, sel.anchor, sel.head);
+            let (first_start, _, _) = line_bounds(rope, lo);
+            let (_, last_content_end, _) = line_bounds(rope, hi);
             (first_start, last_content_end, RegisterKind::Linewise)
         } else {
-            let a = clamp_byte_to_char_boundary(rope, sel.anchor);
-            let b = clamp_byte_to_char_boundary(rope, sel.head);
-            let lo = a.min(b);
-            let hi = a.max(b);
-            let hi_line = rope.byte_to_line(hi);
-            let (_, hi_content_end, hi_full_end) = line_bounds(rope, hi_line);
-            let end = if hi < hi_content_end {
-                hi.saturating_add(char_len_at_byte(rope, hi))
-            } else if hi < hi_full_end {
-                hi_full_end
-            } else {
-                hi
-            };
+            let (lo, end) = visual_charwise_range(rope, sel);
             (lo, end, RegisterKind::Charwise)
         };
 
@@ -4425,10 +4384,7 @@ impl ModeVimPlugin {
 
     fn apply_visual_join(&mut self, raw: bool, snap: &ActiveSnapshot, ctx: &mut PluginContext<'_>) {
         let rope = &snap.rope;
-        let l1 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, snap.selection.anchor));
-        let l2 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, snap.selection.head));
-        let lo = l1.min(l2);
-        let mut hi = l1.max(l2);
+        let (lo, mut hi) = visual_line_range(rope, snap.selection.anchor, snap.selection.head);
         if hi == lo {
             hi = lo.saturating_add(1).min(rope.len_lines().saturating_sub(1));
         }
@@ -4733,9 +4689,9 @@ impl ModeVimPlugin {
                     | VisualBlockOp::Lowercase
                     | VisualBlockOp::Uppercase => {
                         let case_op = match op {
-                            VisualBlockOp::ToggleCase => BlockCaseOp::Toggle,
-                            VisualBlockOp::Lowercase => BlockCaseOp::Lower,
-                            _ => BlockCaseOp::Upper,
+                            VisualBlockOp::ToggleCase => CaseTransform::Toggle,
+                            VisualBlockOp::Lowercase => CaseTransform::Lower,
+                            _ => CaseTransform::Upper,
                         };
                         let (changes, cursor_after) = compute_block_case(rope, rect, case_op);
                         self.repeat.record(RepeatableEdit::VisualBlock {
@@ -5160,9 +5116,9 @@ impl ModeVimPlugin {
             '~' | 'u' | 'U' => {
                 self.record_visual_marks(snap);
                 let (op, repeat_op) = match c {
-                    '~' => (BlockCaseOp::Toggle, VisualBlockOp::ToggleCase),
-                    'u' => (BlockCaseOp::Lower, VisualBlockOp::Lowercase),
-                    _ => (BlockCaseOp::Upper, VisualBlockOp::Uppercase),
+                    '~' => (CaseTransform::Toggle, VisualBlockOp::ToggleCase),
+                    'u' => (CaseTransform::Lower, VisualBlockOp::Lowercase),
+                    _ => (CaseTransform::Upper, VisualBlockOp::Uppercase),
                 };
                 let (line_count, col_count) = rect.dimensions();
                 self.repeat.record(RepeatableEdit::VisualBlock {
@@ -5216,29 +5172,9 @@ impl ModeVimPlugin {
                 );
                 PluginDispatch::Handled
             }
-            '/' | '?' => {
-                self.cmdline_input.clear();
-                self.search_direction = if c == '/' {
-                    SearchDirection::Forward
-                } else {
-                    SearchDirection::Backward
-                };
-                self.pre_search_mode = self.mode;
-                self.transition_mode(VimMode::Search, ctx);
-                self.open_cmdline_overlay(self.search_direction.prompt(), "Search", ctx);
-                PluginDispatch::Handled
-            }
-            'n' => {
-                if let Some(dir) = self.last_search.as_ref().map(|q| q.direction) {
-                    self.run_search(dir, count, ctx);
-                }
-                PluginDispatch::Handled
-            }
-            'N' => {
-                if let Some(dir) = self.last_search.as_ref().map(|q| q.direction.opposite()) {
-                    self.run_search(dir, count, ctx);
-                }
-                PluginDispatch::Handled
+            '/' | '?' | 'n' | 'N' => {
+                self.try_handle_search_key(c, count, false, false, snap, ctx)
+                    .unwrap_or(PluginDispatch::Handled)
             }
             _ => PluginDispatch::Handled,
         }
@@ -5363,22 +5299,8 @@ impl ModeVimPlugin {
                 text: String::new(),
             });
         }
-        let line = rope.byte_to_line(head);
-        let (line_start, _, _) = line_bounds(rope, line);
-        let stepped = if head > line_start {
-            prev_char_byte(rope, head)
-        } else {
-            head
-        };
-        let target = clamp_normal_cursor(rope, stepped);
         self.transition_mode(VimMode::Normal, ctx);
-        self.queue_cursor_tx(
-            snap.buf_id,
-            snap.view_id,
-            Selection::cursor(target),
-            self.ensure_visible(rope, snap.viewport, target),
-            ctx,
-        );
+        self.queue_step_back_normal_cursor(rope, head, snap, ctx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5668,7 +5590,7 @@ impl ModeVimPlugin {
         let rope = &snap.rope;
         let sel = snap.selection;
         let (start, end) = if self.mode == VimMode::VisualLine {
-            let (lo_line, hi_line) = visual_line_range(rope, sel);
+            let (lo_line, hi_line) = visual_line_range(rope, sel.anchor, sel.head);
             let s = line_bounds(rope, lo_line).0;
             let e = clamp_normal_cursor(rope, line_bounds(rope, hi_line).1);
             (s, e)
@@ -6515,24 +6437,28 @@ fn workspace_view_count(workspace: &Workspace) -> usize {
     workspace.view_count()
 }
 
+fn collect_tab_leaves(tab: &TabPage, out: &mut Vec<ViewId>) {
+    if let Some(root) = &tab.root_split {
+        root.collect_leaves(out);
+    } else if let Some(vid) = tab.active_view {
+        out.push(vid);
+    }
+}
+
 fn another_view_displays_buffer(
     workspace: &Workspace,
     closing_view_id: ViewId,
     buf_id: BufferId,
 ) -> bool {
+    let mut leaves = Vec::new();
     for tab in workspace.tabs() {
-        let mut leaves = Vec::new();
-        if let Some(root) = &tab.root_split {
-            root.collect_leaves(&mut leaves);
-        } else if let Some(vid) = tab.active_view {
-            leaves.push(vid);
-        }
-        for vid in leaves {
-            if vid != closing_view_id
+        leaves.clear();
+        collect_tab_leaves(tab, &mut leaves);
+        if leaves.iter().any(|&vid| {
+            vid != closing_view_id
                 && workspace.view(vid).is_some_and(|v| v.buffer_id == buf_id)
-            {
-                return true;
-            }
+        }) {
+            return true;
         }
     }
     false
@@ -6544,24 +6470,17 @@ fn active_tab_has_exclusive_dirty_buffer(workspace: &Workspace) -> bool {
         return false;
     };
     let mut active_leaves = Vec::new();
-    if let Some(root) = &active_tab.root_split {
-        root.collect_leaves(&mut active_leaves);
-    } else if let Some(vid) = active_tab.active_view {
-        active_leaves.push(vid);
-    }
+    collect_tab_leaves(active_tab, &mut active_leaves);
 
     let mut other_buffers = Vec::new();
+    let mut leaves = Vec::new();
     for (idx, tab) in workspace.tabs().iter().enumerate() {
         if idx == active_idx {
             continue;
         }
-        let mut leaves = Vec::new();
-        if let Some(root) = &tab.root_split {
-            root.collect_leaves(&mut leaves);
-        } else if let Some(vid) = tab.active_view {
-            leaves.push(vid);
-        }
-        for vid in leaves {
+        leaves.clear();
+        collect_tab_leaves(tab, &mut leaves);
+        for &vid in &leaves {
             if let Some(view) = workspace.view(vid) {
                 other_buffers.push(view.buffer_id);
             }
@@ -6593,12 +6512,7 @@ fn cycle_split_leaf(workspace: &Workspace, current: ViewId, delta: isize) -> Opt
         return None;
     }
     let idx = leaves.iter().position(|&id| id == current)?;
-    let step = delta.unsigned_abs() % len;
-    let next = if delta >= 0 {
-        (idx + step) % len
-    } else {
-        (idx + len - step) % len
-    };
+    let next = wrap_index_delta(idx, len, delta);
     leaves.get(next).copied()
 }
 
@@ -6825,12 +6739,6 @@ fn sync_search_decoration_ops(
         }));
     }
     ops
-}
-
-fn visual_line_range(rope: &Rope, sel: Selection) -> (usize, usize) {
-    let l1 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, sel.anchor));
-    let l2 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, sel.head));
-    (l1.min(l2), l1.max(l2))
 }
 
 fn resolve_byte_in_rope(rope: &Rope, byte_offset: usize, linewise: bool) -> usize {
