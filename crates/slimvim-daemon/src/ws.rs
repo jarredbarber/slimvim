@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
-use slimvim_plugins::config::parse_config_auto;
+use slimvim_config::parse_config_auto;
 use slimvim_protocol::{
     ErrorCode, JSONRPC_VERSION, ProtocolError, RequestId, SystemRequest, SystemRequestEnvelope,
     SystemResponse, SystemResponseEnvelope, WatchEvent,

@@ -722,26 +722,7 @@ impl HostBootstrap {
     where
         F: FnOnce(&mut dyn Plugin, &mut PluginContext<'_>),
     {
-        let (source_id, effects) = {
-            let Some(slot) = self.plugins.get_mut(idx) else {
-                return Ok(());
-            };
-            let plugin_id = slot.plugin.id();
-            let mut ctx = PluginContext::new(
-                plugin_id,
-                &self.state.workspace,
-                &self.state.active_mode,
-                &self.state.theme,
-                self.state.focus_router.current(),
-                self.state.keymap_resolver.pending_operator(),
-                self.state.active_overlay.as_ref(),
-                self.state.config.plugin_settings.get(plugin_id),
-                &mut self.state.next_request_id,
-            );
-            f(&mut *slot.plugin, &mut ctx);
-            (plugin_id.to_owned(), ctx.into_effects())
-        };
-        self.commit_effects(&source_id, effects, now_ms, report, depth)
+        self.invoke_slot_with_settings(idx, |plugin, _settings, ctx| f(plugin, ctx), now_ms, report, depth)
     }
 
     fn invoke_slot_with_settings<F>(

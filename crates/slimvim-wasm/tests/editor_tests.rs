@@ -353,3 +353,46 @@ fn editor_engine_horizontal_scroll_handles_tabs_utf8_gutter_growth_and_resize() 
         "cursor should remain visible after shrinking viewport width"
     );
 }
+
+#[test]
+fn editor_engine_set_theme_json_applies_short_and_alpha_hex_tokens() {
+    let font = load_primary_font();
+    let mut engine = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(800, 600);
+    engine
+        .open_document("file:///tmp/theme.txt", "hello", None, None)
+        .unwrap();
+
+    // #RGB background and #RRGGBBAA cursor should update rendered buffers immediately.
+    let light_theme_json = r##"{
+        "name": "short-light",
+        "appearance": "light",
+        "background": "#fff",
+        "foreground": "#111",
+        "selection": "#0af4",
+        "cursor": "#ff000080",
+        "gutter_fg": "#555",
+        "gutter_bg": "#eee",
+        "line_highlight": "#ddd",
+        "status_bg": "#ccc",
+        "status_fg": "#222",
+        "syntax": {},
+        "diagnostics": {}
+    }"##;
+    engine.set_theme_json(light_theme_json).unwrap();
+
+    assert!((engine.default_bg_r() - 1.0).abs() < 1e-6);
+    assert!((engine.default_bg_g() - 1.0).abs() < 1e-6);
+    assert!((engine.default_bg_b() - 1.0).abs() < 1e-6);
+
+    let overlay = engine.overlay_slice();
+    assert!(overlay.len() >= 8);
+    assert!((overlay[4] - 1.0).abs() < 1e-6);
+    assert!(overlay[5].abs() < 1e-6);
+    assert!(overlay[6].abs() < 1e-6);
+    assert!((overlay[7] - (0x80 as f32 / 255.0)).abs() < 1e-6);
+
+    // Invalid JSON is rejected cleanly without mutating the active theme.
+    assert!(engine.set_theme_json("{not json").is_err());
+    assert!((engine.default_bg_r() - 1.0).abs() < 1e-6);
+}

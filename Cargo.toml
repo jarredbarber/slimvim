@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/slimvim-syntax",
     "crates/slimvim-protocol",
+    "crates/slimvim-config",
     "crates/slimvim-core",
     "crates/slimvim-plugins",
     "crates/slimvim-render",

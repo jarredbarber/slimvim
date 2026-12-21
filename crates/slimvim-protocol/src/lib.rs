@@ -4,6 +4,7 @@
 //! shared by `editor` and `slimvim-daemon`.
 
 pub mod messages;
+pub mod theme;
 pub mod uri;
 
 pub use messages::{
@@ -12,4 +13,5 @@ pub use messages::{
     RequestId, SearchMatch, SearchSubmatch, SystemRequest, SystemRequestEnvelope, SystemResponse,
     SystemResponseEnvelope, ThemeAppearance, ThemeTokens, WatchEvent,
 };
+pub use theme::{RgbaColor, ThemeError, validate_theme_tokens};
 pub use uri::{Uri, UriError, UriScheme};

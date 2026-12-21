@@ -1,6 +1,6 @@
 use rustybuzz::UnicodeBuffer;
 use slimvim_core::{Buffer, Selection, ViewState, VisualRow, Workspace};
-use slimvim_protocol::ThemeTokens;
+use slimvim_protocol::{RgbaColor, ThemeTokens};
 
 use crate::atlas::{GlyphAtlas, GlyphKey};
 use crate::primitives::{
@@ -17,53 +17,40 @@ pub const GLYPH_STRIDE_FLOATS: usize = 12;
 
 const TAB_WIDTH: usize = 4;
 
-#[inline]
-#[must_use]
-pub fn rgb_to_rgba_f32(rgb: u32) -> [f32; 4] {
-    let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
-    let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
-    let b = (rgb & 0xFF) as f32 / 255.0;
-    [r, g, b, 1.0]
-}
-
-#[must_use]
-pub fn parse_hex_rgb(hex: &str) -> Option<u32> {
-    let trimmed = hex.trim();
-    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
-    if digits.len() != 6 {
-        return None;
-    }
-    u32::from_str_radix(digits, 16).ok()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedTheme {
-    pub bg: u32,
-    pub fg: u32,
-    pub selection: u32,
-    pub cursor: u32,
-    pub gutter_fg: u32,
-    pub gutter_bg: u32,
-    pub line_highlight: u32,
-    pub status_bg: u32,
-    pub status_fg: u32,
+    pub bg: RgbaColor,
+    pub fg: RgbaColor,
+    pub selection: RgbaColor,
+    pub cursor: RgbaColor,
+    pub gutter_fg: RgbaColor,
+    pub gutter_bg: RgbaColor,
+    pub line_highlight: RgbaColor,
+    pub status_bg: RgbaColor,
+    pub status_fg: RgbaColor,
 }
 
 impl ResolvedTheme {
     #[must_use]
     pub fn from_tokens(tokens: &ThemeTokens) -> Self {
-        let bg = parse_hex_rgb(&tokens.background).unwrap_or(0x16181d);
-        let fg = parse_hex_rgb(&tokens.foreground).unwrap_or(0xe4e7ef);
+        let bg = RgbaColor::parse_hex(&tokens.background).unwrap_or(RgbaColor::rgb(0x16, 0x18, 0x1d));
+        let fg = RgbaColor::parse_hex(&tokens.foreground).unwrap_or(RgbaColor::rgb(0xe4, 0xe7, 0xef));
         Self {
             bg,
             fg,
-            selection: parse_hex_rgb(&tokens.selection).unwrap_or(0x2d3b59),
-            cursor: parse_hex_rgb(&tokens.cursor).unwrap_or(0xf6c177),
-            gutter_fg: parse_hex_rgb(&tokens.gutter_fg).unwrap_or(0x6e7681),
-            gutter_bg: parse_hex_rgb(&tokens.gutter_bg).unwrap_or(bg),
-            line_highlight: parse_hex_rgb(&tokens.line_highlight).unwrap_or(0x1f232b),
-            status_bg: parse_hex_rgb(&tokens.status_bg).unwrap_or(0x1f232b),
-            status_fg: parse_hex_rgb(&tokens.status_fg).unwrap_or(0xc7cdd9),
+            selection: RgbaColor::parse_hex(&tokens.selection)
+                .unwrap_or(RgbaColor::rgb(0x2d, 0x3b, 0x59)),
+            cursor: RgbaColor::parse_hex(&tokens.cursor)
+                .unwrap_or(RgbaColor::rgb(0xf6, 0xc1, 0x77)),
+            gutter_fg: RgbaColor::parse_hex(&tokens.gutter_fg)
+                .unwrap_or(RgbaColor::rgb(0x6e, 0x76, 0x81)),
+            gutter_bg: RgbaColor::parse_hex(&tokens.gutter_bg).unwrap_or(bg),
+            line_highlight: RgbaColor::parse_hex(&tokens.line_highlight)
+                .unwrap_or(RgbaColor::rgb(0x1f, 0x23, 0x2b)),
+            status_bg: RgbaColor::parse_hex(&tokens.status_bg)
+                .unwrap_or(RgbaColor::rgb(0x1f, 0x23, 0x2b)),
+            status_fg: RgbaColor::parse_hex(&tokens.status_fg)
+                .unwrap_or(RgbaColor::rgb(0xc7, 0xcd, 0xd9)),
         }
     }
 }
@@ -149,8 +136,8 @@ impl RenderFrame {
         height_px: u32,
     ) {
         let resolved = ResolvedTheme::from_tokens(theme);
-        self.default_bg_rgba = rgb_to_rgba_f32(resolved.bg);
-        self.default_fg_rgba = rgb_to_rgba_f32(resolved.fg);
+        self.default_bg_rgba = resolved.bg.to_f32_array();
+        self.default_fg_rgba = resolved.fg.to_f32_array();
 
         let (total_cols, total_rows) =
             Self::grid_dimensions(width_px, height_px, atlas.cell_width, atlas.cell_height);
@@ -229,7 +216,7 @@ impl RenderFrame {
 
         // Paint gutter background band across text rows
         if gutter_cols > 0 && theme.gutter_bg != theme.bg {
-            let c = rgb_to_rgba_f32(theme.gutter_bg);
+            let c = theme.gutter_bg.to_f32_array();
             self.bg_instances.extend_from_slice(&[
                 0.0,
                 0.0,
@@ -261,7 +248,7 @@ impl RenderFrame {
             };
 
             if is_cursor_line && row_default_bg != theme.bg {
-                let c = rgb_to_rgba_f32(row_default_bg);
+                let c = row_default_bg.to_f32_array();
                 self.bg_instances.extend_from_slice(&[
                     gutter_cols as f32 * cw,
                     y,
@@ -305,7 +292,7 @@ impl RenderFrame {
                 self.cursor_visual_col = Some(c_col);
                 let cx = c_col as f32 * cw;
                 let bar_w = (cw * 0.18).max(2.0);
-                let cc = rgb_to_rgba_f32(theme.cursor);
+                let cc = theme.cursor.to_f32_array();
                 self.overlay_instances
                     .extend_from_slice(&[cx, y, bar_w, ch, cc[0], cc[1], cc[2], cc[3]]);
             }
@@ -334,7 +321,7 @@ impl RenderFrame {
         // Status bar row at bottom of viewport
         if total_rows >= 2 {
             let status_y = text_rows as f32 * ch;
-            let sbg = rgb_to_rgba_f32(theme.status_bg);
+            let sbg = theme.status_bg.to_f32_array();
             self.bg_instances.extend_from_slice(&[
                 0.0,
                 status_y,
@@ -393,8 +380,8 @@ impl RenderFrame {
         ch: f32,
         baseline: f32,
         gutter_cols: usize,
-        gutter_bg: u32,
-        row_default_bg: u32,
+        gutter_bg: RgbaColor,
+        row_default_bg: RgbaColor,
         prim_metrics: &PrimitiveMetrics,
         cursor_col: Option<usize>,
         atlas: &mut GlyphAtlas,
@@ -403,8 +390,8 @@ impl RenderFrame {
         placements: &mut Vec<ShapedPlacement>,
         start_gen: u64,
     ) -> bool {
-        let mut ul_span: Option<(UnderlineStyle, u32, usize, usize)> = None;
-        let mut strike_span: Option<(u32, usize, usize)> = None;
+        let mut ul_span: Option<(UnderlineStyle, RgbaColor, usize, usize)> = None;
+        let mut strike_span: Option<(RgbaColor, usize, usize)> = None;
 
         for (col, cell) in row_cells.iter().enumerate() {
             let x = col as f32 * cw;
@@ -414,7 +401,7 @@ impl RenderFrame {
                 row_default_bg
             };
             if cell.bg != col_default_bg {
-                let c = rgb_to_rgba_f32(cell.bg);
+                let c = cell.bg.to_f32_array();
                 self.bg_instances
                     .extend_from_slice(&[x, y, cw, ch, c[0], c[1], c[2], c[3]]);
             }
@@ -427,7 +414,7 @@ impl RenderFrame {
                     x,
                     y,
                     prim_metrics,
-                    rgb_to_rgba_f32(cell.fg),
+                    cell.fg.to_f32_array(),
                     &mut self.primitive_instances,
                 );
             }
@@ -506,7 +493,7 @@ impl RenderFrame {
                 let gy = y + baseline - glyph.top as f32 - p.y_offset_px;
                 let gw = glyph.width as f32;
                 let gh = glyph.height as f32;
-                let fc = rgb_to_rgba_f32(p.fg);
+                let fc = p.fg.to_f32_array();
                 self.glyph_instances.extend_from_slice(&[
                     gx, gy, gw, gh, glyph.u0, glyph.v0, glyph.u1, glyph.v1, fc[0], fc[1], fc[2],
                     fc[3],
@@ -519,7 +506,7 @@ impl RenderFrame {
 
 fn flush_underline_span(
     out: &mut Vec<f32>,
-    span: Option<(UnderlineStyle, u32, usize, usize)>,
+    span: Option<(UnderlineStyle, RgbaColor, usize, usize)>,
     y: f32,
     cw: f32,
     prim_metrics: &PrimitiveMetrics,
@@ -532,7 +519,7 @@ fn flush_underline_span(
             [sx, y, sw],
             prim_metrics,
             sx,
-            rgb_to_rgba_f32(cur_sp),
+            cur_sp.to_f32_array(),
             out,
         );
     }
@@ -540,7 +527,7 @@ fn flush_underline_span(
 
 fn flush_strikethrough_span(
     out: &mut Vec<f32>,
-    span: Option<(u32, usize, usize)>,
+    span: Option<(RgbaColor, usize, usize)>,
     y: f32,
     cw: f32,
     prim_metrics: &PrimitiveMetrics,
@@ -548,7 +535,7 @@ fn flush_strikethrough_span(
     if let Some((cur_fg, start_col, end_col)) = span {
         let sx = start_col as f32 * cw;
         let sw = (end_col - start_col) as f32 * cw;
-        emit_strikethrough([sx, y, sw], prim_metrics, rgb_to_rgba_f32(cur_fg), out);
+        emit_strikethrough([sx, y, sw], prim_metrics, cur_fg.to_f32_array(), out);
     }
 }
 
@@ -557,8 +544,8 @@ fn push_gutter_cells(
     vrow: &VisualRow,
     gutter_cols: usize,
     line_digits: usize,
-    fg: u32,
-    bg: u32,
+    fg: RgbaColor,
+    bg: RgbaColor,
 ) {
     let label = if vrow.virtual_line.is_none() && vrow.wrap_index == 0 {
         format!("{:>width$} ", vrow.logical_line + 1, width = line_digits + 1)
@@ -591,7 +578,7 @@ fn build_row_text_cells(
     text_cols: usize,
     cursor_byte: usize,
     theme: ResolvedTheme,
-    row_default_bg: u32,
+    row_default_bg: RgbaColor,
     out_cells: &mut Vec<RenderCell>,
     visible_text: &mut String,
 ) -> Option<usize> {

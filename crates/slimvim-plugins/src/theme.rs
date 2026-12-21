@@ -1,120 +1,7 @@
-use serde::{Deserialize, Serialize};
 use slimvim_protocol::{ThemeAppearance, ThemeTokens};
 use std::collections::BTreeMap;
-use thiserror::Error;
 
-/// Errors produced when parsing or validating `ThemeTokens`.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum ThemeError {
-    #[error("invalid hex color for token '{token}': '{value}'")]
-    InvalidHexColor { token: String, value: String },
-}
-
-/// RGBA color value in 8-bit sRGB channels for `WebGL2View`, `wgpu`, and CSS vars.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct RgbaColor {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-    pub a: u8,
-}
-
-impl RgbaColor {
-    #[must_use]
-    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
-        Self { r, g, b, a }
-    }
-
-    #[must_use]
-    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
-        Self { r, g, b, a: 255 }
-    }
-
-    /// Parse `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` into an `RgbaColor`.
-    pub fn parse_hex(raw: &str) -> Result<Self, ThemeError> {
-        parse_hex_token("", raw)
-    }
-
-    #[must_use]
-    pub const fn to_u8_array(self) -> [u8; 4] {
-        [self.r, self.g, self.b, self.a]
-    }
-
-    #[must_use]
-    pub fn to_f32_array(self) -> [f32; 4] {
-        [
-            f32::from(self.r) / 255.0,
-            f32::from(self.g) / 255.0,
-            f32::from(self.b) / 255.0,
-            f32::from(self.a) / 255.0,
-        ]
-    }
-
-    #[must_use]
-    pub fn to_css_hex(self) -> String {
-        if self.a == 255 {
-            format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
-        } else {
-            format!("#{:02x}{:02x}{:02x}{:02x}", self.r, self.g, self.b, self.a)
-        }
-    }
-}
-
-fn parse_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn parse_hex_pair(hi: u8, lo: u8) -> Option<u8> {
-    let h = parse_hex_nibble(hi)?;
-    let l = parse_hex_nibble(lo)?;
-    Some((h << 4) | l)
-}
-
-fn parse_hex_token(token: &str, raw: &str) -> Result<RgbaColor, ThemeError> {
-    let err = || ThemeError::InvalidHexColor {
-        token: token.to_owned(),
-        value: raw.to_owned(),
-    };
-
-    let Some(hex) = raw.strip_prefix('#') else {
-        return Err(err());
-    };
-    let bytes = hex.as_bytes();
-    match bytes {
-        [r, g, b] => {
-            let r = parse_hex_nibble(*r).ok_or_else(err)? * 17;
-            let g = parse_hex_nibble(*g).ok_or_else(err)? * 17;
-            let b = parse_hex_nibble(*b).ok_or_else(err)? * 17;
-            Ok(RgbaColor::rgb(r, g, b))
-        }
-        [r, g, b, a] => {
-            let r = parse_hex_nibble(*r).ok_or_else(err)? * 17;
-            let g = parse_hex_nibble(*g).ok_or_else(err)? * 17;
-            let b = parse_hex_nibble(*b).ok_or_else(err)? * 17;
-            let a = parse_hex_nibble(*a).ok_or_else(err)? * 17;
-            Ok(RgbaColor::new(r, g, b, a))
-        }
-        [r1, r2, g1, g2, b1, b2] => {
-            let r = parse_hex_pair(*r1, *r2).ok_or_else(err)?;
-            let g = parse_hex_pair(*g1, *g2).ok_or_else(err)?;
-            let b = parse_hex_pair(*b1, *b2).ok_or_else(err)?;
-            Ok(RgbaColor::rgb(r, g, b))
-        }
-        [r1, r2, g1, g2, b1, b2, a1, a2] => {
-            let r = parse_hex_pair(*r1, *r2).ok_or_else(err)?;
-            let g = parse_hex_pair(*g1, *g2).ok_or_else(err)?;
-            let b = parse_hex_pair(*b1, *b2).ok_or_else(err)?;
-            let a = parse_hex_pair(*a1, *a2).ok_or_else(err)?;
-            Ok(RgbaColor::new(r, g, b, a))
-        }
-        _ => Err(err()),
-    }
-}
+pub use slimvim_protocol::{RgbaColor, ThemeError};
 
 /// Validated, pre-parsed semantic theme shared by `WebGL2View`, `wgpu`, and `DomTouchView`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,23 +29,23 @@ impl Default for ResolvedTheme {
         Self {
             name: tokens.name.clone(),
             appearance: tokens.appearance,
-            background: parse_hex_token("background", &tokens.background)
+            background: RgbaColor::parse_hex_token("background", &tokens.background)
                 .unwrap_or(RgbaColor::rgb(0x16, 0x18, 0x1d)),
-            foreground: parse_hex_token("foreground", &tokens.foreground)
+            foreground: RgbaColor::parse_hex_token("foreground", &tokens.foreground)
                 .unwrap_or(RgbaColor::rgb(0xe4, 0xe7, 0xef)),
-            selection: parse_hex_token("selection", &tokens.selection)
+            selection: RgbaColor::parse_hex_token("selection", &tokens.selection)
                 .unwrap_or(RgbaColor::rgb(0x2d, 0x3b, 0x59)),
-            cursor: parse_hex_token("cursor", &tokens.cursor)
+            cursor: RgbaColor::parse_hex_token("cursor", &tokens.cursor)
                 .unwrap_or(RgbaColor::rgb(0xf6, 0xc1, 0x77)),
-            gutter_fg: parse_hex_token("gutter_fg", &tokens.gutter_fg)
+            gutter_fg: RgbaColor::parse_hex_token("gutter_fg", &tokens.gutter_fg)
                 .unwrap_or(RgbaColor::rgb(0x6e, 0x76, 0x81)),
-            gutter_bg: parse_hex_token("gutter_bg", &tokens.gutter_bg)
+            gutter_bg: RgbaColor::parse_hex_token("gutter_bg", &tokens.gutter_bg)
                 .unwrap_or(RgbaColor::rgb(0x16, 0x18, 0x1d)),
-            line_highlight: parse_hex_token("line_highlight", &tokens.line_highlight)
+            line_highlight: RgbaColor::parse_hex_token("line_highlight", &tokens.line_highlight)
                 .unwrap_or(RgbaColor::rgb(0x1f, 0x23, 0x2b)),
-            status_bg: parse_hex_token("status_bg", &tokens.status_bg)
+            status_bg: RgbaColor::parse_hex_token("status_bg", &tokens.status_bg)
                 .unwrap_or(RgbaColor::rgb(0x1f, 0x23, 0x2b)),
-            status_fg: parse_hex_token("status_fg", &tokens.status_fg)
+            status_fg: RgbaColor::parse_hex_token("status_fg", &tokens.status_fg)
                 .unwrap_or(RgbaColor::rgb(0xc7, 0xcd, 0xd9)),
             syntax: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
@@ -169,27 +56,27 @@ impl Default for ResolvedTheme {
 
 impl ResolvedTheme {
     pub fn from_tokens(tokens: &ThemeTokens) -> Result<Self, ThemeError> {
-        let background = parse_hex_token("background", &tokens.background)?;
-        let foreground = parse_hex_token("foreground", &tokens.foreground)?;
-        let selection = parse_hex_token("selection", &tokens.selection)?;
-        let cursor = parse_hex_token("cursor", &tokens.cursor)?;
-        let gutter_fg = parse_hex_token("gutter_fg", &tokens.gutter_fg)?;
-        let gutter_bg = parse_hex_token("gutter_bg", &tokens.gutter_bg)?;
-        let line_highlight = parse_hex_token("line_highlight", &tokens.line_highlight)?;
-        let status_bg = parse_hex_token("status_bg", &tokens.status_bg)?;
-        let status_fg = parse_hex_token("status_fg", &tokens.status_fg)?;
+        let background = RgbaColor::parse_hex_token("background", &tokens.background)?;
+        let foreground = RgbaColor::parse_hex_token("foreground", &tokens.foreground)?;
+        let selection = RgbaColor::parse_hex_token("selection", &tokens.selection)?;
+        let cursor = RgbaColor::parse_hex_token("cursor", &tokens.cursor)?;
+        let gutter_fg = RgbaColor::parse_hex_token("gutter_fg", &tokens.gutter_fg)?;
+        let gutter_bg = RgbaColor::parse_hex_token("gutter_bg", &tokens.gutter_bg)?;
+        let line_highlight = RgbaColor::parse_hex_token("line_highlight", &tokens.line_highlight)?;
+        let status_bg = RgbaColor::parse_hex_token("status_bg", &tokens.status_bg)?;
+        let status_fg = RgbaColor::parse_hex_token("status_fg", &tokens.status_fg)?;
 
         let mut syntax = BTreeMap::new();
         for (capture, hex) in &tokens.syntax {
             let key = capture.strip_prefix('@').unwrap_or(capture);
-            let parsed = parse_hex_token(&format!("syntax.{key}"), hex)?;
+            let parsed = RgbaColor::parse_hex_token(&format!("syntax.{key}"), hex)?;
             syntax.insert(key.to_owned(), parsed);
         }
 
         let mut diagnostics = BTreeMap::new();
         for (severity, hex) in &tokens.diagnostics {
             let key = severity.to_ascii_lowercase();
-            let parsed = parse_hex_token(&format!("diagnostics.{key}"), hex)?;
+            let parsed = RgbaColor::parse_hex_token(&format!("diagnostics.{key}"), hex)?;
             diagnostics.insert(key, parsed);
         }
 
