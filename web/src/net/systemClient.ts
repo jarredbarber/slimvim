@@ -1,0 +1,221 @@
+export interface BaseRevision {
+  byte_len: number;
+  sha256: string;
+}
+
+export interface FileMetadata {
+  uri: string;
+  byte_len: number;
+  modified_unix_ms: number | null;
+  base_revision: BaseRevision | null;
+  is_dir: boolean;
+  readonly: boolean;
+}
+
+export interface ConflictInfo {
+  uri: string;
+  expected_base: BaseRevision | null;
+  current_base: BaseRevision | null;
+  exists: boolean;
+  message: string;
+}
+
+export interface ProtocolError {
+  code: string;
+  message: string;
+  retryable: boolean;
+}
+
+export interface ReadResult {
+  uri: string;
+  content: string;
+  base_revision: BaseRevision;
+  metadata: FileMetadata;
+}
+
+export interface WriteCasOkResult {
+  uri: string;
+  base_revision: BaseRevision;
+  metadata: FileMetadata;
+}
+
+export interface ListResult {
+  uri: string;
+  entries: FileMetadata[];
+}
+
+export type SystemResponseEnvelope =
+  | { jsonrpc: string; id: number | string | null; kind: 'stat'; result: FileMetadata }
+  | { jsonrpc: string; id: number | string | null; kind: 'read'; result: ReadResult }
+  | { jsonrpc: string; id: number | string | null; kind: 'write_cas_ok'; result: WriteCasOkResult }
+  | { jsonrpc: string; id: number | string | null; kind: 'write_cas_conflict'; result: ConflictInfo }
+  | { jsonrpc: string; id: number | string | null; kind: 'list'; result: ListResult }
+  | { jsonrpc: string; id: number | string | null; kind: 'watch_ack'; result: { uri: string } }
+  | { jsonrpc: string; id: number | string | null; kind: 'watch_event'; result: unknown }
+  | { jsonrpc: string; id: number | string | null; kind: 'error'; result: ProtocolError };
+
+interface PendingRequest {
+  resolve: (env: SystemResponseEnvelope) => void;
+  reject: (err: Error) => void;
+}
+
+export class SystemClient {
+  private readonly url: string;
+  private ws: WebSocket | null = null;
+  private nextId = 1;
+  private readonly pending = new Map<number, PendingRequest>();
+  private readonly onStatusChange?: (connected: boolean, error?: string) => void;
+  private readonly onWatchEvent?: (event: unknown) => void;
+  private closedByCaller = false;
+
+  constructor(options: {
+    url: string;
+    onStatusChange?: (connected: boolean, error?: string) => void;
+    onWatchEvent?: (event: unknown) => void;
+  }) {
+    this.url = options.url;
+    this.onStatusChange = options.onStatusChange;
+    this.onWatchEvent = options.onWatchEvent;
+  }
+
+  isConnected(): boolean {
+    return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  connect(): Promise<void> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return Promise.resolve();
+    }
+    this.closedByCaller = false;
+
+    return new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(this.url);
+      this.ws = ws;
+      let settled = false;
+
+      ws.addEventListener('open', () => {
+        if (!settled) {
+          settled = true;
+          this.onStatusChange?.(true);
+          resolve();
+        }
+      });
+
+      ws.addEventListener('message', (ev) => {
+        if (typeof ev.data !== 'string') return;
+        let parsed: SystemResponseEnvelope;
+        try {
+          parsed = JSON.parse(ev.data) as SystemResponseEnvelope;
+        } catch {
+          return;
+        }
+        if (parsed.kind === 'watch_event') {
+          this.onWatchEvent?.(parsed.result);
+          return;
+        }
+        if (typeof parsed.id === 'number') {
+          const entry = this.pending.get(parsed.id);
+          if (entry) {
+            this.pending.delete(parsed.id);
+            entry.resolve(parsed);
+          }
+        }
+      });
+
+      ws.addEventListener('error', () => {
+        const err = new Error(`WebSocket connection failed: ${this.url}`);
+        this.onStatusChange?.(false, err.message);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+
+      ws.addEventListener('close', () => {
+        this.ws = null;
+        this.onStatusChange?.(false);
+        for (const [id, entry] of this.pending) {
+          this.pending.delete(id);
+          entry.reject(new Error('WebSocket closed before response arrived'));
+        }
+        if (!settled && !this.closedByCaller) {
+          settled = true;
+          reject(new Error('WebSocket closed during handshake'));
+        }
+      });
+    });
+  }
+
+  async request(method: string, params: Record<string, unknown>): Promise<SystemResponseEnvelope> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error('SystemClient is not connected');
+    }
+    const id = this.nextId;
+    this.nextId += 1;
+
+    return new Promise<SystemResponseEnvelope>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws?.send(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method,
+          params,
+        }),
+      );
+    });
+  }
+
+  async read(uri: string): Promise<ReadResult> {
+    const resp = await this.request('read', { uri });
+    if (resp.kind === 'read') {
+      return resp.result;
+    }
+    if (resp.kind === 'error') {
+      throw new Error(`${resp.result.code}: ${resp.result.message}`);
+    }
+    throw new Error(`Unexpected response kind for read: ${resp.kind}`);
+  }
+
+  async writeCas(
+    uri: string,
+    expectedBase: BaseRevision | null,
+    content: string,
+  ): Promise<
+    | { ok: true; result: WriteCasOkResult }
+    | { ok: false; conflict: ConflictInfo }
+  > {
+    const resp = await this.request('write_cas', {
+      uri,
+      expected_base: expectedBase,
+      content,
+    });
+    if (resp.kind === 'write_cas_ok') {
+      return { ok: true, result: resp.result };
+    }
+    if (resp.kind === 'write_cas_conflict') {
+      return { ok: false, conflict: resp.result };
+    }
+    if (resp.kind === 'error') {
+      throw new Error(`${resp.result.code}: ${resp.result.message}`);
+    }
+    throw new Error(`Unexpected response kind for write_cas: ${resp.kind}`);
+  }
+
+  async list(uri: string, recursive = false): Promise<ListResult> {
+    const resp = await this.request('list', { uri, recursive });
+    if (resp.kind === 'list') {
+      return resp.result;
+    }
+    if (resp.kind === 'error') {
+      throw new Error(`${resp.result.code}: ${resp.result.message}`);
+    }
+    throw new Error(`Unexpected response kind for list: ${resp.kind}`);
+  }
+
+  close(): void {
+    this.closedByCaller = true;
+    this.ws?.close();
+    this.ws = null;
+  }
+}
