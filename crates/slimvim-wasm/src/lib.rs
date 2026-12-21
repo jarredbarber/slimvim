@@ -147,6 +147,10 @@ impl SlimVimEditor {
             .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
+    pub fn take_pending_clipboard_write(&mut self) -> Option<String> {
+        self.inner.take_pending_clipboard_write()
+    }
+
     pub fn dispatch_conflict_command(
         &mut self,
         command: &str,

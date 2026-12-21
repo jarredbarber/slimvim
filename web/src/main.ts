@@ -586,6 +586,10 @@ async function bootstrap(): Promise<void> {
   };
 
   const flushPostDispatch = (): void => {
+    const clipWrite = editor.take_pending_clipboard_write();
+    if (clipWrite !== undefined) {
+      void navigator.clipboard?.writeText?.(clipWrite).catch(() => {});
+    }
     if (!editor.is_read_only()) {
       void drainWalOps(false);
     }
@@ -1139,6 +1143,19 @@ async function bootstrap(): Promise<void> {
     },
   });
 
+  const syncClipboardFromBrowser = (): void => {
+    void navigator.clipboard
+      ?.readText?.()
+      .then((text) => {
+        if (typeof text === 'string') {
+          editor.dispatch_command('clipboard.set', JSON.stringify([text]), performance.now());
+        }
+      })
+      .catch(() => {});
+  };
+  window.addEventListener('focus', syncClipboardFromBrowser);
+  canvas.addEventListener('focus', syncClipboardFromBrowser);
+
   const resizeObserver = new ResizeObserver(() => {
     syncLayout();
   });
@@ -1147,6 +1164,8 @@ async function bootstrap(): Promise<void> {
   window.addEventListener('resize', syncLayout);
   window.addEventListener('pagehide', (ev) => {
     if (!ev.persisted) {
+      window.removeEventListener('focus', syncClipboardFromBrowser);
+      canvas.removeEventListener('focus', syncClipboardFromBrowser);
       keyboard.dispose();
       mouse.dispose();
       void sessionLock.dispose();

@@ -3,8 +3,8 @@ use crate::keymap::{PendingOperator, PendingOperatorSpec};
 use crate::theme::ResolvedTheme;
 use serde::{Deserialize, Serialize};
 use slimvim_core::{
-    Buffer, BufferId, FoldRange, SplitDirection, TabId, Transaction, ViewId, ViewState,
-    VirtualLine, Workspace,
+    Buffer, BufferId, EditIntent, FoldRange, SplitDirection, TabId, Transaction, ViewId,
+    ViewState, VirtualLine, Workspace,
 };
 use slimvim_protocol::{
     BaseRevision, RequestId, SystemRequest, SystemRequestEnvelope, ThemeTokens, Uri,
@@ -67,6 +67,7 @@ pub enum ViewAction {
     ClearFolds {
         target_view: Option<ViewId>,
     },
+    SetClipboard(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -113,12 +114,14 @@ pub(crate) struct PluginEffects {
     pub status_message_update: Option<Option<String>>,
     pub theme_update: Option<ThemeTokens>,
     pub system_requests: Vec<SystemRequestEnvelope>,
+    pub replay_intents: Vec<EditIntent>,
 }
 
 pub struct PluginContext<'a> {
     plugin_id: &'a str,
     workspace: &'a Workspace,
     active_mode: &'a str,
+    clipboard_text: &'a str,
     theme: &'a ResolvedTheme,
     focus_target: &'a FocusTarget,
     pending_operator: Option<&'a PendingOperator>,
@@ -134,6 +137,7 @@ impl<'a> PluginContext<'a> {
         plugin_id: &'a str,
         workspace: &'a Workspace,
         active_mode: &'a str,
+        clipboard_text: &'a str,
         theme: &'a ResolvedTheme,
         focus_target: &'a FocusTarget,
         pending_operator: Option<&'a PendingOperator>,
@@ -145,6 +149,7 @@ impl<'a> PluginContext<'a> {
             plugin_id,
             workspace,
             active_mode,
+            clipboard_text,
             theme,
             focus_target,
             pending_operator,
@@ -179,6 +184,11 @@ impl<'a> PluginContext<'a> {
     #[must_use]
     pub const fn active_mode(&self) -> &str {
         self.active_mode
+    }
+
+    #[must_use]
+    pub const fn clipboard_text(&self) -> &str {
+        self.clipboard_text
     }
 
     #[must_use]
@@ -254,5 +264,9 @@ impl<'a> PluginContext<'a> {
 
     pub fn cancel_system_request(&mut self, target_id: RequestId) -> RequestId {
         self.send_system_request(SystemRequest::Cancel { target_id })
+    }
+
+    pub fn queue_replay_intents(&mut self, intents: impl IntoIterator<Item = EditIntent>) {
+        self.effects.replay_intents.extend(intents);
     }
 }
