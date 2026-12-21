@@ -179,6 +179,13 @@ export interface CanvasMetrics {
   dpr: number;
 }
 
+export interface PreparedFrameViews {
+  bgAll: Float32Array;
+  glyphAll: Float32Array;
+  primitiveAll: Float32Array;
+  overlayAll: Float32Array;
+}
+
 function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
   const shader = gl.createShader(type);
   if (!shader) {
@@ -572,6 +579,16 @@ export class WebGL2View {
     }
   }
 
+  /** Construct fresh TypedArray views over WASM memory.buffer so memory.grow() cannot detach views. */
+  prepareFrameViews(editor: SlimVimEditor): PreparedFrameViews {
+    return {
+      bgAll: this.wasmFloatSlice(editor.bg_ptr(), editor.bg_len()),
+      glyphAll: this.wasmFloatSlice(editor.glyph_ptr(), editor.glyph_len()),
+      primitiveAll: this.wasmFloatSlice(editor.primitive_ptr(), editor.primitive_len()),
+      overlayAll: this.wasmFloatSlice(editor.overlay_ptr(), editor.overlay_len()),
+    };
+  }
+
   render(editor: SlimVimEditor): void {
     if (this.disposed) return;
     const gl = this.gl;
@@ -585,11 +602,7 @@ export class WebGL2View {
     gl.clearColor(editor.default_bg_r(), editor.default_bg_g(), editor.default_bg_b(), 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    // Construct fresh TypedArray views over memory.buffer per draw so memory.grow() never detaches views.
-    const bgAll = this.wasmFloatSlice(editor.bg_ptr(), editor.bg_len());
-    const glyphAll = this.wasmFloatSlice(editor.glyph_ptr(), editor.glyph_len());
-    const primitiveAll = this.wasmFloatSlice(editor.primitive_ptr(), editor.primitive_len());
-    const overlayAll = this.wasmFloatSlice(editor.overlay_ptr(), editor.overlay_len());
+    const { bgAll, glyphAll, primitiveAll, overlayAll } = this.prepareFrameViews(editor);
 
     const layerCount = typeof editor.layer_count === 'function' ? editor.layer_count() : 0;
     if (layerCount > 0) {

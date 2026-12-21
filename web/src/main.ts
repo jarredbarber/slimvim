@@ -112,6 +112,15 @@ export interface SlimVimDebugHandle {
   takeOver: () => Promise<boolean>;
   discardRecovery: () => Promise<void>;
   triggerMemoryGrow: (pages: number) => { prevBytes: number; nextBytes: number };
+  lastKeyCommitMs: () => number;
+  applyEditIntent: (intentJson: string) => { changed: boolean; commitMs: number };
+  prepareRenderFrame: () => {
+    prepareMs: number;
+    bgFloats: number;
+    glyphFloats: number;
+    primitiveFloats: number;
+    overlayFloats: number;
+  };
   forceRender: () => void;
 }
 
@@ -280,6 +289,7 @@ async function bootstrap(): Promise<void> {
   let watchingActive = false;
   let resolvedTargetUri: string | null = requestedFile ? toFileUri(requestedFile) : null;
   let pumpPromise: Promise<void> | null = null;
+  let lastKeyCommitMs = 0;
 
   const updateToolbar = (): void => {
     const uri = editor.active_uri() ?? 'mem://scratch';
@@ -921,6 +931,31 @@ async function bootstrap(): Promise<void> {
       const nextBytes = wasmOut.memory.buffer.byteLength;
       return { prevBytes, nextBytes };
     },
+    lastKeyCommitMs: () => lastKeyCommitMs,
+    applyEditIntent: (intentJson: string) => {
+      const t0 = performance.now();
+      const changed = editor.apply_edit_intent(intentJson);
+      flushPostDispatch();
+      if (changed) {
+        scheduleRender();
+      }
+      const commitMs = performance.now() - t0;
+      lastKeyCommitMs = commitMs;
+      return { changed, commitMs };
+    },
+    prepareRenderFrame: () => {
+      const t0 = performance.now();
+      editor.rebuild_frame();
+      const views = view.prepareFrameViews(editor);
+      const prepareMs = performance.now() - t0;
+      return {
+        prepareMs,
+        bgFloats: views.bgAll.length,
+        glyphFloats: views.glyphAll.length,
+        primitiveFloats: views.primitiveAll.length,
+        overlayFloats: views.overlayAll.length,
+      };
+    },
     forceRender: () => {
       editor.rebuild_frame();
       renderNow();
@@ -948,6 +983,7 @@ async function bootstrap(): Promise<void> {
   const keyboard = new KeyboardController({
     target: canvas,
     onKeyChord: (intent, nowMs) => {
+      const t0 = performance.now();
       if (editor.apply_key_chord(JSON.stringify(intent), nowMs)) {
         flushPostDispatch();
         scheduleTimeoutTick();
@@ -955,12 +991,15 @@ async function bootstrap(): Promise<void> {
       } else {
         void pumpOutboundRequests();
       }
+      lastKeyCommitMs = performance.now() - t0;
     },
     onTextCommit: (intent, nowMs) => {
+      const t0 = performance.now();
       if (editor.apply_text_intent(JSON.stringify(intent), nowMs)) {
         flushPostDispatch();
         scheduleRender();
       }
+      lastKeyCommitMs = performance.now() - t0;
     },
     onSave: () => {
       void saveActiveDocument();
