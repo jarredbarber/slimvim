@@ -3,7 +3,8 @@ use crate::keymap::{PendingOperator, PendingOperatorSpec};
 use crate::theme::ResolvedTheme;
 use serde::{Deserialize, Serialize};
 use slimvim_core::{
-    Buffer, BufferId, SplitDirection, TabId, Transaction, ViewId, ViewState, Workspace,
+    Buffer, BufferId, SplitDirection, TabId, Transaction, ViewId, ViewState, VirtualLine,
+    Workspace,
 };
 use slimvim_protocol::{BaseRevision, RequestId, SystemRequest, SystemRequestEnvelope, Uri};
 
@@ -49,6 +50,10 @@ pub enum ViewAction {
     },
     TabFocus(usize),
     TabOnly,
+    SetVirtualLines {
+        target_view: Option<ViewId>,
+        lines: Vec<VirtualLine>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

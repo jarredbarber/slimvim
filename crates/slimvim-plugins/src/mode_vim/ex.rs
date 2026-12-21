@@ -37,8 +37,72 @@ pub enum ExCommand {
     },
     TabOnly,
     SetWrap(Option<bool>),
+    SetSpell(Option<bool>),
+    QuickfixOpen,
+    QuickfixClose,
+    QuickfixNext {
+        count: usize,
+    },
+    QuickfixPrev {
+        count: usize,
+    },
+    QuickfixList,
+    QuickfixJump {
+        index: Option<usize>,
+    },
+    LoclistOpen,
+    LoclistClose,
+    LoclistNext {
+        count: usize,
+    },
+    LoclistPrev {
+        count: usize,
+    },
+    LoclistList,
+    LoclistJump {
+        index: Option<usize>,
+    },
+    Grep {
+        pattern: String,
+        local: bool,
+    },
+    QuickfixExpr {
+        expr: Option<String>,
+        local: bool,
+    },
+    DiffThis,
+    DiffOff {
+        all: bool,
+    },
+    DiffSplit {
+        path: Option<String>,
+        direction: SplitDirection,
+    },
+    DiffGet,
+    DiffPut,
+    DiffUpdate,
     Noop,
     Unknown(String),
+}
+
+fn parse_optional_count(rest: Option<&str>, trimmed: &str) -> Result<usize, ExCommand> {
+    match rest {
+        None => Ok(1),
+        Some(s) => s
+            .parse::<usize>()
+            .map(|n| n.max(1))
+            .map_err(|_| ExCommand::Unknown(trimmed.to_owned())),
+    }
+}
+
+fn parse_optional_index(rest: Option<&str>, trimmed: &str) -> Result<Option<usize>, ExCommand> {
+    match rest {
+        None => Ok(None),
+        Some(s) => s
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|_| ExCommand::Unknown(trimmed.to_owned())),
+    }
 }
 
 impl ExCommand {
@@ -82,12 +146,100 @@ impl ExCommand {
             "tabn" | "tabnext" => Self::TabNext { count: 1 },
             "tabp" | "tabprev" | "tabprevious" => Self::TabPrev { count: 1 },
             "tabo" | "tabonly" | "tabo!" | "tabonly!" => Self::TabOnly,
-            "set" => match rest {
+            "set" | "setlocal" => match rest {
                 Some("wrap") => Self::SetWrap(Some(true)),
                 Some("nowrap") => Self::SetWrap(Some(false)),
                 Some("wrap!") => Self::SetWrap(None),
+                Some("spell") => Self::SetSpell(Some(true)),
+                Some("nospell") => Self::SetSpell(Some(false)),
+                Some("spell!") => Self::SetSpell(None),
                 _ => Self::Unknown(trimmed.to_owned()),
             },
+            "copen" | "cope" => Self::QuickfixOpen,
+            "cclose" | "ccl" => Self::QuickfixClose,
+            "cn" | "cnext" => match parse_optional_count(rest, trimmed) {
+                Ok(count) => Self::QuickfixNext { count },
+                Err(unknown) => unknown,
+            },
+            "cp" | "cprev" | "cprevious" => match parse_optional_count(rest, trimmed) {
+                Ok(count) => Self::QuickfixPrev { count },
+                Err(unknown) => unknown,
+            },
+            "cl" | "clist" => Self::QuickfixList,
+            "cc" => match parse_optional_index(rest, trimmed) {
+                Ok(index) => Self::QuickfixJump { index },
+                Err(unknown) => unknown,
+            },
+            "lopen" | "lope" => Self::LoclistOpen,
+            "lclose" | "lcl" => Self::LoclistClose,
+            "ln" | "lnext" => match parse_optional_count(rest, trimmed) {
+                Ok(count) => Self::LoclistNext { count },
+                Err(unknown) => unknown,
+            },
+            "lp" | "lprev" | "lprevious" => match parse_optional_count(rest, trimmed) {
+                Ok(count) => Self::LoclistPrev { count },
+                Err(unknown) => unknown,
+            },
+            "lli" | "llist" => Self::LoclistList,
+            "ll" => match parse_optional_index(rest, trimmed) {
+                Ok(index) => Self::LoclistJump { index },
+                Err(unknown) => unknown,
+            },
+            "grep" => match rest {
+                Some(pat) => Self::Grep {
+                    pattern: pat.to_owned(),
+                    local: false,
+                },
+                None => Self::Unknown(trimmed.to_owned()),
+            },
+            "lgrep" => match rest {
+                Some(pat) => Self::Grep {
+                    pattern: pat.to_owned(),
+                    local: true,
+                },
+                None => Self::Unknown(trimmed.to_owned()),
+            },
+            "cexpr" | "cgetexpr" => Self::QuickfixExpr {
+                expr: rest.map(ToOwned::to_owned),
+                local: false,
+            },
+            "lexpr" | "lgetexpr" => Self::QuickfixExpr {
+                expr: rest.map(ToOwned::to_owned),
+                local: true,
+            },
+            "diffthis" => Self::DiffThis,
+            "diffoff" => Self::DiffOff { all: false },
+            "diffoff!" => Self::DiffOff { all: true },
+            "diffsplit" | "diffs" => Self::DiffSplit {
+                path: rest.map(ToOwned::to_owned),
+                direction: SplitDirection::Horizontal,
+            },
+            "vdiffsplit" => Self::DiffSplit {
+                path: rest.map(ToOwned::to_owned),
+                direction: SplitDirection::Vertical,
+            },
+            "vert" | "vertical" => match rest {
+                Some(sub) => {
+                    let mut sub_parts = sub.splitn(2, char::is_whitespace);
+                    let sub_cmd = sub_parts.next().unwrap_or("");
+                    let sub_rest = sub_parts.next().map(str::trim).filter(|s| !s.is_empty());
+                    match sub_cmd {
+                        "diffsplit" | "diffs" => Self::DiffSplit {
+                            path: sub_rest.map(ToOwned::to_owned),
+                            direction: SplitDirection::Vertical,
+                        },
+                        "sp" | "split" => Self::Split {
+                            direction: SplitDirection::Vertical,
+                            path: sub_rest.map(ToOwned::to_owned),
+                        },
+                        _ => Self::Unknown(trimmed.to_owned()),
+                    }
+                }
+                None => Self::Unknown(trimmed.to_owned()),
+            },
+            "diffget" | "diffg" => Self::DiffGet,
+            "diffput" | "diffpu" => Self::DiffPut,
+            "diffupdate" | "diffu" => Self::DiffUpdate,
             _ => Self::Unknown(trimmed.to_owned()),
         }
     }

@@ -1073,6 +1073,20 @@ impl HostBootstrap {
                 ViewAction::TabOnly => {
                     self.state.workspace.tab_only()?;
                 }
+                ViewAction::SetVirtualLines { target_view, lines } => {
+                    let target = target_view
+                        .or_else(|| self.state.workspace.active_view_id())
+                        .ok_or(HostError::NoActiveView)?;
+                    let view = self
+                        .state
+                        .workspace
+                        .view_mut(target)
+                        .ok_or(CoreError::ViewNotFound(target))?;
+                    view.clear_virtual_lines();
+                    for vline in lines {
+                        view.add_virtual_line(vline);
+                    }
+                }
             }
         }
         if had_view_actions {
