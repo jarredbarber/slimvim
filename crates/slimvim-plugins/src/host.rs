@@ -356,6 +356,13 @@ impl HostBootstrap {
         &self.state.focus_router
     }
 
+    /// Synchronize `FocusRouter` with `workspace.active_view_id()` after external workspace mutations.
+    pub fn sync_focus_to_active_view(&mut self) {
+        self.state
+            .focus_router
+            .sync_active_view(self.state.workspace.active_view_id());
+    }
+
     #[must_use]
     pub const fn active_overlay(&self) -> Option<&OverlaySpec> {
         self.state.active_overlay.as_ref()

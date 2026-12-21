@@ -24,10 +24,12 @@ echo "=== 1. Building WASM package and running Node WASM verification ==="
 ./scripts/build-wasm.sh
 node --test tests/wasm/verify_wasm.mjs
 
-echo "=== 2. Running clippy, workspace tests, and building slimvim-daemon ==="
+echo "=== 2. Running clippy, workspace tests, and building slimvim-daemon + slimvim-macos ==="
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo test -p slimvim-macos --test tracer_bullet
 cargo build -p slimvim-daemon
+cargo build -p slimvim-macos --bin slimvim
 
 echo "=== 3. Typechecking, building web/, and running Playwright E2E ==="
 cd "$ROOT_DIR/web"
