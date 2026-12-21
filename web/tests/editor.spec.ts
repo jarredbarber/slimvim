@@ -43,6 +43,15 @@ test('WebGL2View full desktop UX: Vim typing/operators, splits, pointer/wheel, s
     });
     await page.waitForFunction(() => window.__slimvim?.getRowText(0).includes('pub fn greet'));
 
+    // Compact toolbar + workspace-relative path + external bold/italic fonts
+    const toolbarBox = await page.locator('.toolbar').boundingBox();
+    expect(toolbarBox).not.toBeNull();
+    expect(toolbarBox!.height).toBeLessThanOrEqual(30);
+    await expect(page.locator('#file-uri')).toHaveText('main.rs');
+    const fetchedFonts = await page.evaluate(() => window.__slimvim!.fontUrlsFetched());
+    expect(fetchedFonts).toContain('/fonts/JetBrainsMono-Bold.ttf');
+    expect(fetchedFonts).toContain('/fonts/JetBrainsMono-Italic.ttf');
+
     // 1. Tree-sitter viewport syntax highlighting produces distinct glyph foreground colors matching ThemeTokens
     const glyphColors = await page.evaluate(() => window.__slimvim!.sampleVisibleGlyphColors());
     expect(glyphColors.length).toBeGreaterThanOrEqual(4);
@@ -172,6 +181,17 @@ test('WebGL2View full desktop UX: Vim typing/operators, splits, pointer/wheel, s
       const raw = window.__slimvim?.overlayJson();
       return Boolean(raw && raw.includes('helper_mod.rs'));
     });
+    const hasTranslucentFloat = await page.evaluate(() => {
+      const s = window.__slimvim!;
+      for (let i = 0; i < s.layerCount(); i += 1) {
+        if (s.layerHasBlend(i)) return true;
+      }
+      return false;
+    });
+    expect(hasTranslucentFloat).toBe(true);
+    await waitForAnimationFrames(page, 2);
+    const floatStats = await sampleCanvasUniqueColors(page, { width: 500, height: 300 });
+    expect(floatStats.glError).toBe(0);
     await page.keyboard.type('helper_m', { delay: 5 });
     await page.waitForFunction(() => {
       const raw = window.__slimvim?.overlayJson();

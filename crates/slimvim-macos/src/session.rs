@@ -16,7 +16,8 @@ use slimvim_protocol::{
 };
 use slimvim_render::atlas::GlyphAtlas;
 use slimvim_render::frame::{
-    RenderFrame, ensure_view_cursor_visible, sync_workspace_viewports,
+    FrameContext, RenderFrame, ensure_view_cursor_visible, format_display_path,
+    sync_workspace_viewports,
 };
 use slimvim_system::{SystemBridge, SystemError, SystemProvider, WriteCasResult};
 use thiserror::Error;
@@ -64,6 +65,7 @@ pub struct EditorSession {
     font_size_css: f32,
     line_height: f32,
     status_override: Option<String>,
+    workspace_root: Option<String>,
 }
 
 impl EditorSession {
@@ -148,6 +150,13 @@ impl EditorSession {
             _ => None,
         };
 
+        let ws_root_str = workspace_root.map(|p| {
+            std::fs::canonicalize(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .to_string_lossy()
+                .into_owned()
+        });
+
         let mut session = Self {
             host,
             atlas,
@@ -163,9 +172,20 @@ impl EditorSession {
             font_size_css,
             line_height,
             status_override: None,
+            workspace_root: ws_root_str,
         };
         session.rebuild_frame();
         Ok(session)
+    }
+
+    pub fn set_styled_fonts(
+        &mut self,
+        bold_font: Option<&[u8]>,
+        italic_font: Option<&[u8]>,
+    ) -> Result<(), SessionError> {
+        self.atlas.set_styled_fonts(bold_font, italic_font)?;
+        self.rebuild_frame();
+        Ok(())
     }
 
     #[must_use]
@@ -228,12 +248,13 @@ impl EditorSession {
             .active_view()
             .and_then(|v| self.host.workspace().buffer(v.buffer_id))
             .map_or("mem://scratch", |b| b.uri().as_str());
+        let display_path = format_display_path(uri, self.workspace_root.as_deref());
         let dirty = if self.is_dirty() { " [+]" } else { "" };
         let mode = self.host.active_mode();
         if let Some(status) = self.status_text() {
-            format!("slimvim — {uri}{dirty} [{mode}] — {status}")
+            format!("slimvim — {display_path}{dirty} [{mode}] — {status}")
         } else {
-            format!("slimvim — {uri}{dirty} [{mode}]")
+            format!("slimvim — {display_path}{dirty} [{mode}]")
         }
     }
 
@@ -595,10 +616,27 @@ impl EditorSession {
     }
 
     pub fn rebuild_frame(&mut self) {
-        let tokens = self.host.theme().tokens().clone();
-        self.frame.rebuild(
+        let pending_op = self
+            .host
+            .keymap_resolver()
+            .pending_operator()
+            .map(|p| p.operator.as_str());
+        let status_msg = self
+            .status_override
+            .as_deref()
+            .or_else(|| self.host.status_message());
+        let ctx = FrameContext {
+            active_mode: self.host.active_mode(),
+            pending_operator: pending_op,
+            status_message: status_msg,
+            active_overlay: self.host.active_overlay(),
+            read_only: false,
+            workspace_root: self.workspace_root.as_deref(),
+        };
+        self.frame.rebuild_with_context(
             self.host.workspace(),
-            &tokens,
+            self.host.theme(),
+            &ctx,
             &mut self.atlas,
             self.width_px,
             self.height_px,

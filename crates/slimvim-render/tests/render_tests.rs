@@ -17,10 +17,11 @@ use slimvim_render::atlas::{
 use slimvim_render::frame::{
     FrameContext, GLYPH_STRIDE_FLOATS, HitTarget, LayerKind, QUAD_STRIDE_FLOATS, RenderClipRect,
     RenderFrame, SplitLayout, compute_split_layout, cursor_line_and_display_col,
+    format_display_path,
 };
 use slimvim_render::primitives::{
-    PRIMITIVE_STRIDE_FLOATS, PrimitiveMetrics, UnderlineStyle, emit_box_or_block,
-    emit_strikethrough, emit_underline, is_box_or_block,
+    PRIM_ROUNDED_BORDER, PRIMITIVE_STRIDE_FLOATS, PrimitiveMetrics, UnderlineStyle,
+    emit_box_or_block, emit_rounded_border, emit_strikethrough, emit_underline, is_box_or_block,
 };
 use slimvim_render::shaper::{
     RenderCell, ShapeFaces, ShapedPlacement, shape_row_cells, shape_run_rustybuzz_for_test,
@@ -896,6 +897,7 @@ fn render_frame_packs_command_line_picker_overlay_and_status_bar() {
         status_message: Some("Ready"),
         active_overlay: Some(&cmd_overlay),
         read_only: false,
+        workspace_root: None,
     };
     frame.rebuild_with_context(&ws, &theme, &cmd_ctx, &mut atlas, 800, 600);
     assert!(frame.status_text().contains("COMMAND"));
@@ -907,6 +909,7 @@ fn render_frame_packs_command_line_picker_overlay_and_status_bar() {
         .iter()
         .find(|l| l.kind == LayerKind::Overlay)
         .expect("expected CommandLine overlay layer");
+    assert!(!cmd_layer.has_blend, "CommandLine must not set has_blend");
     assert!(cmd_layer.bg.count > 0);
     assert!(cmd_layer.glyph.count > 0);
     assert!(cmd_layer.overlay.count > 0);
@@ -918,6 +921,7 @@ fn render_frame_packs_command_line_picker_overlay_and_status_bar() {
         status_message: Some("a very long transient status message that exceeds the viewport"),
         active_overlay: None,
         read_only: false,
+        workspace_root: None,
     };
     frame.rebuild_with_context(&ws, &theme, &long_ctx, &mut atlas, 400, 300);
     assert!(frame.status_text().contains("Ln 1, Col 4"));
@@ -950,6 +954,7 @@ fn render_frame_packs_command_line_picker_overlay_and_status_bar() {
         status_message: None,
         active_overlay: Some(&picker_overlay),
         read_only: false,
+        workspace_root: None,
     };
     frame.rebuild_with_context(&ws, &theme, &picker_ctx, &mut atlas, 800, 600);
     let picker_layer = frame
@@ -957,7 +962,9 @@ fn render_frame_packs_command_line_picker_overlay_and_status_bar() {
         .iter()
         .find(|l| l.kind == LayerKind::Overlay)
         .expect("expected Picker overlay layer");
+    assert!(picker_layer.has_blend, "Picker floating overlay must set has_blend");
     assert!(picker_layer.bg.count >= 2, "expected modal bg + selected row bg");
+    assert!(picker_layer.primitive.count >= 1, "expected rounded border primitive");
     assert!(picker_layer.glyph.count > 10, "expected title + prompt + candidate glyphs");
     assert!(picker_layer.overlay.count > 0, "expected input cursor");
 }
@@ -993,6 +1000,7 @@ fn folded_summary_end_of_line_cursor_placed_before_fold_badge() {
         status_message: None,
         active_overlay: None,
         read_only: false,
+        workspace_root: None,
     };
     frame.rebuild_with_context(&ws, &theme, &ctx, &mut atlas, 800, 600);
 
@@ -1193,4 +1201,157 @@ fn visual_block_mode_renders_status_badge_and_multiline_selection_highlight() {
     );
     assert_eq!(frame.cursor_visual_row, Some(2));
     assert_eq!(frame.cursor_visual_col, Some(frame.gutter_cols + 2));
+}
+
+#[test]
+fn styled_bold_and_italic_fonts_shape_and_rasterize_distinct_glyphs() {
+    let primary = load_primary_font();
+    let bold = fs::read(font_path("JetBrainsMono-Bold.ttf")).expect("read JetBrainsMono-Bold.ttf");
+    let italic =
+        fs::read(font_path("JetBrainsMono-Italic.ttf")).expect("read JetBrainsMono-Italic.ttf");
+
+    // Validation rejects invalid bold/italic bytes
+    assert_eq!(
+        GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0)
+            .unwrap()
+            .with_styled_fonts(Some(b"bad"), None)
+            .err(),
+        Some(RenderError::InvalidBoldFont)
+    );
+    assert_eq!(
+        GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0)
+            .unwrap()
+            .with_styled_fonts(None, Some(b""))
+            .err(),
+        Some(RenderError::InvalidItalicFont)
+    );
+
+    // Fallback synthetic embolden/skew works without styled font bytes
+    let mut synth_atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    assert!(!synth_atlas.has_bold_font());
+    assert!(!synth_atlas.has_italic_font());
+    let synth_g = synth_atlas.get_or_rasterize_glyph(GlyphKey {
+        font_id: FONT_PRIMARY,
+        glyph_id: synth_atlas.ascii_glyph_id(b'a'),
+        bold: true,
+        italic: true,
+    });
+    assert!(synth_g.width > 0 && synth_g.height > 0);
+
+    // Real bold + italic fonts attach cleanly and shape syntax-styled rows
+    let mut styled_atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0)
+        .unwrap()
+        .with_styled_fonts(Some(&bold), Some(&italic))
+        .unwrap();
+    assert!(styled_atlas.has_bold_font());
+    assert!(styled_atlas.has_italic_font());
+
+    let faces = ShapeFaces::new(&styled_atlas);
+    let cells = vec![
+        RenderCell {
+            text: "f".to_owned(),
+            fg: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
+            bg: RgbaColor::rgb(0x00, 0x00, 0x00),
+            sp: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
+            bold: true,
+            italic: false,
+            underline: UnderlineStyle::None,
+            strikethrough: false,
+        },
+        RenderCell {
+            text: "a".to_owned(),
+            fg: RgbaColor::rgb(0x88, 0x88, 0x88),
+            bg: RgbaColor::rgb(0x00, 0x00, 0x00),
+            sp: RgbaColor::rgb(0x88, 0x88, 0x88),
+            bold: false,
+            italic: true,
+            underline: UnderlineStyle::None,
+            strikethrough: false,
+        },
+    ];
+    let mut out = Vec::new();
+    let mut scratch = None;
+    shape_row_cells(
+        &cells,
+        styled_atlas.cell_width,
+        None,
+        &styled_atlas,
+        &faces,
+        &mut scratch,
+        &mut out,
+    );
+    assert_eq!(out.len(), 2);
+    assert!(out[0].bold && !out[0].italic);
+    assert!(!out[1].bold && out[1].italic);
+
+    let reg_a = styled_atlas.get_or_rasterize_glyph(GlyphKey {
+        font_id: FONT_PRIMARY,
+        glyph_id: styled_atlas.ascii_glyph_id_styled(b'a', false, false),
+        bold: false,
+        italic: false,
+    });
+    let ital_a = styled_atlas.get_or_rasterize_glyph(GlyphKey {
+        font_id: FONT_PRIMARY,
+        glyph_id: out[1].glyph_id,
+        bold: false,
+        italic: true,
+    });
+    assert!(reg_a.width > 0 && ital_a.width > 0);
+    assert_ne!(
+        (reg_a.u0, reg_a.v0),
+        (ital_a.u0, ital_a.v0),
+        "italic glyph must occupy its own atlas entry"
+    );
+
+    // Rounded border primitive helper emits PRIM_ROUNDED_BORDER
+    let mut prims = Vec::new();
+    emit_rounded_border([10.0, 20.0, 120.0, 60.0], 4.0, 1.5, [1.0; 4], &mut prims);
+    assert_eq!(prims.len(), PRIMITIVE_STRIDE_FLOATS);
+    assert_eq!(prims[8], PRIM_ROUNDED_BORDER);
+}
+
+#[test]
+fn format_display_path_and_statusline_use_workspace_relative_paths() {
+    assert_eq!(
+        format_display_path("file:///repo/src/main.rs", Some("file:///repo")),
+        "src/main.rs"
+    );
+    assert_eq!(
+        format_display_path("file:///repo/src/main.rs", Some("/repo/")),
+        "src/main.rs"
+    );
+    assert_eq!(
+        format_display_path("mem://scratch", Some("file:///repo")),
+        "mem://scratch"
+    );
+    assert_eq!(
+        format_display_path("file:///other/foo.rs", Some("file:///repo")),
+        "/other/foo.rs"
+    );
+
+    let primary = load_primary_font();
+    let mut atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let theme = ResolvedTheme::default();
+    let mut ws = Workspace::new();
+    let uri = Uri::parse("file:///workspace/crates/app/src/lib.rs").unwrap();
+    ws.open_buffer(uri, "pub fn hi() {}", None, Some(SyntaxLanguage::Rust))
+        .unwrap();
+
+    let mut frame = RenderFrame::default();
+    let ctx = FrameContext {
+        active_mode: "normal",
+        workspace_root: Some("file:///workspace"),
+        ..FrameContext::default()
+    };
+    frame.rebuild_with_context(&ws, &theme, &ctx, &mut atlas, 900, 600);
+    assert!(
+        frame.status_text().contains("crates/app/src/lib.rs"),
+        "expected relative path in statusline: {}",
+        frame.status_text()
+    );
+    assert!(
+        !frame.status_text().contains("file:///workspace"),
+        "statusline should not show raw file:// workspace prefix: {}",
+        frame.status_text()
+    );
 }

@@ -1686,3 +1686,58 @@ fn editor_engine_file_browser_overlay_pointer_and_wheel_routing() {
     assert!(engine.pointer_down(2.0, 2.0, 0, false, false, false));
     assert!(engine.active_overlay().is_none());
 }
+
+#[test]
+fn editor_engine_styled_fonts_display_path_and_overlay_has_blend() {
+    let primary = load_primary_font();
+    let bold_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/public/fonts/JetBrainsMono-Bold.ttf");
+    let italic_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/public/fonts/JetBrainsMono-Italic.ttf");
+    let bold = fs::read(bold_path).expect("read JetBrainsMono-Bold.ttf");
+    let italic = fs::read(italic_path).expect("read JetBrainsMono-Italic.ttf");
+
+    let mut engine = EditorEngine::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    engine
+        .set_styled_fonts(Some(&bold), Some(&italic))
+        .unwrap();
+    engine.set_workspace_root("file:///workspace").unwrap();
+    engine
+        .open_document(
+            "file:///workspace/src/main.rs",
+            "pub fn main() {}\n// note\n",
+            None,
+            Some("rust"),
+        )
+        .unwrap();
+    engine.resize(800, 500);
+
+    assert_eq!(engine.active_display_path().as_deref(), Some("src/main.rs"));
+    assert!(engine.status_line_text().contains("src/main.rs"));
+    assert!(!engine.status_line_text().contains("file:///workspace"));
+
+    // CommandLine overlay does NOT set has_blend
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char(':')), 10.0)
+            .unwrap()
+    );
+    assert!(
+        engine.layers().iter().all(|l| !l.has_blend),
+        "CommandLine layer must not set has_blend"
+    );
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Escape), 20.0)
+            .unwrap()
+    );
+
+    // Picker floating overlay sets has_blend = true on its Overlay layer
+    assert!(engine.dispatch_command("picker.files", &[], 30.0).unwrap());
+    let overlay_layer = engine
+        .layers()
+        .iter()
+        .find(|l| l.kind == slimvim_render::frame::LayerKind::Overlay)
+        .expect("expected Picker overlay layer");
+    assert!(overlay_layer.has_blend);
+}
