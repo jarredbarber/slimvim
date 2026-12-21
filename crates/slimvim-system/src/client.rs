@@ -16,12 +16,11 @@ use crate::provider::{
     BoxFuture, ListResult, ReadResult, RenameResult, SystemError, SystemEvent, SystemProvider,
     SystemStream, WriteCasResult,
 };
+use crate::{DEFAULT_MAX_FILE_BYTES, ws_payload_limit};
 
 const OUTBOUND_CHANNEL_CAP: usize = 512;
-const STREAM_CHANNEL_CAP: usize = 256;
+pub const STREAM_CHANNEL_CAP: usize = 256;
 const EVENTS_CHANNEL_CAP: usize = 512;
-const DEFAULT_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const MIN_WS_PAYLOAD_LIMIT: usize = 32 * 1024 * 1024;
 
 enum PendingEntry {
     Unary(oneshot::Sender<Result<SystemResponse, SystemError>>),
@@ -53,14 +52,11 @@ impl SystemClient {
         url: &str,
         max_file_bytes: u64,
     ) -> Result<Self, SystemError> {
-        let ws_payload_limit = usize::try_from(max_file_bytes)
-            .unwrap_or(usize::MAX)
-            .saturating_mul(2)
-            .max(MIN_WS_PAYLOAD_LIMIT);
+        let limit = ws_payload_limit(max_file_bytes);
 
         let ws_config = WebSocketConfig::default()
-            .max_message_size(Some(ws_payload_limit))
-            .max_frame_size(Some(ws_payload_limit));
+            .max_message_size(Some(limit))
+            .max_frame_size(Some(limit));
 
         let (ws_stream, _resp) =
             tokio_tungstenite::connect_async_with_config(url, Some(ws_config), false)
@@ -81,7 +77,7 @@ impl SystemClient {
                     break;
                 }
             }
-            fail_all_pending(&writer_pending, &close_reason).await;
+            fail_all_pending(&writer_pending, &close_reason);
         });
 
         let reader_pending = Arc::clone(&pending);
@@ -97,7 +93,7 @@ impl SystemClient {
                                 continue;
                             }
                         };
-                        handle_inbound_envelope(envelope, &reader_pending, &reader_events).await;
+                        handle_inbound_envelope(envelope, &reader_pending, &reader_events);
                     }
                     Some(Ok(Message::Close(_))) => {
                         break "WebSocket closed by server".to_owned();
@@ -113,7 +109,7 @@ impl SystemClient {
                     }
                 }
             };
-            fail_all_pending(&reader_pending, &close_reason).await;
+            fail_all_pending(&reader_pending, &close_reason);
         });
 
         Ok(Self {
@@ -171,7 +167,9 @@ impl SystemClient {
         let text = serde_json::to_string(&envelope)
             .map_err(|err| SystemError::Transport(format!("failed to serialize request: {err}")))?;
 
-        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
+        // Reserve 1 extra slot so slow-consumer overflow or terminal cancellation
+        // can deliver an explicit error without awaiting on a full channel.
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP + 1);
         {
             let mut guard = self
                 .pending
@@ -233,7 +231,7 @@ impl Drop for SystemClient {
     }
 }
 
-async fn handle_inbound_envelope(
+fn handle_inbound_envelope(
     envelope: SystemResponseEnvelope,
     pending: &Arc<Mutex<PendingState>>,
     events_tx: &broadcast::Sender<SystemEvent>,
@@ -295,7 +293,24 @@ async fn handle_inbound_envelope(
             let _ = tx.send(Ok(envelope.response));
         }
         Action::Stream(tx) => {
-            if tx.send(Ok(envelope.response)).await.is_err() {
+            if tx.capacity() <= 1 && !is_terminal {
+                warn!("stream {req_id:?} consumer lagged; tearing down stream");
+                let _ = tx.try_send(Err(SystemError::Transport(format!(
+                    "stream {req_id:?} slow consumer overflow (exceeded {STREAM_CHANNEL_CAP} buffered messages)"
+                ))));
+                let mut guard = pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.entries.remove(&req_id);
+            } else if let Err(err) = tx.try_send(Ok(envelope.response)) {
+                match err {
+                    mpsc::error::TrySendError::Full(_) => {
+                        warn!("stream {req_id:?} channel full; tearing down stream");
+                    }
+                    mpsc::error::TrySendError::Closed(_) => {
+                        debug!("stream {req_id:?} receiver dropped; removing pending entry");
+                    }
+                }
                 let mut guard = pending
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -308,7 +323,7 @@ async fn handle_inbound_envelope(
     }
 }
 
-async fn fail_all_pending(pending: &Arc<Mutex<PendingState>>, reason: &str) {
+fn fail_all_pending(pending: &Arc<Mutex<PendingState>>, reason: &str) {
     let drained = {
         let mut guard = pending
             .lock()
@@ -326,7 +341,7 @@ async fn fail_all_pending(pending: &Arc<Mutex<PendingState>>, reason: &str) {
                 let _ = tx.send(Err(err));
             }
             PendingEntry::Stream(tx) => {
-                let _ = tx.send(Err(err)).await;
+                let _ = tx.try_send(Err(err));
             }
         }
     }
@@ -569,7 +584,7 @@ impl SystemProvider for SystemClient {
                                 let _ = tx.send(Err(SystemError::Canceled));
                             }
                             PendingEntry::Stream(tx) => {
-                                let _ = tx.send(Err(SystemError::Canceled)).await;
+                                let _ = tx.try_send(Err(SystemError::Canceled));
                             }
                         }
                     }
