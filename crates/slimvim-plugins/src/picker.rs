@@ -1,7 +1,10 @@
 use crate::context::{OverlayItem, OverlayKind, OverlaySpec, PluginContext, ViewAction};
 use crate::fuzzy::{FuzzyScratch, PreparedCandidate, PreparedQuery};
 use crate::host::FocusTarget;
-use crate::plugin::{Plugin, PluginDispatch, infer_language_id, parent_dir_uri};
+use crate::plugin::{
+    Plugin, PluginDispatch, clamp_index_delta, infer_language_id, parse_dir_uri,
+    relative_path_from_root, resolve_workspace_dir, wrap_index_delta,
+};
 use slimvim_core::{DeleteDirection, EditIntent, KeyCode, TextIntent};
 use slimvim_protocol::{
     FileMetadata, KeymapBinding, RequestId, SearchMatch, SystemRequest, SystemResponse, Uri,
@@ -141,34 +144,15 @@ impl PickerPlugin {
     }
 
     fn effective_root_uri(&self, ctx: &PluginContext<'_>) -> Option<Uri> {
-        if let Some(root) = &self.root_uri {
-            return Some(root.clone());
-        }
-        if let Some(buf) = ctx.active_buffer()
-            && buf.uri().is_file()
-        {
-            return parent_dir_uri(buf.uri());
-        }
-        for buf_id in ctx.workspace().buffer_ids() {
-            if let Some(buf) = ctx.workspace().buffer(buf_id)
-                && buf.uri().is_file()
-            {
-                return parent_dir_uri(buf.uri());
-            }
-        }
-        None
+        resolve_workspace_dir(self.root_uri.as_ref(), ctx)
     }
 
     fn display_rel_path(&self, uri: &Uri) -> String {
-        if let Some(root) = &self.root_uri {
-            let root_path = root.path().trim_end_matches('/');
-            let uri_path = uri.path();
-            if let Some(rest) = uri_path.strip_prefix(root_path) {
-                let trimmed = rest.trim_start_matches('/');
-                if !trimmed.is_empty() {
-                    return trimmed.to_owned();
-                }
-            }
+        if let Some(root) = &self.root_uri
+            && let Some(rel) = relative_path_from_root(uri, root)
+            && !rel.is_empty()
+        {
+            return rel.to_owned();
         }
         if uri.is_file() {
             uri.path().trim_start_matches('/').to_owned()
@@ -388,14 +372,7 @@ impl PickerPlugin {
         if !self.is_open || self.visible_targets.is_empty() {
             return;
         }
-        let len = self.visible_targets.len();
-        let next = if delta >= 0 {
-            self.selected_index.saturating_add(delta.unsigned_abs()) % len
-        } else {
-            let back = delta.unsigned_abs() % len;
-            (self.selected_index + len - back) % len
-        };
-        self.selected_index = next;
+        self.selected_index = wrap_index_delta(self.selected_index, self.visible_targets.len(), delta);
         self.refresh_overlay(ctx);
     }
 
@@ -487,8 +464,11 @@ impl Plugin for PickerPlugin {
         let Some(obj) = settings.and_then(|v| v.as_object()) else {
             return;
         };
-        if let Some(root_str) = obj.get("root_uri").and_then(|v| v.as_str())
-            && let Ok(uri) = Uri::parse(root_str)
+        if let Some(root_str) = obj
+            .get("root_uri")
+            .or_else(|| obj.get("workspace_root"))
+            .and_then(|v| v.as_str())
+            && let Some(uri) = parse_dir_uri(root_str)
         {
             self.root_uri = Some(uri);
         }
@@ -592,8 +572,7 @@ impl Plugin for PickerPlugin {
             }
             "picker.files" => {
                 if let Some(arg) = args.first()
-                    && let Ok(uri) = Uri::parse(arg)
-                    && uri.is_file()
+                    && let Some(uri) = parse_dir_uri(arg)
                 {
                     self.root_uri = Some(uri);
                 }
@@ -642,14 +621,8 @@ impl Plugin for PickerPlugin {
                     && !self.visible_targets.is_empty()
                     && let Some(delta) = args.first().and_then(|s| s.parse::<isize>().ok())
                 {
-                    let len = self.visible_targets.len();
-                    self.selected_index = if delta >= 0 {
-                        self.selected_index
-                            .saturating_add(delta.unsigned_abs())
-                            .min(len.saturating_sub(1))
-                    } else {
-                        self.selected_index.saturating_sub(delta.unsigned_abs())
-                    };
+                    self.selected_index =
+                        clamp_index_delta(self.selected_index, self.visible_targets.len(), delta);
                     self.refresh_overlay(ctx);
                 }
                 PluginDispatch::Handled

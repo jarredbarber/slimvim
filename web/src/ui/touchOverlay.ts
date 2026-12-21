@@ -17,6 +17,7 @@ export interface OverlaySpecDto {
 
 export interface TouchOverlayCallbacks {
   onCommand: (name: string, args?: string[]) => void;
+  onCommands?: (commands: ReadonlyArray<readonly [string, string[]?]>) => void;
   onKeyChord: (key: string) => void;
   onClose: () => void;
 }
@@ -127,6 +128,16 @@ export class TouchOverlayController {
     this.listEl = null;
     this.actionButtons.clear();
     this.root.classList.remove('lsp-overlay--touch');
+  }
+
+  private dispatchCommands(commands: ReadonlyArray<readonly [string, string[]?]>): void {
+    if (this.callbacks.onCommands) {
+      this.callbacks.onCommands(commands);
+    } else {
+      for (const [name, args] of commands) {
+        this.callbacks.onCommand(name, args);
+      }
+    }
   }
 
   private dismissCurrentOverlay(): void {
@@ -428,6 +439,9 @@ export class TouchOverlayController {
     subMode: FileBrowserSubMode,
     isReadOnly: boolean,
   ): void {
+    const confirmBtn = this.actionButtons.get('confirm');
+    if (confirmBtn) confirmBtn.disabled = isReadOnly;
+
     if (subMode !== 'browse') return;
     const hasParent = spec.items.some((item) => item.label === '../');
     const selected = spec.items[spec.selected_index] ?? null;
@@ -482,6 +496,9 @@ export class TouchOverlayController {
       const mainBtn = document.createElement('button');
       mainBtn.type = 'button';
       mainBtn.className = 'touch-overlay-item-main';
+      if (isSettings && item.id === 'save' && isReadOnly) {
+        mainBtn.disabled = true;
+      }
 
       const labelSpan = document.createElement('span');
       labelSpan.className = 'touch-overlay-item-label';
@@ -497,19 +514,28 @@ export class TouchOverlayController {
 
       mainBtn.addEventListener('click', () => {
         if (isFileBrowser) {
-          this.callbacks.onCommand('file_browser.select_index', [String(idx)]);
-          this.callbacks.onCommand('file_browser.activate');
+          this.dispatchCommands([
+            ['file_browser.select_index', [String(idx)]],
+            ['file_browser.activate'],
+          ]);
         } else if (isPicker) {
-          this.callbacks.onCommand('picker.select_index', [String(idx)]);
-          this.callbacks.onCommand('picker.confirm');
+          this.dispatchCommands([
+            ['picker.select_index', [String(idx)]],
+            ['picker.confirm'],
+          ]);
         } else if (isSettings) {
-          this.callbacks.onCommand('settings.select_index', [String(idx)]);
           if (item.id === 'save') {
             if (!isReadOnly) {
-              this.callbacks.onCommand('settings.save');
+              this.dispatchCommands([
+                ['settings.select_index', [String(idx)]],
+                ['settings.save'],
+              ]);
             }
           } else {
-            this.callbacks.onCommand('settings.activate');
+            this.dispatchCommands([
+              ['settings.select_index', [String(idx)]],
+              ['settings.activate'],
+            ]);
           }
         }
       });
@@ -533,8 +559,10 @@ export class TouchOverlayController {
           toggleBtn.textContent = 'Toggle';
           toggleBtn.addEventListener('click', (ev) => {
             ev.stopPropagation();
-            this.callbacks.onCommand('settings.select_index', [String(idx)]);
-            this.callbacks.onCommand('settings.activate');
+            this.dispatchCommands([
+              ['settings.select_index', [String(idx)]],
+              ['settings.activate'],
+            ]);
           });
           rowActions.appendChild(toggleBtn);
           li.appendChild(rowActions);
@@ -550,8 +578,10 @@ export class TouchOverlayController {
           decBtn.textContent = '-';
           decBtn.addEventListener('click', (ev) => {
             ev.stopPropagation();
-            this.callbacks.onCommand('settings.select_index', [String(idx)]);
-            this.callbacks.onCommand('settings.adjust', ['-1']);
+            this.dispatchCommands([
+              ['settings.select_index', [String(idx)]],
+              ['settings.adjust', ['-1']],
+            ]);
           });
 
           const incBtn = document.createElement('button');
@@ -562,8 +592,10 @@ export class TouchOverlayController {
           incBtn.textContent = '+';
           incBtn.addEventListener('click', (ev) => {
             ev.stopPropagation();
-            this.callbacks.onCommand('settings.select_index', [String(idx)]);
-            this.callbacks.onCommand('settings.adjust', ['1']);
+            this.dispatchCommands([
+              ['settings.select_index', [String(idx)]],
+              ['settings.adjust', ['1']],
+            ]);
           });
 
           rowActions.append(decBtn, incBtn);
@@ -580,8 +612,10 @@ export class TouchOverlayController {
         renBtn.textContent = 'Ren';
         renBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();
-          this.callbacks.onCommand('file_browser.select_index', [String(idx)]);
-          this.callbacks.onCommand('file_browser.action', ['rename']);
+          this.dispatchCommands([
+            ['file_browser.select_index', [String(idx)]],
+            ['file_browser.action', ['rename']],
+          ]);
         });
 
         const delBtn = document.createElement('button');
@@ -591,8 +625,10 @@ export class TouchOverlayController {
         delBtn.textContent = 'Del';
         delBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();
-          this.callbacks.onCommand('file_browser.select_index', [String(idx)]);
-          this.callbacks.onCommand('file_browser.action', ['delete']);
+          this.dispatchCommands([
+            ['file_browser.select_index', [String(idx)]],
+            ['file_browser.action', ['delete']],
+          ]);
         });
 
         rowActions.append(renBtn, delBtn);

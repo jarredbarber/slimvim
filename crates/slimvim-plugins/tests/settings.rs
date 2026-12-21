@@ -398,3 +398,170 @@ fn settings_adjust_handles_extreme_isize_deltas_without_overflow() {
         assert_eq!(actual_min, expected_min, "min clamp for {id}");
     }
 }
+
+#[test]
+fn settings_save_reports_write_cas_conflict_and_system_errors() {
+    use slimvim_protocol::ConflictInfo;
+
+    let mut host = test_host_with_all_plugins("/workspace");
+    host.dispatch_command("settings.open", &[], 10)
+        .unwrap_or_else(|e| panic!("open: {e}"));
+
+    // 1. Read failure (non-NotFound) surfaces Settings read failed
+    host.dispatch_command("settings.save", &[], 11)
+        .unwrap_or_else(|e| panic!("save 1: {e}"));
+    let (read_id_err, _) = pop_request(&mut host);
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(read_id_err),
+            SystemResponse::Error(ProtocolError {
+                code: ErrorCode::PermissionDenied,
+                message: "read denied".to_owned(),
+                retryable: false,
+            }),
+        ),
+        12,
+    )
+    .unwrap_or_else(|e| panic!("read err: {e}"));
+    assert_eq!(
+        host.status_message(),
+        Some("Settings read failed: read denied")
+    );
+    assert!(host.drain_system_requests().is_empty());
+
+    // 2. WriteCasConflict surfaces Settings save conflict
+    host.dispatch_command("settings.save", &[], 20)
+        .unwrap_or_else(|e| panic!("save 2: {e}"));
+    let (read_id_2, _) = pop_request(&mut host);
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(read_id_2),
+            SystemResponse::Error(ProtocolError {
+                code: ErrorCode::NotFound,
+                message: "missing".to_owned(),
+                retryable: false,
+            }),
+        ),
+        21,
+    )
+    .unwrap_or_else(|e| panic!("read NotFound 2: {e}"));
+    let (write_id_2, _) = pop_request(&mut host);
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(write_id_2),
+            SystemResponse::WriteCasConflict(ConflictInfo {
+                uri: file_uri("/workspace/.slimvim.toml"),
+                expected_base: None,
+                current_base: Some(BaseRevision::new(10, "rev-disk")),
+                exists: true,
+                message: "stale revision".to_owned(),
+            }),
+        ),
+        22,
+    )
+    .unwrap_or_else(|e| panic!("WriteCasConflict: {e}"));
+    assert_eq!(
+        host.status_message(),
+        Some("Settings save conflict: stale revision")
+    );
+    // ConflictPlugin may enqueue its own Read on WriteCasConflict; drain before step 3.
+    let _ = host.drain_system_requests();
+
+    // 3. WriteCas Error surfaces Settings save failed
+    host.dispatch_command("settings.save", &[], 30)
+        .unwrap_or_else(|e| panic!("save 3: {e}"));
+    let (read_id_3, _) = pop_request(&mut host);
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(read_id_3),
+            SystemResponse::Error(ProtocolError {
+                code: ErrorCode::NotFound,
+                message: "missing".to_owned(),
+                retryable: false,
+            }),
+        ),
+        31,
+    )
+    .unwrap_or_else(|e| panic!("read NotFound 3: {e}"));
+    let (write_id_3, _) = pop_request(&mut host);
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(write_id_3),
+            SystemResponse::Error(ProtocolError {
+                code: ErrorCode::PermissionDenied,
+                message: "write denied".to_owned(),
+                retryable: false,
+            }),
+        ),
+        32,
+    )
+    .unwrap_or_else(|e| panic!("write err: {e}"));
+    assert_eq!(
+        host.status_message(),
+        Some("Settings save failed: write denied")
+    );
+}
+
+#[test]
+fn settings_root_slash_config_file_uri_and_live_viewport_sync() {
+    let mut ws = Workspace::new();
+    ws.open_buffer(
+        file_uri("/main.rs"),
+        "fn main() {}\n",
+        Some(BaseRevision::new(13, "sha-main")),
+        None,
+    )
+    .unwrap_or_else(|e| panic!("open buffer: {e}"));
+
+    let mut host = HostBootstrap::new(ws);
+    host.register_plugin(Box::new(ModeVimPlugin::new()), 0)
+        .unwrap_or_else(|e| panic!("mode_vim: {e}"));
+    host.register_plugin(
+        Box::new(SettingsPlugin::new().with_root_uri(file_uri("/"))),
+        0,
+    )
+    .unwrap_or_else(|e| panic!("settings: {e}"));
+
+    // 1. `file:///` root yields `file:///.slimvim.toml`
+    host.dispatch_command("settings.save", &[], 10)
+        .unwrap_or_else(|e| panic!("save: {e}"));
+    let (_, read_req) = pop_request(&mut host);
+    assert_eq!(
+        read_req,
+        SystemRequest::Read {
+            uri: Uri::parse("file:///.slimvim.toml").unwrap_or_else(|e| panic!("uri: {e}")),
+        }
+    );
+
+    // 2. When `plugin_settings["ui"]` already exists, `:set wrap` and `:set rnu` still sync into `settings.open`
+    let mut cfg = ConfigFile::default();
+    cfg.plugin_settings.insert(
+        "ui".to_owned(),
+        serde_json::json!({
+            "font_size": 16,
+            "soft_wrap": false,
+            "scrolloff": 0,
+            "relativenumber": false,
+        }),
+    );
+    host.apply_config(cfg, 20)
+        .unwrap_or_else(|e| panic!("apply_config: {e}"));
+
+    host.dispatch_command("vim.ex", &["set wrap".to_owned()], 30)
+        .unwrap_or_else(|e| panic!("set wrap: {e}"));
+    assert!(
+        host.workspace()
+            .active_view()
+            .is_some_and(|v| v.viewport.soft_wrap)
+    );
+
+    host.dispatch_command("settings.open", &[], 40)
+        .unwrap_or_else(|e| panic!("settings.open: {e}"));
+    let ov = host.active_overlay().unwrap_or_else(|| panic!("overlay"));
+    let wrap_detail = ov
+        .items
+        .iter()
+        .find(|i| i.id == "soft_wrap")
+        .and_then(|i| i.detail.as_deref());
+    assert_eq!(wrap_detail, Some("on"));
+}

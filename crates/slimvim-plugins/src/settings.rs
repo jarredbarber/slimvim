@@ -1,6 +1,9 @@
 use crate::context::{OverlayItem, OverlayKind, OverlaySpec, PluginContext, ViewAction};
 use crate::host::FocusTarget;
-use crate::plugin::{Plugin, PluginDispatch, parent_dir_uri};
+use crate::plugin::{
+    Plugin, PluginDispatch, clamp_index_delta, parse_dir_uri, resolve_workspace_dir,
+    wrap_index_delta,
+};
 use serde::{Deserialize, Serialize};
 use slimvim_config::serialize_config_toml;
 use slimvim_core::{EditIntent, KeyCode};
@@ -30,16 +33,6 @@ pub const DEFAULT_SOFT_WRAP: bool = false;
 pub const DEFAULT_SCROLLOFF: usize = 0;
 pub const MAX_SCROLLOFF: usize = 20;
 pub const DEFAULT_RELATIVENUMBER: bool = false;
-
-pub const COMPILED_PLUGIN_IDS: &[&str] = &[
-    "mode_vim",
-    "mode_touch",
-    "picker",
-    "lsp_client",
-    "clipboard",
-    "conflict",
-    "file_browser",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -299,43 +292,15 @@ impl SettingsPlugin {
     }
 
     fn effective_root_uri(&self, ctx: &PluginContext<'_>) -> Option<Uri> {
-        if let Some(root) = &self.root_uri {
-            return Some(root.clone());
-        }
-        for key in ["settings", "file_browser", "picker", "mode_vim"] {
-            if let Some(obj) = ctx
-                .config()
-                .plugin_settings
-                .get(key)
-                .and_then(|v| v.as_object())
-                && let Some(raw) = obj
-                    .get("workspace_root")
-                    .or_else(|| obj.get("root_uri"))
-                    .and_then(|v| v.as_str())
-                && let Some(uri) = parse_dir_uri(raw)
-            {
-                return Some(uri);
-            }
-        }
-        if let Some(buf) = ctx.active_buffer()
-            && buf.uri().is_file()
-        {
-            return parent_dir_uri(buf.uri());
-        }
-        for buf_id in ctx.workspace().buffer_ids() {
-            if let Some(buf) = ctx.workspace().buffer(buf_id)
-                && buf.uri().is_file()
-            {
-                return parent_dir_uri(buf.uri());
-            }
-        }
-        None
+        resolve_workspace_dir(self.root_uri.as_ref(), ctx)
     }
 
     fn config_file_uri(&self, ctx: &PluginContext<'_>) -> Option<Uri> {
         let root = self.effective_root_uri(ctx)?;
-        let base = root.as_str().trim_end_matches('/');
-        Uri::parse(&format!("{base}/.slimvim.toml")).ok()
+        if !root.is_file() {
+            return None;
+        }
+        Uri::file(&format!("{}/.slimvim.toml", root.path().trim_end_matches('/'))).ok()
     }
 
     fn current_ui(&self, ctx: &PluginContext<'_>) -> UiSettings {
@@ -354,7 +319,7 @@ impl SettingsPlugin {
             .selected_index
             .min(SETTINGS_ROWS.len().saturating_sub(1));
         let cfg = ctx.config().clone();
-        self.refresh_overlay_with(&cfg, None, ctx);
+        self.refresh_overlay_with(&cfg, None, None, ctx);
     }
 
     fn close_overlay(&mut self, ctx: &mut PluginContext<'_>) {
@@ -366,24 +331,13 @@ impl SettingsPlugin {
         if !self.is_open || SETTINGS_ROWS.is_empty() {
             return;
         }
-        let len = SETTINGS_ROWS.len();
-        let next = if wrap {
-            if delta >= 0 {
-                self.selected_index.saturating_add(delta.unsigned_abs()) % len
-            } else {
-                let back = delta.unsigned_abs() % len;
-                (self.selected_index + len - back) % len
-            }
-        } else if delta >= 0 {
-            self.selected_index
-                .saturating_add(delta.unsigned_abs())
-                .min(len.saturating_sub(1))
+        self.selected_index = if wrap {
+            wrap_index_delta(self.selected_index, SETTINGS_ROWS.len(), delta)
         } else {
-            self.selected_index.saturating_sub(delta.unsigned_abs())
+            clamp_index_delta(self.selected_index, SETTINGS_ROWS.len(), delta)
         };
-        self.selected_index = next;
         let cfg = ctx.config().clone();
-        self.refresh_overlay_with(&cfg, None, ctx);
+        self.refresh_overlay_with(&cfg, None, None, ctx);
     }
 
     fn adjust_selected(&mut self, delta: isize, wrap_numeric: bool, ctx: &mut PluginContext<'_>) {
@@ -406,13 +360,7 @@ impl SettingsPlugin {
                     .iter()
                     .position(|n| n.eq_ignore_ascii_case(cur_name))
                     .unwrap_or(0);
-                let len = names.len();
-                let next_idx = if step >= 0 {
-                    cur_idx.saturating_add(step.unsigned_abs()) % len
-                } else {
-                    let back = step.unsigned_abs() % len;
-                    (cur_idx + len - back) % len
-                };
+                let next_idx = wrap_index_delta(cur_idx, names.len(), step);
                 if let Some(&next_name) = names.get(next_idx)
                     && let Some(tokens) = builtin_colorscheme(next_name)
                 {
@@ -557,7 +505,7 @@ impl SettingsPlugin {
         }
 
         if self.is_open {
-            self.refresh_overlay_with(&cfg, plugin_override, ctx);
+            self.refresh_overlay_with(&cfg, Some(ui), plugin_override, ctx);
         }
     }
 
@@ -604,6 +552,16 @@ impl SettingsPlugin {
         let mut cfg = ctx.config().clone();
         let ui = self.current_ui(ctx);
         ui.apply_to_config(&mut cfg);
+        // Strip ephemeral machine-local workspace root keys injected at runtime.
+        for key in ["mode_vim", "picker", "file_browser", "settings"] {
+            if let Some(serde_json::Value::Object(map)) = cfg.plugin_settings.get_mut(key) {
+                map.remove("workspace_root");
+                map.remove("root_uri");
+                if map.is_empty() {
+                    cfg.plugin_settings.remove(key);
+                }
+            }
+        }
         let toml_text = match serialize_config_toml(&cfg) {
             Ok(raw) => raw,
             Err(err) => {
@@ -622,23 +580,25 @@ impl SettingsPlugin {
     fn refresh_overlay_with(
         &self,
         config: &ConfigFile,
+        ui_override: Option<UiSettings>,
         plugin_override: Option<(&'static str, bool)>,
         ctx: &mut PluginContext<'_>,
     ) {
         if !self.is_open {
             return;
         }
-        let mut ui = UiSettings::from_config(config);
-        if let Some(view) = ctx.active_view() {
-            // Prefer updated config when `ui` is explicitly set in config; if we just edited it,
-            // `config.plugin_settings["ui"]` already has the latest values.
-            if !config.plugin_settings.contains_key("ui") {
-                ui.soft_wrap = view.viewport.soft_wrap;
-                ui.scrolloff = view.viewport.scrolloff.min(MAX_SCROLLOFF);
-                ui.relativenumber = view.viewport.relativenumber;
+        let ui = match ui_override {
+            Some(override_ui) => override_ui.clamped(),
+            None => {
+                let mut ui = UiSettings::from_config(config);
+                if let Some(view) = ctx.active_view() {
+                    ui.soft_wrap = view.viewport.soft_wrap;
+                    ui.scrolloff = view.viewport.scrolloff.min(MAX_SCROLLOFF);
+                    ui.relativenumber = view.viewport.relativenumber;
+                }
+                ui.clamped()
             }
-        }
-        let ui = ui.clamped();
+        };
 
         let mut items = Vec::with_capacity(SETTINGS_ROWS.len());
         for &row in SETTINGS_ROWS {
@@ -764,7 +724,7 @@ impl Plugin for SettingsPlugin {
         }
         if self.is_open {
             let cfg = ctx.config().clone();
-            self.refresh_overlay_with(&cfg, None, ctx);
+            self.refresh_overlay_with(&cfg, None, None, ctx);
         }
     }
 
@@ -838,7 +798,7 @@ impl Plugin for SettingsPlugin {
                 {
                     self.selected_index = idx.min(SETTINGS_ROWS.len().saturating_sub(1));
                     let cfg = ctx.config().clone();
-                    self.refresh_overlay_with(&cfg, None, ctx);
+                    self.refresh_overlay_with(&cfg, None, None, ctx);
                 }
                 PluginDispatch::Handled
             }
@@ -925,7 +885,7 @@ impl Plugin for SettingsPlugin {
                     ctx.set_status_message(Some("Settings saved to .slimvim.toml".to_owned()));
                     if self.is_open {
                         let cfg = ctx.config().clone();
-                        self.refresh_overlay_with(&cfg, None, ctx);
+                        self.refresh_overlay_with(&cfg, None, None, ctx);
                     }
                 }
                 SystemResponse::WriteCasConflict(conflict) => {
@@ -943,17 +903,5 @@ impl Plugin for SettingsPlugin {
                 _ => {}
             }
         }
-    }
-}
-
-fn parse_dir_uri(raw: &str) -> Option<Uri> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.starts_with("file://") {
-        Uri::parse(trimmed).ok()
-    } else {
-        Uri::file(trimmed).ok()
     }
 }

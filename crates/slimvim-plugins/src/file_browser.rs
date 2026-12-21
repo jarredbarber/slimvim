@@ -1,7 +1,11 @@
 use crate::context::{OverlayItem, OverlayKind, OverlaySpec, PluginContext, ViewAction};
 use crate::fuzzy::{FuzzyScratch, PreparedCandidate, PreparedQuery};
 use crate::host::FocusTarget;
-use crate::plugin::{Plugin, PluginDispatch, infer_language_id, parent_dir_uri};
+use crate::plugin::{
+    Plugin, PluginDispatch, clamp_index_delta, infer_language_id, normalized_dir_path,
+    parent_dir_uri, parse_dir_uri, relative_path_from_root, resolve_workspace_dir,
+    wrap_index_delta,
+};
 use slimvim_core::{DeleteDirection, EditIntent, KeyCode, SplitDirection, TextIntent};
 use slimvim_protocol::{FileMetadata, KeymapBinding, RequestId, SystemRequest, SystemResponse, Uri};
 
@@ -116,22 +120,7 @@ impl FileBrowserPlugin {
     }
 
     fn effective_start_dir(&self, ctx: &PluginContext<'_>) -> Option<Uri> {
-        if let Some(root) = &self.root_uri {
-            return Some(root.clone());
-        }
-        if let Some(buf) = ctx.active_buffer()
-            && buf.uri().is_file()
-        {
-            return parent_dir_uri(buf.uri());
-        }
-        for buf_id in ctx.workspace().buffer_ids() {
-            if let Some(buf) = ctx.workspace().buffer(buf_id)
-                && buf.uri().is_file()
-            {
-                return parent_dir_uri(buf.uri());
-            }
-        }
-        None
+        resolve_workspace_dir(self.root_uri.as_ref(), ctx)
     }
 
     fn cancel_active_list(&mut self, ctx: &mut PluginContext<'_>) {
@@ -215,7 +204,7 @@ impl FileBrowserPlugin {
 
     fn clamp_to_root(&self, dir: Uri) -> Uri {
         if let Some(root) = &self.root_uri
-            && !is_within_root(&dir, root)
+            && relative_path_from_root(&dir, root).is_none()
         {
             return root.clone();
         }
@@ -226,7 +215,7 @@ impl FileBrowserPlugin {
         let current = self.current_dir.as_ref()?;
         if let Some(root) = &self.root_uri
             && (normalized_dir_path(current) == normalized_dir_path(root)
-                || !is_within_root(current, root))
+                || relative_path_from_root(current, root).is_none())
         {
             return None;
         }
@@ -247,18 +236,14 @@ impl FileBrowserPlugin {
         let Some(current) = &self.current_dir else {
             return "(no root)".to_owned();
         };
-        if let Some(root) = &self.root_uri {
-            let root_norm = normalized_dir_path(root);
-            let cur_norm = normalized_dir_path(current);
-            if cur_norm == root_norm {
-                return "/".to_owned();
-            }
-            if let Some(rest) = cur_norm.strip_prefix(root_norm) {
-                let rel = rest.trim_start_matches('/');
-                if !rel.is_empty() {
-                    return format!("{rel}/");
-                }
-            }
+        if let Some(root) = &self.root_uri
+            && let Some(rel) = relative_path_from_root(current, root)
+        {
+            return if rel.is_empty() {
+                "/".to_owned()
+            } else {
+                format!("{rel}/")
+            };
         }
         let path = current.path();
         if path.ends_with('/') {
@@ -371,21 +356,11 @@ impl FileBrowserPlugin {
             return;
         }
         let len = self.visible_entries.len();
-        let next = if wrap {
-            if delta >= 0 {
-                self.selected_index.saturating_add(delta.unsigned_abs()) % len
-            } else {
-                let back = delta.unsigned_abs() % len;
-                (self.selected_index + len - back) % len
-            }
-        } else if delta >= 0 {
-            self.selected_index
-                .saturating_add(delta.unsigned_abs())
-                .min(len.saturating_sub(1))
+        self.selected_index = if wrap {
+            wrap_index_delta(self.selected_index, len, delta)
         } else {
-            self.selected_index.saturating_sub(delta.unsigned_abs())
+            clamp_index_delta(self.selected_index, len, delta)
         };
-        self.selected_index = next;
         self.refresh_overlay(ctx);
     }
 
@@ -817,40 +792,13 @@ impl Plugin for FileBrowserPlugin {
                         }
                         _ => {}
                     },
-                    BrowserSubMode::Create => match chord.key {
+                    BrowserSubMode::Create | BrowserSubMode::Rename { .. } => match chord.key {
                         KeyCode::Escape => {
                             self.sub_mode = BrowserSubMode::Normal;
                             self.prompt_input.clear();
                             self.refresh_overlay(ctx);
                         }
-                        KeyCode::Enter => {
-                            let name = self.prompt_input.clone();
-                            self.submit_create(&name, ctx);
-                        }
-                        KeyCode::Backspace => {
-                            if self.prompt_input.pop().is_some() {
-                                self.refresh_overlay(ctx);
-                            }
-                        }
-                        KeyCode::Char(c) if no_mods => {
-                            self.prompt_input.push(c);
-                            self.refresh_overlay(ctx);
-                        }
-                        _ => {}
-                    },
-                    BrowserSubMode::Rename {
-                        target_uri,
-                        original_name,
-                    } => match chord.key {
-                        KeyCode::Escape => {
-                            self.sub_mode = BrowserSubMode::Normal;
-                            self.prompt_input.clear();
-                            self.refresh_overlay(ctx);
-                        }
-                        KeyCode::Enter => {
-                            let name = self.prompt_input.clone();
-                            self.submit_rename(target_uri, &original_name, &name, ctx);
-                        }
+                        KeyCode::Enter => self.confirm_current_mode(ctx),
                         KeyCode::Backspace => {
                             if self.prompt_input.pop().is_some() {
                                 self.refresh_overlay(ctx);
@@ -1113,30 +1061,6 @@ impl Plugin for FileBrowserPlugin {
             _ => {}
         }
     }
-}
-
-fn parse_dir_uri(raw: &str) -> Option<Uri> {
-    if raw.starts_with("file://") {
-        Uri::parse(raw).ok().filter(Uri::is_file)
-    } else if raw.starts_with('/') {
-        Uri::file(raw).ok()
-    } else {
-        None
-    }
-}
-
-fn normalized_dir_path(uri: &Uri) -> &str {
-    let trimmed = uri.path().trim_end_matches('/');
-    if trimmed.is_empty() { "/" } else { trimmed }
-}
-
-fn is_within_root(dir: &Uri, root: &Uri) -> bool {
-    let d = normalized_dir_path(dir);
-    let r = normalized_dir_path(root);
-    if r == "/" {
-        return true;
-    }
-    d == r || (d.starts_with(r) && d.as_bytes().get(r.len()) == Some(&b'/'))
 }
 
 fn uri_file_name(uri: &Uri) -> &str {
