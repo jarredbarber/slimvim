@@ -54,8 +54,10 @@ impl SyntaxEngine {
         rope: &Rope,
         max_steps: Option<usize>,
     ) -> Result<ParseReport, SyntaxError> {
-        let source = rope.to_string();
-        let report = self.session.parse(&source, max_steps)?;
+        let report = self.session.parse_with_reader(
+            |byte_offset, _| rope_chunk_at_byte(rope, byte_offset),
+            max_steps,
+        )?;
         self.parse_complete = report.completed;
         self.last_report = Some(report);
         Ok(report)
@@ -81,8 +83,10 @@ impl SyntaxEngine {
         rope: &Rope,
         max_steps: Option<usize>,
     ) -> Result<ParseReport, SyntaxError> {
-        let source = rope.to_string();
-        let report = self.session.reparse_incremental(&source, max_steps)?;
+        let report = self.session.reparse_incremental_with_reader(
+            |byte_offset, _| rope_chunk_at_byte(rope, byte_offset),
+            max_steps,
+        )?;
         self.parse_complete = report.completed;
         self.last_report = Some(report);
         Ok(report)
@@ -103,7 +107,34 @@ impl SyntaxEngine {
         }
         let start_byte = rope.line_to_byte(clamped_start_line);
         let end_byte = rope.line_to_byte(clamped_end_line);
-        let source = rope.to_string();
-        self.session.highlight_range(&source, start_byte, end_byte)
+        self.session.highlight_range_with_provider(
+            rope.len_bytes(),
+            start_byte,
+            end_byte,
+            |range| rope_byte_slice_chunks(rope, range),
+        )
     }
+}
+
+fn rope_chunk_at_byte(rope: &Rope, byte_offset: usize) -> &[u8] {
+    if byte_offset >= rope.len_bytes() {
+        return &[];
+    }
+    let Some((chunk, chunk_start_byte, _, _)) = rope.get_chunk_at_byte(byte_offset) else {
+        return &[];
+    };
+    let Some(offset_in_chunk) = byte_offset.checked_sub(chunk_start_byte) else {
+        return &[];
+    };
+    chunk.as_bytes().get(offset_in_chunk..).unwrap_or(&[])
+}
+
+fn rope_byte_slice_chunks(
+    rope: &Rope,
+    range: core::ops::Range<usize>,
+) -> impl Iterator<Item = &str> {
+    rope.get_byte_slice(range)
+        .map(|slice| slice.chunks())
+        .into_iter()
+        .flatten()
 }

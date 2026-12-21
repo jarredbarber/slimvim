@@ -3,11 +3,11 @@
 use slimvim_core::{
     Buffer, BufferId, BufferRevision, Decoration, DecorationId, DecorationKind, DecorationOp,
     DeleteDirection, EditIntent, EditOrigin, FoldRange, KeyChord, KeyCode, KeyModifiers,
-    MappingBias, Selection, SelectionSet, SplitDirection, StaleRevisionError, TextChange,
-    TextIntent, Transaction, Viewport, VirtualLine, Workspace,
+    MappingBias, Selection, SelectionSet, SplitDirection, StaleRevisionError, SyntaxEngine,
+    TextChange, TextIntent, Transaction, Viewport, VirtualLine, Workspace,
 };
 use slimvim_protocol::{BaseRevision, Uri};
-use slimvim_syntax::SyntaxLanguage;
+use slimvim_syntax::{SyntaxLanguage, SyntaxSession};
 
 #[test]
 fn transaction_updates_rope_revision_dirty_and_anchored_decorations() {
@@ -570,6 +570,190 @@ fn syntax_engine_supports_step_limited_parse_fallback_resume_and_viewport_highli
     assert!(!spans.is_empty());
     let line3_byte = buf.rope().line_to_byte(3);
     assert!(spans.iter().all(|s| s.start_byte < line3_byte));
+}
+
+#[test]
+fn multi_chunk_rope_parse_and_highlight_match_contiguous_str_with_predicates() {
+    // Generate >4 KiB Rust & Lua buffers with multi-byte UTF-8 and #match?/#eq? predicate targets.
+    let mut rust_src = String::from("// café 🦀 中 header\n");
+    let long_const = "CROSS_CHUNK_BOUNDARY_CONSTANT_IDENTIFIER_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789";
+    for i in 0..45 {
+        rust_src.push_str(&format!(
+            "pub const {long_const}_{i}: usize = {i}; // café 🦀 中\n\
+             pub struct Item_{i}(pub Option<String>);\n\
+             pub fn fn_{i}(x: i32) -> Item_{i} {{ Item_{i}(Some(format!(\"héllo {{x}} 🚀\"))) }}\n"
+        ));
+    }
+
+    let mut lua_src = String::from("-- café 🦀 中 Lua header\nlocal Obj = {}\n");
+    for i in 0..80 {
+        lua_src.push_str(&format!(
+            "local {long_const}_{i} = {i}\n\
+             function Obj:method_{i}(arg)\n\
+               if self ~= nil then return self.val .. tostring({long_const}_{i}) .. arg end\n\
+               return \"café 🦀\"\n\
+             end\n"
+        ));
+    }
+
+    for (lang, text) in [
+        (SyntaxLanguage::Rust, rust_src),
+        (SyntaxLanguage::Lua, lua_src),
+    ] {
+        let rope = ropey::Rope::from_str(&text);
+        let chunk_count = rope.chunks().count();
+        assert!(
+            chunk_count >= 4,
+            "expected multi-chunk rope for {}, got {chunk_count} chunks",
+            lang.id()
+        );
+
+        let mut engine = SyntaxEngine::new(lang)
+            .unwrap_or_else(|e| panic!("engine {}: {e}", lang.id()));
+        let rope_report = engine
+            .parse_full(&rope, None)
+            .unwrap_or_else(|e| panic!("rope parse {}: {e}", lang.id()));
+
+        let mut ref_session = SyntaxSession::new(lang)
+            .unwrap_or_else(|e| panic!("ref session {}: {e}", lang.id()));
+        let ref_report = ref_session
+            .parse(&text, None)
+            .unwrap_or_else(|e| panic!("ref parse {}: {e}", lang.id()));
+
+        assert_eq!(rope_report, ref_report);
+        assert!(rope_report.completed);
+        assert!(!rope_report.root_has_error);
+
+        // Full-document viewport highlight matches contiguous &str highlight span-for-span.
+        let total_lines = rope.len_lines();
+        let rope_all_spans = engine
+            .highlight_viewport(&rope, 0, total_lines)
+            .unwrap_or_else(|e| panic!("rope hl all {}: {e}", lang.id()));
+        let ref_all_spans = ref_session
+            .highlight_range(&text, 0, text.len())
+            .unwrap_or_else(|e| panic!("ref hl all {}: {e}", lang.id()));
+        assert_eq!(rope_all_spans, ref_all_spans);
+
+        // Verify at least one highlighted span actually straddles a rope chunk boundary.
+        let mut chunk_boundaries = Vec::new();
+        let mut acc = 0usize;
+        for chunk in rope.chunks() {
+            acc = acc.saturating_add(chunk.len());
+            if acc < rope.len_bytes() {
+                chunk_boundaries.push(acc);
+            }
+        }
+        assert!(
+            rope_all_spans.iter().any(|span| {
+                chunk_boundaries
+                    .iter()
+                    .any(|&b| span.start_byte < b && b < span.end_byte)
+            }),
+            "expected at least one span to cross a rope chunk boundary in {}",
+            lang.id()
+        );
+
+        // Mid-document viewport slice matches contiguous &str range highlight.
+        let mid_start = total_lines / 3;
+        let mid_end = (mid_start + 15).min(total_lines);
+        let start_byte = rope.line_to_byte(mid_start);
+        let end_byte = rope.line_to_byte(mid_end);
+        let rope_slice_spans = engine
+            .highlight_viewport(&rope, mid_start, mid_end)
+            .unwrap_or_else(|e| panic!("rope hl slice {}: {e}", lang.id()));
+        let ref_slice_spans = ref_session
+            .highlight_range(&text, start_byte, end_byte)
+            .unwrap_or_else(|e| panic!("ref hl slice {}: {e}", lang.id()));
+        assert_eq!(rope_slice_spans, ref_slice_spans);
+        assert!(!rope_slice_spans.is_empty());
+    }
+}
+
+#[test]
+fn multi_chunk_rope_step_limit_fallback_resume_and_stale_highlight_safety() {
+    let mut rust_src = String::new();
+    for i in 0..300 {
+        rust_src.push_str(&format!(
+            "pub const K_{i}: i32 = {i}; pub fn f_{i}(x: i32) -> i32 {{ x + K_{i} }}\n"
+        ));
+    }
+
+    let uri = Uri::file("/repo/multichunk.rs").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut buf = Buffer::new(BufferId(7), uri, &rust_src)
+        .with_language(Some(SyntaxLanguage::Rust))
+        .unwrap_or_else(|e| panic!("with_language: {e}"));
+    assert!(buf.rope().chunks().count() > 4);
+
+    // Edit at byte 0 with max_steps = Some(1) -> canceled, keeps shifted fallback tree
+    let header = "// 🦀 multi-byte header\n";
+    let tx = Transaction::builder(BufferId(7))
+        .replace(0, 0, header)
+        .syntax_step_limit(Some(1))
+        .build();
+    let receipt = buf
+        .apply_transaction(&tx)
+        .unwrap_or_else(|e| panic!("tx: {e}"));
+    let report = receipt
+        .syntax_report
+        .unwrap_or_else(|| panic!("expected syntax report"));
+    assert!(report.canceled);
+    assert!(report.has_tree);
+    assert_eq!(buf.syntax().and_then(|s| s.tree_start_byte()), Some(header.len()));
+
+    // Highlighting while shifted fallback tree is active must not panic.
+    let fallback_spans = buf
+        .highlight_viewport(0, 10)
+        .unwrap_or_else(|e| panic!("fallback highlight: {e}"));
+    let _ = fallback_spans;
+
+    // Resume to completion and verify mid-buffer viewport highlights match reference &str.
+    let resumed = buf
+        .resume_syntax_parse(None)
+        .unwrap_or_else(|e| panic!("resume: {e}"))
+        .unwrap_or_else(|| panic!("expected report"));
+    assert!(resumed.completed);
+    assert_eq!(buf.syntax().and_then(|s| s.tree_start_byte()), Some(0));
+
+    let full_text = buf.text();
+    let mut ref_session =
+        SyntaxSession::new(SyntaxLanguage::Rust).unwrap_or_else(|e| panic!("ref: {e}"));
+    ref_session
+        .parse(&full_text, None)
+        .unwrap_or_else(|e| panic!("ref parse: {e}"));
+
+    let start_line = 120;
+    let end_line = 140;
+    let rope_spans = buf
+        .highlight_viewport(start_line, end_line)
+        .unwrap_or_else(|e| panic!("viewport highlight: {e}"));
+    let ref_spans = ref_session
+        .highlight_range(
+            &full_text,
+            buf.rope().line_to_byte(start_line),
+            buf.rope().line_to_byte(end_line),
+        )
+        .unwrap_or_else(|e| panic!("ref highlight: {e}"));
+    assert_eq!(rope_spans, ref_spans);
+    assert!(!rope_spans.is_empty());
+
+    // Stale/truncated rope highlight (node ranges out of bounds or mid-UTF-8) must not panic.
+    let mut engine =
+        SyntaxEngine::new(SyntaxLanguage::Rust).unwrap_or_else(|e| panic!("engine: {e}"));
+    let full_rope = ropey::Rope::from_str("pub fn foo() { let CONST_VAL = 1; }\n");
+    engine
+        .parse_full(&full_rope, None)
+        .unwrap_or_else(|e| panic!("parse: {e}"));
+    let truncated_rope = ropey::Rope::from_str("🦀\n");
+    let stale_spans = engine
+        .highlight_viewport(&truncated_rope, 0, 1)
+        .unwrap_or_else(|e| panic!("stale viewport highlight: {e}"));
+    let _ = stale_spans;
+
+    // Inverted/empty viewport lines must return empty Vec without panic.
+    let inverted = engine
+        .highlight_viewport(&full_rope, 5, 1)
+        .unwrap_or_else(|e| panic!("inverted: {e}"));
+    assert!(inverted.is_empty());
 }
 
 #[test]

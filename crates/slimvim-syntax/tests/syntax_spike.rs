@@ -143,3 +143,122 @@ fn highlight_range_is_panic_safe_on_truncated_source_and_inverted_bounds() {
         .unwrap_or_else(|err| panic!("highlight inverted bounds: {err}"));
     assert!(inverted.is_empty());
 }
+
+#[test]
+fn chunked_reader_and_provider_match_contiguous_str_with_predicates_and_utf8() {
+    let rust_src = concat!(
+        "// café 🦀 中 Rust multi-chunk test\n",
+        "pub const MAX_ITEMS_COUNT: usize = 42;\n",
+        "pub struct PointVal { pub x: i32 }\n",
+        "pub fn make_point(x: i32) -> Option<PointVal> {\n",
+        "    let _label = \"héllo 世界 🚀\";\n",
+        "    Some(PointVal { x })\n",
+        "}\n",
+    );
+    let lua_src = concat!(
+        "-- café 🦀 中 Lua multi-chunk test\n",
+        "local MAX_RETRIES = 5\n",
+        "local Widget = {}\n",
+        "function Widget:render(name)\n",
+        "  if self ~= nil then\n",
+        "    return self.prefix .. name .. tostring(MAX_RETRIES)\n",
+        "  end\n",
+        "  return \"\"\n",
+        "end\n",
+    );
+
+    for (lang, src) in [
+        (SyntaxLanguage::Rust, rust_src),
+        (SyntaxLanguage::Lua, lua_src),
+    ] {
+        let mut ref_session = SyntaxSession::new(lang)
+            .unwrap_or_else(|err| panic!("ref session {}: {err}", lang.id()));
+        let ref_report = ref_session
+            .parse(src, None)
+            .unwrap_or_else(|err| panic!("ref parse {}: {err}", lang.id()));
+        let ref_spans = ref_session
+            .highlight_range(src, 0, src.len())
+            .unwrap_or_else(|err| panic!("ref highlight {}: {err}", lang.id()));
+        assert!(!ref_spans.is_empty());
+
+        let bytes = src.as_bytes();
+        let mut chunked_session = SyntaxSession::new(lang)
+            .unwrap_or_else(|err| panic!("chunked session {}: {err}", lang.id()));
+        let chunked_report = chunked_session
+            .parse_with_reader(
+                |offset, _| {
+                    let end = offset.saturating_add(7).min(bytes.len());
+                    bytes.get(offset..end).unwrap_or(&[])
+                },
+                None,
+            )
+            .unwrap_or_else(|err| panic!("chunked parse {}: {err}", lang.id()));
+        assert_eq!(chunked_report, ref_report);
+
+        let chunked_spans = chunked_session
+            .highlight_range_with_provider(bytes.len(), 0, bytes.len(), |range| {
+                let slice = bytes.get(range).unwrap_or(&[]);
+                slice.chunks(3)
+            })
+            .unwrap_or_else(|err| panic!("chunked highlight {}: {err}", lang.id()));
+        assert_eq!(chunked_spans, ref_spans);
+    }
+
+    // Incremental reparse with chunked reader after an edit
+    let edited_rust = rust_src.replacen("42", "999", 1);
+    let Some(edit_pos) = rust_src.find("42") else {
+        panic!("expected 42");
+    };
+    let edit = InputEdit {
+        start_byte: edit_pos,
+        old_end_byte: edit_pos + 2,
+        new_end_byte: edit_pos + 3,
+        start_position: Point::new(1, 35),
+        old_end_position: Point::new(1, 37),
+        new_end_position: Point::new(1, 38),
+    };
+
+    let mut ref_session =
+        SyntaxSession::new(SyntaxLanguage::Rust).unwrap_or_else(|e| panic!("ref: {e}"));
+    ref_session
+        .parse(rust_src, None)
+        .unwrap_or_else(|e| panic!("ref init: {e}"));
+    let ref_inc = ref_session
+        .edit_and_reparse(&edit, &edited_rust, None)
+        .unwrap_or_else(|e| panic!("ref inc: {e}"));
+    let ref_inc_spans = ref_session
+        .highlight_range(&edited_rust, 0, edited_rust.len())
+        .unwrap_or_else(|e| panic!("ref inc hl: {e}"));
+
+    let mut chunked_session =
+        SyntaxSession::new(SyntaxLanguage::Rust).unwrap_or_else(|e| panic!("chunked: {e}"));
+    chunked_session
+        .parse_with_reader(
+            |offset, _| {
+                let b = rust_src.as_bytes();
+                let end = offset.saturating_add(5).min(b.len());
+                b.get(offset..end).unwrap_or(&[])
+            },
+            None,
+        )
+        .unwrap_or_else(|e| panic!("chunked init: {e}"));
+    chunked_session.apply_edit(&edit);
+    let edited_bytes = edited_rust.as_bytes();
+    let chunked_inc = chunked_session
+        .reparse_incremental_with_reader(
+            |offset, _| {
+                let end = offset.saturating_add(5).min(edited_bytes.len());
+                edited_bytes.get(offset..end).unwrap_or(&[])
+            },
+            None,
+        )
+        .unwrap_or_else(|e| panic!("chunked inc: {e}"));
+    assert_eq!(chunked_inc, ref_inc);
+
+    let chunked_inc_spans = chunked_session
+        .highlight_range_with_provider(edited_bytes.len(), 0, edited_bytes.len(), |range| {
+            edited_bytes.get(range).unwrap_or(&[]).chunks(2)
+        })
+        .unwrap_or_else(|e| panic!("chunked inc hl: {e}"));
+    assert_eq!(chunked_inc_spans, ref_inc_spans);
+}
