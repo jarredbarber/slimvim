@@ -381,14 +381,6 @@ impl SlimVimEditor {
         self.inner.theme_css_vars_json()
     }
 
-    pub fn utf8_byte_to_utf16(&self, byte_offset: usize) -> usize {
-        self.inner.utf8_byte_to_utf16(byte_offset)
-    }
-
-    pub fn utf16_to_utf8_byte(&self, utf16_offset: usize) -> usize {
-        self.inner.utf16_to_utf8_byte(utf16_offset)
-    }
-
     pub fn undo_node_count(&self) -> usize {
         self.inner.undo_node_count()
     }

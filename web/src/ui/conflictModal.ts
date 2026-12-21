@@ -1,3 +1,5 @@
+import type { BaseRevision } from '../net/systemClient';
+
 export type DiffLineKind = 'context' | 'local_only' | 'remote_only';
 
 export interface DiffLine {
@@ -14,19 +16,14 @@ export interface DiffSummary {
   lines: DiffLine[];
 }
 
-export interface BaseRevisionRef {
-  byte_len: number;
-  sha256: string;
-}
-
 export interface ConflictModalState {
   uri: string;
   source: 'write_cas' | 'external_watch';
   exists_on_disk: boolean;
   loading_remote: boolean;
   message: string;
-  expected_base: BaseRevisionRef | null;
-  current_base: BaseRevisionRef | null;
+  expected_base: BaseRevision | null;
+  current_base: BaseRevision | null;
   local_text: string;
   remote_text: string | null;
   diff: DiffSummary;
@@ -36,7 +33,7 @@ export interface ConflictModalState {
 export interface ExternalChangeFlag {
   uri: string;
   kind: 'modified' | 'removed';
-  remote_base: BaseRevisionRef | null;
+  remote_base: BaseRevision | null;
   remote_text: string | null;
   message: string;
 }
@@ -63,7 +60,6 @@ export interface ConflictActionCallbacks {
   onDismissConflict: () => void;
   onDismissExternal: (uri: string) => void;
   onDismissNotice: (id: number) => void;
-  onOpenSaveAsForExternal: (uri: string) => void;
 }
 
 function suggestSaveAsUri(uri: string): string {
@@ -316,11 +312,6 @@ export class ConflictModalController {
     this.busy = busy;
     this.keepLocalBtn.disabled = busy;
     this.saveAsBtn.disabled = busy;
-  }
-
-  focusSaveAs(): void {
-    this.saveAsInput.focus();
-    this.saveAsInput.select();
   }
 
   render(snapshot: ConflictSnapshot, activeUri: string | null): void {

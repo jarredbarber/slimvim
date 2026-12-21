@@ -476,6 +476,124 @@ fn editor_engine_dom_touch_snapshot_pins_selection_rows_and_reconciles_utf16_and
 }
 
 #[test]
+fn reconcile_dom_block_preserves_crlf_line_endings_across_multiline_edits() {
+    let font = load_primary_font();
+    let mut engine = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();
+    engine.set_touch_viewport_rows(Some(10), false);
+
+    let crlf_doc = "line 0\r\nline 1 a🦀b\r\nline 2\r\n";
+    engine
+        .open_document("file:///tmp/touch_crlf.txt", crlf_doc, None, None)
+        .unwrap();
+
+    // Snapshot strips trailing \r\n per row
+    let snap = engine.dom_touch_snapshot().unwrap();
+    assert_eq!(snap.rows[0].text, "line 0");
+    assert_eq!(snap.rows[1].text, "line 1 a🦀b");
+    assert_eq!(snap.rows[2].text, "line 2");
+
+    // No-op LF-joined DOM block must NOT rewrite CRLF to LF
+    assert!(
+        !engine
+            .reconcile_dom_block(0, 2, "line 0\nline 1 a🦀b\nline 2", false)
+            .unwrap()
+    );
+    assert_eq!(engine.active_text(), crlf_doc);
+
+    // Edit middle line (with surrogate pair) inside multi-line block
+    assert!(
+        engine
+            .reconcile_dom_block(0, 2, "line 0\nline 1 a😁b!\nline 2", false)
+            .unwrap()
+    );
+    assert_eq!(
+        engine.active_text(),
+        "line 0\r\nline 1 a😁b!\r\nline 2\r\n"
+    );
+
+    // Edit first and last line inside multi-line block
+    assert!(
+        engine
+            .reconcile_dom_block(0, 2, "line 0!\nline 1 a😁b!\nline 2", false)
+            .unwrap()
+    );
+    assert_eq!(
+        engine.active_text(),
+        "line 0!\r\nline 1 a😁b!\r\nline 2\r\n"
+    );
+    assert!(
+        engine
+            .reconcile_dom_block(0, 2, "line 0!\nline 1 a😁b!\nline 2!", false)
+            .unwrap()
+    );
+    assert_eq!(
+        engine.active_text(),
+        "line 0!\r\nline 1 a😁b!\r\nline 2!\r\n"
+    );
+
+    // Join lines 0 and 1 across CRLF boundary, preserving CRLF on line 1..2
+    assert!(
+        engine
+            .reconcile_dom_block(0, 2, "line 0!line 1 a😁b!\nline 2!", false)
+            .unwrap()
+    );
+    assert_eq!(
+        engine.active_text(),
+        "line 0!line 1 a😁b!\r\nline 2!\r\n"
+    );
+
+    // Split line 0 back inside CRLF file inserts CRLF
+    assert!(
+        engine
+            .reconcile_dom_block(0, 1, "line 0!\nline 1 a😁b!\nline 2!", false)
+            .unwrap()
+    );
+    assert_eq!(
+        engine.active_text(),
+        "line 0!\r\nline 1 a😁b!\r\nline 2!\r\n"
+    );
+
+    // CompositionCommit + Undo/Redo preserves CRLF
+    assert!(
+        engine
+            .reconcile_dom_block(0, 2, "line 0!\nline 1 a😁b!你好\nline 2!", true)
+            .unwrap()
+    );
+    assert_eq!(
+        engine.active_text(),
+        "line 0!\r\nline 1 a😁b!你好\r\nline 2!\r\n"
+    );
+    let undo_json = serde_json::to_string(&EditIntent::Text(TextIntent::Undo)).unwrap();
+    assert!(engine.apply_edit_intent_json(&undo_json).unwrap());
+    assert_eq!(
+        engine.active_text(),
+        "line 0!\r\nline 1 a😁b!\r\nline 2!\r\n"
+    );
+    let redo_json = serde_json::to_string(&EditIntent::Text(TextIntent::Redo)).unwrap();
+    assert!(engine.apply_edit_intent_json(&redo_json).unwrap());
+    assert_eq!(
+        engine.active_text(),
+        "line 0!\r\nline 1 a😁b!你好\r\nline 2!\r\n"
+    );
+
+    // Cursor-hint disambiguation on blank CRLF lines
+    engine
+        .open_document("file:///tmp/blank_crlf.txt", "\r\n\r\nx\r\n", None, None)
+        .unwrap();
+    assert!(engine.set_selections_utf16(1, 0, 1, 0).unwrap());
+    assert!(engine.set_selections_utf16(0, 0, 0, 0).unwrap());
+    assert!(
+        engine
+            .reconcile_dom_block(0, 2, "\n\n\nx", false)
+            .unwrap()
+    );
+    assert_eq!(engine.active_text(), "\r\n\r\n\r\nx\r\n");
+    let snap_after_blank = engine.dom_touch_snapshot().unwrap();
+    assert_eq!(snap_after_blank.selections[0].head_line, 1);
+    assert_eq!(snap_after_blank.selections[0].head_col_utf16, 0);
+}
+
+#[test]
 fn editor_engine_conflict_watch_notices_and_wal_clear_flow() {
     let font = load_primary_font();
     let mut engine = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();

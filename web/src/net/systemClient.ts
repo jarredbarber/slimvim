@@ -44,14 +44,6 @@ export interface ListResult {
   entries: FileMetadata[];
 }
 
-export type SystemRequestPayload =
-  | { method: 'stat'; params: { uri: string } }
-  | { method: 'read'; params: { uri: string } }
-  | { method: 'write_cas'; params: { uri: string; expected_base: BaseRevision | null; content: string } }
-  | { method: 'list'; params: { uri: string; recursive: boolean } }
-  | { method: 'watch'; params: { uri: string; recursive: boolean } }
-  | { method: 'unwatch'; params: { uri: string } };
-
 export interface SystemRequestEnvelope {
   jsonrpc: string;
   id: number | string;
