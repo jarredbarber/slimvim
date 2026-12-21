@@ -6,7 +6,9 @@ use slimvim_core::{
     Buffer, BufferId, SplitDirection, TabId, Transaction, ViewId, ViewState, VirtualLine,
     Workspace,
 };
-use slimvim_protocol::{BaseRevision, RequestId, SystemRequest, SystemRequestEnvelope, Uri};
+use slimvim_protocol::{
+    BaseRevision, RequestId, SystemRequest, SystemRequestEnvelope, ThemeTokens, Uri,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewAction {
@@ -98,6 +100,7 @@ pub(crate) struct PluginEffects {
     pub mode_update: Option<String>,
     pub pending_operator_update: Option<Option<PendingOperatorSpec>>,
     pub status_message_update: Option<Option<String>>,
+    pub theme_update: Option<ThemeTokens>,
     pub system_requests: Vec<SystemRequestEnvelope>,
 }
 
@@ -223,6 +226,10 @@ impl<'a> PluginContext<'a> {
 
     pub fn set_status_message(&mut self, message: Option<String>) {
         self.effects.status_message_update = Some(message);
+    }
+
+    pub fn set_theme(&mut self, tokens: ThemeTokens) {
+        self.effects.theme_update = Some(tokens);
     }
 
     pub fn send_system_request(&mut self, request: SystemRequest) -> RequestId {

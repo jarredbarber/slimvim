@@ -203,3 +203,50 @@ impl ResolvedTheme {
         vars
     }
 }
+
+pub(crate) enum BuiltinThemeCommandOutcome {
+    SetTheme {
+        tokens: Box<ThemeTokens>,
+        status: String,
+    },
+    StatusOnly(String),
+}
+
+pub(crate) fn handle_builtin_theme_command(
+    name: &str,
+    args: &[String],
+    active_theme_name: &str,
+) -> Option<BuiltinThemeCommandOutcome> {
+    match name {
+        "colorscheme.set" => {
+            let requested = args
+                .first()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let Some(scheme) = requested else {
+                return Some(BuiltinThemeCommandOutcome::StatusOnly(
+                    "usage: colorscheme.set <name>".to_owned(),
+                ));
+            };
+            if let Some(tokens) = slimvim_protocol::builtin_colorscheme(scheme) {
+                let status = format!("colorscheme: {}", tokens.name);
+                Some(BuiltinThemeCommandOutcome::SetTheme {
+                    tokens: Box::new(tokens),
+                    status,
+                })
+            } else {
+                let available = slimvim_protocol::builtin_colorscheme_names().join(", ");
+                Some(BuiltinThemeCommandOutcome::StatusOnly(format!(
+                    "unknown colorscheme '{scheme}' (available: {available})"
+                )))
+            }
+        }
+        "colorscheme.list" => {
+            let available = slimvim_protocol::builtin_colorscheme_names().join(", ");
+            Some(BuiltinThemeCommandOutcome::StatusOnly(format!(
+                "colorschemes: {available} (active: {active_theme_name})"
+            )))
+        }
+        _ => None,
+    }
+}

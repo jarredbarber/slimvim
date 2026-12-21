@@ -815,6 +815,22 @@ impl HostBootstrap {
                 return Ok(result);
             }
         }
+        if let Some(outcome) =
+            crate::theme::handle_builtin_theme_command(name, args, &self.state.theme.name)
+        {
+            match outcome {
+                crate::theme::BuiltinThemeCommandOutcome::SetTheme { tokens, status } => {
+                    let resolved = ResolvedTheme::from_tokens(&tokens)?;
+                    self.state.theme = resolved;
+                    self.state.config.theme = *tokens;
+                    self.state.status_message = Some(status);
+                }
+                crate::theme::BuiltinThemeCommandOutcome::StatusOnly(status) => {
+                    self.state.status_message = Some(status);
+                }
+            }
+            return Ok(PluginDispatch::Handled);
+        }
         Ok(PluginDispatch::Pass)
     }
 
@@ -903,6 +919,10 @@ impl HostBootstrap {
         if depth > MAX_EFFECT_DEPTH {
             return Err(HostError::EffectRecursionLimit);
         }
+        let next_theme = effects
+            .theme_update
+            .map(|tokens| ResolvedTheme::from_tokens(&tokens).map(|resolved| (resolved, tokens)))
+            .transpose()?;
         let next_depth = depth.saturating_add(1);
         let prev_focus = self.state.focus_router.current().clone();
 
@@ -1118,6 +1138,11 @@ impl HostBootstrap {
 
         if let Some(status) = effects.status_message_update {
             self.state.status_message = status;
+        }
+
+        if let Some((resolved, tokens)) = next_theme {
+            self.state.theme = resolved;
+            self.state.config.theme = tokens;
         }
 
         if let Some(overlay_update) = effects.overlay_update {

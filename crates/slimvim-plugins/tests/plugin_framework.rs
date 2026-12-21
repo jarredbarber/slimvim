@@ -1294,3 +1294,76 @@ fn commandline_custom_id_matches_overlay_keymap_and_timeout_reports_transactions
         Some("hello!".to_owned())
     );
 }
+
+struct ThemeSwitcherPlugin;
+
+impl Plugin for ThemeSwitcherPlugin {
+    fn id(&self) -> &'static str {
+        "theme_switcher"
+    }
+
+    fn handle_command(
+        &mut self,
+        name: &str,
+        args: &[String],
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        if name == "custom.apply_nord" {
+            if let Some(tokens) = slimvim_protocol::builtin_colorscheme("nord") {
+                ctx.set_theme(tokens);
+                ctx.set_status_message(Some("switched to nord via plugin".to_owned()));
+            }
+            return PluginDispatch::Handled;
+        }
+        let _ = args;
+        PluginDispatch::Pass
+    }
+}
+
+#[test]
+fn runtime_colorscheme_commands_and_plugin_set_theme_update_host_state() {
+    let mut host = HostBootstrap::new(test_workspace());
+    assert_eq!(host.theme().name, "slimvim-default");
+
+    let list_report = host
+        .dispatch_command("colorscheme.list", &[], 1)
+        .unwrap_or_else(|e| panic!("colorscheme.list: {e}"));
+    assert_eq!(list_report.dispatch, PluginDispatch::Handled);
+    let list_status = host.status_message().unwrap_or("");
+    assert!(list_status.contains("tokyonight-night"));
+    assert!(list_status.contains("active: slimvim-default"));
+
+    let set_report = host
+        .dispatch_command(
+            "colorscheme.set",
+            &["catppuccin-latte".to_owned()],
+            2,
+        )
+        .unwrap_or_else(|e| panic!("colorscheme.set: {e}"));
+    assert_eq!(set_report.dispatch, PluginDispatch::Handled);
+    assert_eq!(host.theme().name, "catppuccin-latte");
+    assert_eq!(host.theme().appearance, ThemeAppearance::Light);
+    assert_eq!(host.config().theme.name, "catppuccin-latte");
+    assert_eq!(host.status_message(), Some("colorscheme: catppuccin-latte"));
+
+    let unknown_report = host
+        .dispatch_command("colorscheme.set", &["does-not-exist".to_owned()], 3)
+        .unwrap_or_else(|e| panic!("unknown colorscheme: {e}"));
+    assert_eq!(unknown_report.dispatch, PluginDispatch::Handled);
+    assert_eq!(host.theme().name, "catppuccin-latte");
+    assert!(
+        host.status_message()
+            .unwrap_or("")
+            .contains("unknown colorscheme 'does-not-exist'")
+    );
+
+    host.register_plugin(Box::new(ThemeSwitcherPlugin), 4)
+        .unwrap_or_else(|e| panic!("register ThemeSwitcherPlugin: {e}"));
+    let plugin_report = host
+        .dispatch_command("custom.apply_nord", &[], 5)
+        .unwrap_or_else(|e| panic!("custom.apply_nord: {e}"));
+    assert_eq!(plugin_report.dispatch, PluginDispatch::Handled);
+    assert_eq!(host.theme().name, "nord");
+    assert_eq!(host.config().theme.name, "nord");
+    assert_eq!(host.status_message(), Some("switched to nord via plugin"));
+}
