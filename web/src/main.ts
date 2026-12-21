@@ -13,6 +13,11 @@ import {
   type DomTouchSnapshot,
 } from './views/domTouchView';
 import { ConflictModalController, type ConflictSnapshot } from './ui/conflictModal';
+import {
+  TouchOverlayController,
+  type OverlayItemDto,
+  type OverlaySpecDto,
+} from './ui/touchOverlay';
 import { SessionLockManager } from './wal/sessionLock';
 import { WalClient } from './wal/walClient';
 import type {
@@ -33,22 +38,7 @@ interface HealthPayload {
   workspace_root: string;
 }
 
-export interface OverlayItemDto {
-  id: string;
-  label: string;
-  detail: string | null;
-}
-
-export interface OverlaySpecDto {
-  id: string;
-  kind: 'command_line' | 'picker' | 'modal' | 'popup';
-  title: string;
-  prompt: string;
-  input: string;
-  items: OverlayItemDto[];
-  selected_index: number;
-  captures_focus: boolean;
-}
+export type { OverlayItemDto, OverlaySpecDto };
 
 export interface DecorationDto {
   id: number;
@@ -161,6 +151,7 @@ async function bootstrap(): Promise<void> {
   const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
   const domTouchRoot = document.getElementById('dom-touch-root');
   const viewToggleBtn = document.getElementById('view-toggle-btn') as HTMLButtonElement | null;
+  const filesBtn = document.getElementById('files-btn') as HTMLButtonElement | null;
   const fileUriEl = document.getElementById('file-uri');
   const dirtyBadgeEl = document.getElementById('dirty-badge');
   const readonlyBadgeEl = document.getElementById('readonly-badge');
@@ -249,6 +240,7 @@ async function bootstrap(): Promise<void> {
   let watchingActive = false;
   let resolvedTargetUri: string | null = requestedFile ? toFileUri(requestedFile) : null;
   let pumpPromise: Promise<void> | null = null;
+  let pumpPending = false;
   let lastKeyCommitMs = 0;
 
   const updateToolbar = (): void => {
@@ -270,15 +262,55 @@ async function bootstrap(): Promise<void> {
     conflictModal.setReadOnly(readOnly);
   };
 
+  const touchOverlay = lspOverlayEl
+    ? new TouchOverlayController(lspOverlayEl, {
+        onCommand: (name, args = []) => {
+          editor.apply_edit_intent(JSON.stringify({ Command: { name, args } }));
+          flushPostDispatch();
+          scheduleRender();
+        },
+        onKeyChord: (key) => {
+          const keyCode =
+            key === 'Enter' ? 'Enter' : key === 'Escape' ? 'Escape' : { Char: key };
+          editor.apply_key_chord(
+            JSON.stringify({
+              KeyChord: {
+                key: keyCode,
+                modifiers: { ctrl: false, alt: false, shift: false, meta: false },
+              },
+            }),
+            performance.now(),
+          );
+          flushPostDispatch();
+          scheduleRender();
+        },
+        onClose: () => {
+          focusActiveView();
+        },
+      })
+    : null;
+
   const renderOverlay = (): void => {
     if (!lspOverlayEl) return;
     const raw = editor.active_overlay_json();
     if (!raw) {
-      lspOverlayEl.hidden = true;
-      lspOverlayEl.replaceChildren();
+      touchOverlay?.render(null, editor.is_read_only());
       return;
     }
     const spec = JSON.parse(raw) as OverlaySpecDto;
+    const isLspOverlay = spec.id.startsWith('lsp.') || spec.id.startsWith('lsp_client.');
+
+    if (activeViewKind === 'webgl2') {
+      if (!isLspOverlay) {
+        touchOverlay?.render(null, editor.is_read_only());
+        return;
+      }
+    } else if (!isLspOverlay) {
+      touchOverlay?.render(spec, editor.is_read_only());
+      return;
+    }
+
+    touchOverlay?.clearState();
     lspOverlayEl.hidden = false;
     lspOverlayEl.replaceChildren();
 
@@ -613,12 +645,17 @@ async function bootstrap(): Promise<void> {
 
   const pumpOutboundRequests = (): Promise<void> => {
     if (pumpPromise) {
+      pumpPending = true;
       return pumpPromise;
     }
     const run = async (): Promise<void> => {
       while (client.isConnected()) {
+        pumpPending = false;
         const reqs = JSON.parse(editor.take_outbound_requests_json()) as SystemRequestEnvelope[];
-        if (reqs.length === 0) break;
+        if (reqs.length === 0) {
+          if (!pumpPending) break;
+          continue;
+        }
         for (const req of reqs) {
           if (!client.isConnected()) break;
           let resp: SystemResponseEnvelope;
@@ -643,6 +680,10 @@ async function bootstrap(): Promise<void> {
     };
     pumpPromise = run().finally(() => {
       pumpPromise = null;
+      if (pumpPending) {
+        pumpPending = false;
+        void pumpOutboundRequests();
+      }
     });
     return pumpPromise;
   };
@@ -974,6 +1015,16 @@ async function bootstrap(): Promise<void> {
   viewToggleBtn?.addEventListener('click', () => {
     setActiveViewKind(activeViewKind === 'dom-touch' ? 'webgl2' : 'dom-touch');
   });
+  filesBtn?.addEventListener('click', () => {
+    editor.apply_edit_intent(
+      JSON.stringify({ Command: { name: 'file_browser.toggle', args: [] } }),
+    );
+    flushPostDispatch();
+    scheduleRender();
+    if (!editor.active_overlay_json()) {
+      focusActiveView();
+    }
+  });
   takeoverBtn?.addEventListener('click', () => {
     void performTakeOver();
   });
@@ -1024,6 +1075,7 @@ async function bootstrap(): Promise<void> {
     metricsCache,
     onPointerDown: (xPx, yPx, button, shift, ctrl, alt) => {
       if (editor.pointer_down(xPx, yPx, button, shift, ctrl, alt)) {
+        flushPostDispatch();
         scheduleRender();
       }
     },
@@ -1039,6 +1091,7 @@ async function bootstrap(): Promise<void> {
     },
     onWheel: (xPx, yPx, deltaRows, deltaCols) => {
       if (editor.wheel_scroll(xPx, yPx, deltaRows, deltaCols)) {
+        flushPostDispatch();
         scheduleRender();
       }
     },

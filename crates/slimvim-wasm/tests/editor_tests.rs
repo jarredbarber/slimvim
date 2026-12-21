@@ -1572,3 +1572,117 @@ fn editor_engine_readonly_rejects_mutating_vim_ex_and_cmdline_overlay() {
         slimvim_protocol::SystemRequest::WriteCas { .. }
     ));
 }
+
+#[test]
+fn editor_engine_file_browser_overlay_pointer_and_wheel_routing() {
+    let primary = load_primary_font();
+    let mut engine = EditorEngine::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(800, 600);
+    engine.set_workspace_root("file:///workspace").unwrap();
+    engine
+        .open_document("file:///workspace/a.txt", "alpha\n", None, None)
+        .unwrap();
+
+    // Open file browser via `<Space> e`
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char(' ')), 10.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('e')), 20.0)
+            .unwrap()
+    );
+    let overlay = engine.active_overlay().unwrap();
+    assert_eq!(overlay.id, "file_browser.overlay");
+
+    let reqs = engine.drain_system_requests();
+    let list_id = match reqs.first() {
+        Some(env) => match &env.request {
+            slimvim_protocol::SystemRequest::List { uri, recursive } => {
+                assert_eq!(uri.as_str(), "file:///workspace");
+                assert!(!recursive);
+                env.id.clone()
+            }
+            other => panic!("expected List, got {other:?}"),
+        },
+        None => panic!("expected List request"),
+    };
+
+    let list_resp = SystemResponseEnvelope {
+        jsonrpc: "2.0".to_owned(),
+        id: Some(list_id),
+        response: SystemResponse::List {
+            uri: Uri::parse("file:///workspace").unwrap(),
+            entries: vec![
+                FileMetadata {
+                    uri: Uri::parse("file:///workspace/a.txt").unwrap(),
+                    byte_len: 6,
+                    modified_unix_ms: None,
+                    base_revision: None,
+                    is_dir: false,
+                    readonly: false,
+                },
+                FileMetadata {
+                    uri: Uri::parse("file:///workspace/b.txt").unwrap(),
+                    byte_len: 5,
+                    modified_unix_ms: None,
+                    base_revision: None,
+                    is_dir: false,
+                    readonly: false,
+                },
+                FileMetadata {
+                    uri: Uri::parse("file:///workspace/c.txt").unwrap(),
+                    byte_len: 5,
+                    modified_unix_ms: None,
+                    base_revision: None,
+                    is_dir: false,
+                    readonly: false,
+                },
+            ],
+        },
+    };
+    assert!(
+        engine
+            .handle_system_response_json(&serde_json::to_string(&list_resp).unwrap())
+            .unwrap()
+    );
+    assert_eq!(engine.active_overlay().unwrap().selected_index, 0);
+
+    // Wheel scroll moves selection down and up inside the overlay
+    assert!(engine.wheel_scroll(400.0, 200.0, 1, 0));
+    assert_eq!(engine.active_overlay().unwrap().selected_index, 1);
+    assert!(engine.wheel_scroll(400.0, 200.0, -1, 0));
+    assert_eq!(engine.active_overlay().unwrap().selected_index, 0);
+
+    // Click row 1 (`b.txt`) inside overlay clip_rect -> selects & activates (emits Read)
+    let ov_layer = engine
+        .layers()
+        .iter()
+        .find(|l| l.kind == LayerKind::Overlay)
+        .unwrap()
+        .clip_rect;
+    let ch = engine.cell_height();
+    let row_1_x = ov_layer.x + ov_layer.w * 0.5;
+    let row_1_y = ov_layer.y + 3.5 * ch;
+    assert!(engine.pointer_down(row_1_x, row_1_y, 0, false, false, false));
+    assert!(engine.active_overlay().is_none());
+
+    let read_reqs = engine.drain_system_requests();
+    assert_eq!(read_reqs.len(), 1);
+    assert!(matches!(
+        &read_reqs[0].request,
+        slimvim_protocol::SystemRequest::Read { uri } if uri.as_str() == "file:///workspace/b.txt"
+    ));
+
+    // Reopen and click outside overlay bounds -> closes overlay
+    assert!(
+        engine
+            .dispatch_command("file_browser.open", &[], 30.0)
+            .unwrap()
+    );
+    assert!(engine.active_overlay().is_some());
+    assert!(engine.pointer_down(2.0, 2.0, 0, false, false, false));
+    assert!(engine.active_overlay().is_none());
+}

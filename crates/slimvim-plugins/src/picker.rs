@@ -627,6 +627,33 @@ impl Plugin for PickerPlugin {
                 self.confirm_selection(ctx);
                 PluginDispatch::Handled
             }
+            "picker.select_index" => {
+                if self.is_open
+                    && !self.visible_targets.is_empty()
+                    && let Some(idx) = args.first().and_then(|s| s.parse::<usize>().ok())
+                {
+                    self.selected_index = idx.min(self.visible_targets.len().saturating_sub(1));
+                    self.refresh_overlay(ctx);
+                }
+                PluginDispatch::Handled
+            }
+            "picker.scroll" => {
+                if self.is_open
+                    && !self.visible_targets.is_empty()
+                    && let Some(delta) = args.first().and_then(|s| s.parse::<isize>().ok())
+                {
+                    let len = self.visible_targets.len();
+                    self.selected_index = if delta >= 0 {
+                        self.selected_index
+                            .saturating_add(delta.unsigned_abs())
+                            .min(len.saturating_sub(1))
+                    } else {
+                        self.selected_index.saturating_sub(delta.unsigned_abs())
+                    };
+                    self.refresh_overlay(ctx);
+                }
+                PluginDispatch::Handled
+            }
             "picker.set_mode" => {
                 if let Some(mode) = args.first().and_then(|s| PickerMode::parse(s)) {
                     let q = self.query.clone();

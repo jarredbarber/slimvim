@@ -8,6 +8,7 @@ pub mod clipboard;
 pub mod config;
 pub mod conflict;
 pub mod context;
+pub mod file_browser;
 pub mod fuzzy;
 pub mod host;
 pub mod keymap;
@@ -32,6 +33,7 @@ pub use conflict::{
 pub use context::{
     OverlayItem, OverlayKind, OverlaySpec, PluginContext, ViewAction,
 };
+pub use file_browser::{FILE_BROWSER_OVERLAY_ID, FileBrowserPlugin};
 pub use fuzzy::{
     FuzzyScratch, PreparedCandidate, PreparedQuery, fuzzy_match_path, fuzzy_match_prepared,
     prepare_path_chars,

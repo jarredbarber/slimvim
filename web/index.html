@@ -449,6 +449,196 @@
       .lsp-overlay-detail {
         color: var(--muted);
       }
+      .lsp-overlay--touch {
+        position: absolute;
+        inset: 0;
+        top: 0;
+        right: 0;
+        min-width: 0;
+        max-width: none;
+        max-height: none;
+        border: 0;
+        border-radius: 0;
+        z-index: 30;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 12px;
+        background: rgba(12, 14, 18, 0.56);
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+        box-shadow: none;
+      }
+      .lsp-overlay--touch[hidden] {
+        display: none;
+      }
+      .touch-overlay-panel {
+        width: min(560px, 100%);
+        max-height: min(82vh, 560px);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 12px;
+        border-radius: 10px;
+        border: 1px solid var(--slimvim-gutter-fg, var(--border));
+        background: var(--slimvim-status-bg, var(--surface));
+        color: var(--slimvim-fg, var(--text));
+        font-family: var(--font-mono);
+        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+      }
+      .touch-overlay-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .touch-overlay-title {
+        font-size: 13px;
+        font-weight: 700;
+        color: var(--slimvim-cursor, var(--accent));
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .touch-overlay-close {
+        min-width: 34px;
+        min-height: 34px;
+        border-radius: 6px;
+        border: 1px solid var(--slimvim-gutter-fg, var(--border));
+        background: var(--slimvim-bg, var(--bg));
+        color: var(--slimvim-fg, var(--text));
+        font-size: 16px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      .touch-overlay-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .touch-overlay-btn {
+        min-height: 34px;
+        padding: 0 10px;
+        border-radius: 6px;
+        border: 1px solid var(--slimvim-gutter-fg, var(--border));
+        background: var(--slimvim-bg, var(--bg));
+        color: var(--slimvim-fg, var(--text));
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .touch-overlay-btn--accent {
+        border-color: var(--slimvim-cursor, var(--accent));
+        color: var(--slimvim-cursor, var(--accent));
+      }
+      .touch-overlay-btn--danger {
+        border-color: var(--danger);
+        color: var(--danger);
+      }
+      .touch-overlay-btn:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .touch-overlay-input-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .touch-overlay-prompt {
+        font-size: 12px;
+        color: var(--slimvim-cursor, var(--accent));
+        white-space: nowrap;
+      }
+      .touch-overlay-input {
+        flex: 1 1 auto;
+        min-width: 0;
+        height: 38px;
+        padding: 0 10px;
+        border-radius: 6px;
+        border: 1px solid var(--slimvim-gutter-fg, var(--border));
+        background: var(--slimvim-bg, var(--bg));
+        color: var(--slimvim-fg, var(--text));
+        font-family: inherit;
+        font-size: 13px;
+      }
+      .touch-overlay-confirm-msg {
+        margin: 4px 0;
+        font-size: 13px;
+        color: var(--slimvim-fg, var(--text));
+      }
+      .touch-overlay-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        max-height: 48vh;
+      }
+      .touch-overlay-item {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        border-radius: 6px;
+        border: 1px solid transparent;
+        background: var(--slimvim-bg, var(--bg));
+      }
+      .touch-overlay-item.is-selected {
+        background: var(--slimvim-selection, rgba(246, 193, 119, 0.18));
+        border-color: var(--slimvim-cursor, var(--accent));
+      }
+      .touch-overlay-item-main {
+        flex: 1 1 auto;
+        min-width: 0;
+        min-height: 42px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 10px;
+        border: 0;
+        background: transparent;
+        color: var(--slimvim-fg, var(--text));
+        font-family: inherit;
+        font-size: 13px;
+        text-align: left;
+        cursor: pointer;
+      }
+      .touch-overlay-item-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .touch-overlay-item-detail {
+        flex: 0 0 auto;
+        font-size: 11px;
+        color: var(--slimvim-gutter-fg, var(--muted));
+      }
+      .touch-overlay-item-actions {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding-right: 6px;
+      }
+      .touch-overlay-row-btn {
+        min-height: 30px;
+        padding: 0 8px;
+        border-radius: 4px;
+        border: 1px solid var(--slimvim-gutter-fg, var(--border));
+        background: var(--slimvim-status-bg, var(--surface));
+        color: var(--slimvim-fg, var(--text));
+        font-family: inherit;
+        font-size: 11px;
+        cursor: pointer;
+      }
+      .touch-overlay-empty {
+        padding: 12px 10px;
+        color: var(--slimvim-gutter-fg, var(--muted));
+        font-size: 12px;
+        text-align: center;
+      }
     </style>
   </head>
   <body>
@@ -462,6 +652,7 @@
         </div>
         <div class="toolbar-right">
           <span id="ws-status" class="ws-status">connecting</span>
+          <button id="files-btn" class="view-toggle-btn" type="button">Files</button>
           <button id="view-toggle-btn" class="view-toggle-btn" type="button">Touch</button>
           <button id="save-btn" class="save-btn" type="button" disabled>Save</button>
         </div>
