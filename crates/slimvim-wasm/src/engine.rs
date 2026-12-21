@@ -5,11 +5,9 @@ use slimvim_core::wal::{
     replay_wal_bytes as core_replay_wal_bytes,
 };
 use slimvim_core::{
-    Buffer, BufferId, BufferRevision, CoreError, Decoration, DeleteDirection, EditIntent,
-    EditOrigin, KeyChord, KeyCode, Selection, SelectionSet, TextIntent, Transaction, ViewId,
-    Workspace, clamp_byte_to_char_boundary, diff_utf8_strings,
-    line_content_col_utf16_to_utf8_byte, next_char_byte, prev_char_byte,
-    rope_line_content_byte_len,
+    Buffer, BufferId, BufferRevision, CoreError, Decoration, EditIntent, EditOrigin, KeyChord,
+    KeyCode, Selection, SelectionSet, TextIntent, Transaction, ViewId, Workspace,
+    diff_utf8_strings, line_content_col_utf16_to_utf8_byte, rope_line_content_byte_len,
 };
 use slimvim_plugins::{
     ClipboardPlugin, CommittedWalTx, ConflictHandle, ConflictPlugin, DispatchReport, FocusTarget,
@@ -23,8 +21,8 @@ use slimvim_protocol::{
 use slimvim_render::RenderError;
 use slimvim_render::atlas::GlyphAtlas;
 use slimvim_render::frame::{
-    FrameContext, GLYPH_STRIDE_FLOATS, HitTarget, QUAD_STRIDE_FLOATS, RenderClipRect, RenderFrame,
-    RenderLayer, compute_split_layout, cursor_line_and_display_col,
+    FrameContext, GLYPH_STRIDE_FLOATS, HitTarget, QUAD_STRIDE_FLOATS, RenderFrame, RenderLayer,
+    ensure_view_cursor_visible, sync_workspace_viewports,
 };
 use slimvim_render::primitives::PRIMITIVE_STRIDE_FLOATS;
 use std::collections::{BTreeSet, VecDeque};
@@ -637,7 +635,7 @@ impl EditorEngine {
         let report = self.host.dispatch_intent(intent.clone(), now_ms)?;
 
         if report.dispatch == PluginDispatch::Pass {
-            if let Some(fallback) = self.apply_fallback_intent(&intent)? {
+            if let Some(fallback) = self.host.apply_baseline_intent(&intent, now_ms)? {
                 self.sync_all_viewport_dimensions();
                 if fallback.scroll_to_cursor
                     && let Some(view_id) = self.host.workspace().active_view_id()
@@ -1178,24 +1176,7 @@ impl EditorEngine {
 
     #[must_use]
     pub fn copy_selection_text(&self) -> Option<String> {
-        let view = self.host.workspace().active_view()?;
-        let buf = self.host.workspace().buffer(view.buffer_id)?;
-        let rope = buf.rope();
-        let mut out = Vec::new();
-        for sel in view.selections().selections() {
-            let s = clamp_byte_to_char_boundary(rope, sel.start());
-            let e = clamp_byte_to_char_boundary(rope, sel.end()).max(s);
-            if s < e {
-                let sc = rope.byte_to_char(s);
-                let ec = rope.byte_to_char(e);
-                out.push(rope.slice(sc..ec).to_string());
-            }
-        }
-        if out.is_empty() {
-            None
-        } else {
-            Some(out.join("\n"))
-        }
+        self.host.workspace().active_selected_text()
     }
 
     pub fn paste_clipboard_text(&mut self, text: &str, now_ms: f64) -> Result<bool, EngineError> {
@@ -1594,226 +1575,6 @@ impl EditorEngine {
         }
     }
 
-    fn apply_fallback_intent(
-        &mut self,
-        intent: &EditIntent,
-    ) -> Result<Option<FallbackOutcome>, EngineError> {
-        let Some(view_id) = self.host.workspace().active_view_id() else {
-            return Ok(None);
-        };
-        let Some(view) = self.host.workspace().view(view_id) else {
-            return Ok(None);
-        };
-        let buffer_id = view.buffer_id;
-
-        match intent {
-            EditIntent::Text(text_intent) => {
-                self.apply_fallback_text_intent(buffer_id, view_id, text_intent)
-            }
-            EditIntent::KeyChord(chord) => match chord.key {
-                KeyCode::Char('z' | 'Z') if chord.modifiers.ctrl || chord.modifiers.meta => {
-                    if chord.modifiers.shift {
-                        self.apply_fallback_redo(buffer_id, view_id)
-                    } else {
-                        self.apply_fallback_undo(buffer_id, view_id)
-                    }
-                }
-                KeyCode::Char('y') if chord.modifiers.ctrl => {
-                    self.apply_fallback_redo(buffer_id, view_id)
-                }
-                _ => Ok(None),
-            },
-            EditIntent::Command { .. } => Ok(None),
-        }
-    }
-
-    fn apply_fallback_text_intent(
-        &mut self,
-        buffer_id: BufferId,
-        view_id: ViewId,
-        text_intent: &TextIntent,
-    ) -> Result<Option<FallbackOutcome>, EngineError> {
-        let Some(buf) = self.host.workspace().buffer(buffer_id) else {
-            return Ok(None);
-        };
-        let Some(view) = self.host.workspace().view(view_id) else {
-            return Ok(None);
-        };
-        let primary = view.selections().primary();
-        let mut scroll_to_cursor = true;
-
-        let tx = match text_intent {
-            TextIntent::Insert { text } => {
-                let start = clamp_byte_to_char_boundary(buf.rope(), primary.start());
-                let end = clamp_byte_to_char_boundary(buf.rope(), primary.end());
-                let next_cursor = start.saturating_add(text.len());
-                Transaction::builder(buffer_id)
-                    .target_view(view_id)
-                    .replace(start, end, text.clone())
-                    .set_selections(SelectionSet::single(Selection::cursor(next_cursor)))
-                    .build()
-            }
-            TextIntent::Delete { range, direction } => {
-                let (start, end) = if let Some(r) = range {
-                    let s = clamp_byte_to_char_boundary(buf.rope(), r.start);
-                    let e = clamp_byte_to_char_boundary(buf.rope(), r.end).max(s);
-                    (s, e)
-                } else if !primary.is_collapsed() {
-                    let s = clamp_byte_to_char_boundary(buf.rope(), primary.start());
-                    let e = clamp_byte_to_char_boundary(buf.rope(), primary.end()).max(s);
-                    (s, e)
-                } else {
-                    let head = clamp_byte_to_char_boundary(buf.rope(), primary.head);
-                    let rope = buf.rope();
-                    match direction {
-                        DeleteDirection::Backward => {
-                            let prev = prev_char_byte(rope, head);
-                            if prev == head {
-                                return Ok(None);
-                            }
-                            (prev, head)
-                        }
-                        DeleteDirection::Forward => {
-                            let next = next_char_byte(rope, head);
-                            if next == head {
-                                return Ok(None);
-                            }
-                            (head, next)
-                        }
-                        DeleteDirection::Range => return Ok(None),
-                    }
-                };
-                if start >= end {
-                    return Ok(None);
-                }
-                Transaction::builder(buffer_id)
-                    .target_view(view_id)
-                    .replace(start, end, "")
-                    .set_selections(SelectionSet::single(Selection::cursor(start)))
-                    .build()
-            }
-            TextIntent::ReplaceRange {
-                start_byte,
-                end_byte,
-                text,
-            }
-            | TextIntent::CompositionCommit {
-                start_byte,
-                end_byte,
-                text,
-            } => {
-                let s = clamp_byte_to_char_boundary(buf.rope(), *start_byte);
-                let e = clamp_byte_to_char_boundary(buf.rope(), *end_byte).max(s);
-                let next_cursor = s.saturating_add(text.len());
-                Transaction::builder(buffer_id)
-                    .target_view(view_id)
-                    .replace(s, e, text.clone())
-                    .set_selections(SelectionSet::single(Selection::cursor(next_cursor)))
-                    .build()
-            }
-            TextIntent::ReplaceRangeUtf16 {
-                start_utf16,
-                end_utf16,
-                text,
-            } => {
-                let s = buf.utf16_to_utf8_byte(*start_utf16);
-                let e = buf.utf16_to_utf8_byte(*end_utf16).max(s);
-                let next_cursor = s.saturating_add(text.len());
-                Transaction::builder(buffer_id)
-                    .target_view(view_id)
-                    .replace(s, e, text.clone())
-                    .set_selections(SelectionSet::single(Selection::cursor(next_cursor)))
-                    .build()
-            }
-            TextIntent::SetSelections {
-                selections,
-                primary_index,
-            } => {
-                let mut sel_set = SelectionSet::from_vec(selections.clone(), *primary_index);
-                sel_set.clamp_to_buffer(buf);
-                if &sel_set == view.selections() {
-                    return Ok(None);
-                }
-                scroll_to_cursor = false;
-                Transaction::builder(buffer_id)
-                    .target_view(view_id)
-                    .record_undo(false)
-                    .set_selections(sel_set)
-                    .build()
-            }
-            TextIntent::Undo => {
-                return self.apply_fallback_undo(buffer_id, view_id);
-            }
-            TextIntent::Redo => {
-                return self.apply_fallback_redo(buffer_id, view_id);
-            }
-        };
-
-        let kind = WalTxKind::Apply {
-            origin: tx.origin.clone(),
-            changes: tx.changes.clone(),
-            selection_update: tx.selection_update.clone(),
-            viewport_update: tx.viewport_update,
-            record_undo: tx.record_undo,
-            mark_dirty: tx.mark_dirty,
-            base_revision_update: tx.base_revision_update.clone(),
-        };
-        let now_ms = self.next_clock_ms();
-        let receipt = self.host.apply_transaction(tx, now_ms)?;
-        Ok(Some(FallbackOutcome {
-            buffer_id,
-            wal_tx: CommittedWalTx {
-                buffer_id,
-                from_rev: receipt.from_rev,
-                to_rev: receipt.to_rev,
-                kind,
-            },
-            scroll_to_cursor,
-        }))
-    }
-
-    fn apply_fallback_undo(
-        &mut self,
-        buffer_id: BufferId,
-        view_id: ViewId,
-    ) -> Result<Option<FallbackOutcome>, EngineError> {
-        let now_ms = self.next_clock_ms();
-        let Some(receipt) = self.host.undo(view_id, now_ms)? else {
-            return Ok(None);
-        };
-        Ok(Some(FallbackOutcome {
-            buffer_id,
-            wal_tx: CommittedWalTx {
-                buffer_id,
-                from_rev: receipt.from_rev,
-                to_rev: receipt.to_rev,
-                kind: WalTxKind::Undo,
-            },
-            scroll_to_cursor: true,
-        }))
-    }
-
-    fn apply_fallback_redo(
-        &mut self,
-        buffer_id: BufferId,
-        view_id: ViewId,
-    ) -> Result<Option<FallbackOutcome>, EngineError> {
-        let now_ms = self.next_clock_ms();
-        let Some(receipt) = self.host.redo(view_id, now_ms)? else {
-            return Ok(None);
-        };
-        Ok(Some(FallbackOutcome {
-            buffer_id,
-            wal_tx: CommittedWalTx {
-                buffer_id,
-                from_rev: receipt.from_rev,
-                to_rev: receipt.to_rev,
-                kind: WalTxKind::Redo,
-            },
-            scroll_to_cursor: true,
-        }))
-    }
-
     fn capture_pre_wal_states(&self) -> Vec<PreBufferWalState> {
         let ws = self.host.workspace();
         let active_view = ws.active_view();
@@ -1953,116 +1714,18 @@ impl EditorEngine {
     }
 
     fn sync_all_viewport_dimensions(&mut self) {
-        let cw = self.atlas.cell_width.max(1.0);
-        let ch = self.atlas.cell_height.max(1.0);
-        let (total_cols, total_rows) =
-            RenderFrame::grid_dimensions(self.width_px, self.height_px, cw, ch);
-        let text_rows = RenderFrame::text_rows_for_total_rows(total_rows);
-        let text_area_h = if total_rows >= 2 {
-            (text_rows as f32 * ch).min(self.height_px as f32).max(ch)
-        } else {
-            self.height_px as f32
-        };
-        let divider_px = (self.atlas.font_size_px * 0.14).round().clamp(1.0, 3.0);
-        let area = RenderClipRect {
-            x: 0.0,
-            y: 0.0,
-            w: self.width_px as f32,
-            h: text_area_h,
-        };
-        let mut layout = compute_split_layout(self.host.workspace().root_split(), area, divider_px);
-        let active_id = self.host.workspace().active_view_id();
-        if layout.panes.is_empty()
-            && let Some(active) = active_id
-        {
-            layout.panes.push(slimvim_render::frame::PaneRect {
-                view_id: active,
-                rect: area,
-            });
-        }
-        let _ = total_cols;
-
-        for pane in layout.panes {
-            let pane_cols = (pane.rect.w / cw).floor().max(1.0) as usize;
-            let pane_rows = if active_id == Some(pane.view_id) {
-                self.touch_viewport_rows
-                    .unwrap_or_else(|| (pane.rect.h / ch).floor().max(1.0) as usize)
-            } else {
-                (pane.rect.h / ch).floor().max(1.0) as usize
-            };
-            let line_count = self
-                .host
-                .workspace()
-                .view(pane.view_id)
-                .and_then(|v| self.host.workspace().buffer(v.buffer_id))
-                .map_or(1, Buffer::len_lines);
-            let text_cols = RenderFrame::text_cols_for_line_count(pane_cols, line_count);
-            if let Some(view) = self.host.workspace_mut().view_mut(pane.view_id) {
-                view.viewport.width_cols = text_cols;
-                view.viewport.height_rows = pane_rows;
-            }
-        }
+        sync_workspace_viewports(
+            self.host.workspace_mut(),
+            &self.atlas,
+            self.width_px,
+            self.height_px,
+            self.touch_viewport_rows,
+        );
     }
 
     fn ensure_cursor_visible(&mut self, view_id: ViewId) {
-        let Some(view) = self.host.workspace().view(view_id) else {
-            return;
-        };
-        let buffer_id = view.buffer_id;
-        let Some(buf) = self.host.workspace().buffer(buffer_id) else {
-            return;
-        };
-        let head = view.selections().primary().head.min(buf.len_bytes());
-        let (cursor_line, cursor_col) = cursor_line_and_display_col(buf, head);
-        let (_, cursor_col_byte) = buf.utf8_byte_to_line_col_utf8(head);
-        let height = view.viewport.height_rows.max(1);
-        let width = view.viewport.width_cols.max(1);
-        let mut scroll_line = view.viewport.scroll_line;
-        let mut scroll_col = view.viewport.scroll_col;
-
-        if view.viewport.soft_wrap {
-            scroll_col = 0;
-            if cursor_line < scroll_line {
-                scroll_line = cursor_line;
-            } else {
-                let mut probe = view.clone();
-                while scroll_line < cursor_line {
-                    probe.viewport.scroll_line = scroll_line;
-                    if probe
-                        .project_viewport(buf)
-                        .logical_to_visual(buf, cursor_line, cursor_col_byte)
-                        .is_some()
-                    {
-                        break;
-                    }
-                    scroll_line = scroll_line.saturating_add(1);
-                }
-            }
-        } else {
-            if cursor_line < scroll_line {
-                scroll_line = cursor_line;
-            } else if cursor_line >= scroll_line.saturating_add(height) {
-                scroll_line = cursor_line.saturating_add(1).saturating_sub(height);
-            }
-
-            if cursor_col < scroll_col {
-                scroll_col = cursor_col;
-            } else if cursor_col >= scroll_col.saturating_add(width) {
-                scroll_col = cursor_col.saturating_add(1).saturating_sub(width);
-            }
-        }
-
-        if let Some(view_mut) = self.host.workspace_mut().view_mut(view_id) {
-            view_mut.viewport.scroll_line = scroll_line;
-            view_mut.viewport.scroll_col = scroll_col;
-        }
+        ensure_view_cursor_visible(self.host.workspace_mut(), view_id);
     }
-}
-
-struct FallbackOutcome {
-    buffer_id: BufferId,
-    wal_tx: CommittedWalTx,
-    scroll_to_cursor: bool,
 }
 
 fn clamp_now_ms(raw: f64) -> u64 {

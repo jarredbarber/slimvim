@@ -457,35 +457,13 @@ impl RenderFrame {
         let mut scratch_buf: Option<UnicodeBuffer> = None;
         let mut placements: Vec<ShapedPlacement> = Vec::new();
         let mut row_cells: Vec<RenderCell> = Vec::with_capacity(total_cols);
-
         let text_rows = Self::text_rows_for_total_rows(total_rows);
-        let text_area_h = if total_rows >= 2 {
-            (text_rows as f32 * ch).min(height_px as f32).max(ch)
-        } else {
-            height_px as f32
-        };
-        let divider_px = (atlas.font_size_px * 0.14).round().clamp(1.0, 3.0);
 
         let primary_arc = atlas.primary_bytes();
         let fallback_arc = atlas.fallback_bytes();
         let faces = ShapeFaces::from_bytes(&primary_arc, fallback_arc.as_deref());
 
-        let split_area = RenderClipRect {
-            x: 0.0,
-            y: 0.0,
-            w: width_px as f32,
-            h: text_area_h,
-        };
-        let mut split_layout =
-            compute_split_layout(workspace.root_split(), split_area, divider_px);
-        if split_layout.panes.is_empty()
-            && let Some(active_view) = workspace.active_view()
-        {
-            split_layout.panes.push(PaneRect {
-                view_id: active_view.id,
-                rect: split_area,
-            });
-        }
+        let split_layout = solve_workspace_split_layout(workspace, atlas, width_px, height_px);
 
         let multi_pane = split_layout.panes.len() > 1;
         let active_view_id = workspace.active_view_id();
@@ -2030,6 +2008,128 @@ pub fn cursor_line_and_display_col(buffer: &Buffer, byte_offset: usize) -> (usiz
         }
     }
     (line_idx, display_col)
+}
+
+fn solve_workspace_split_layout(
+    workspace: &Workspace,
+    atlas: &GlyphAtlas,
+    width_px: u32,
+    height_px: u32,
+) -> SplitLayout {
+    let cw = atlas.cell_width.max(1.0);
+    let ch = atlas.cell_height.max(1.0);
+    let (_, total_rows) = RenderFrame::grid_dimensions(width_px, height_px, cw, ch);
+    let text_rows = RenderFrame::text_rows_for_total_rows(total_rows);
+    let text_area_h = if total_rows >= 2 {
+        (text_rows as f32 * ch).min(height_px as f32).max(ch)
+    } else {
+        height_px as f32
+    };
+    let divider_px = (atlas.font_size_px * 0.14).round().clamp(1.0, 3.0);
+    let area = RenderClipRect {
+        x: 0.0,
+        y: 0.0,
+        w: width_px as f32,
+        h: text_area_h,
+    };
+    let mut layout = compute_split_layout(workspace.root_split(), area, divider_px);
+    if layout.panes.is_empty()
+        && let Some(active_id) = workspace.active_view_id()
+    {
+        layout.panes.push(PaneRect {
+            view_id: active_id,
+            rect: area,
+        });
+    }
+    layout
+}
+
+/// Synchronize `width_cols` and `height_rows` across every split pane in `workspace`.
+pub fn sync_workspace_viewports(
+    workspace: &mut Workspace,
+    atlas: &GlyphAtlas,
+    width_px: u32,
+    height_px: u32,
+    active_override_rows: Option<usize>,
+) {
+    let cw = atlas.cell_width.max(1.0);
+    let ch = atlas.cell_height.max(1.0);
+    let layout = solve_workspace_split_layout(workspace, atlas, width_px, height_px);
+    let active_id = workspace.active_view_id();
+
+    for pane in layout.panes {
+        let pane_cols = (pane.rect.w / cw).floor().max(1.0) as usize;
+        let pane_rows = if active_id == Some(pane.view_id) {
+            active_override_rows
+                .unwrap_or_else(|| (pane.rect.h / ch).floor().max(1.0) as usize)
+        } else {
+            (pane.rect.h / ch).floor().max(1.0) as usize
+        };
+        let line_count = workspace
+            .view(pane.view_id)
+            .and_then(|v| workspace.buffer(v.buffer_id))
+            .map_or(1, Buffer::len_lines);
+        let text_cols = RenderFrame::text_cols_for_line_count(pane_cols, line_count);
+        if let Some(view) = workspace.view_mut(pane.view_id) {
+            view.viewport.width_cols = text_cols;
+            view.viewport.height_rows = pane_rows;
+        }
+    }
+}
+
+/// Scroll `view_id`'s viewport just enough to keep its primary cursor visible,
+/// respecting both soft-wrapped and unwrapped horizontal/vertical projections.
+pub fn ensure_view_cursor_visible(workspace: &mut Workspace, view_id: ViewId) {
+    let Some(view) = workspace.view(view_id) else {
+        return;
+    };
+    let Some(buf) = workspace.buffer(view.buffer_id) else {
+        return;
+    };
+    let head = view.selections().primary().head.min(buf.len_bytes());
+    let (cursor_line, cursor_col) = cursor_line_and_display_col(buf, head);
+    let (_, cursor_col_byte) = buf.utf8_byte_to_line_col_utf8(head);
+    let height = view.viewport.height_rows.max(1);
+    let width = view.viewport.width_cols.max(1);
+    let mut scroll_line = view.viewport.scroll_line;
+    let mut scroll_col = view.viewport.scroll_col;
+
+    if view.viewport.soft_wrap {
+        scroll_col = 0;
+        if cursor_line < scroll_line {
+            scroll_line = cursor_line;
+        } else {
+            let mut probe = view.clone();
+            while scroll_line < cursor_line {
+                probe.viewport.scroll_line = scroll_line;
+                if probe
+                    .project_viewport(buf)
+                    .logical_to_visual(buf, cursor_line, cursor_col_byte)
+                    .is_some()
+                {
+                    break;
+                }
+                scroll_line = scroll_line.saturating_add(1);
+            }
+        }
+    } else {
+        if cursor_line < scroll_line {
+            scroll_line = cursor_line;
+        } else if cursor_line >= scroll_line.saturating_add(height) {
+            scroll_line = cursor_line.saturating_add(1).saturating_sub(height);
+        }
+
+        if cursor_col < scroll_col {
+            scroll_col = cursor_col;
+        } else if cursor_col >= scroll_col.saturating_add(width) {
+            scroll_col = cursor_col.saturating_add(1).saturating_sub(width);
+        }
+    }
+
+    if let Some(view_mut) = workspace.view_mut(view_id) {
+        view_mut.viewport.scroll_line = scroll_line;
+        view_mut.viewport.scroll_col = scroll_col;
+    }
 }
 
 fn digits_count(n: usize) -> usize {

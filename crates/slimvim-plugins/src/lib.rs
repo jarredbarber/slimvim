@@ -3,6 +3,7 @@
 //! Compiled plugin framework, host bootstrap, keymap chord/timeout resolver,
 //! declarative TOML/JSON configuration, and semantic theme tokens for `slimvim`.
 
+pub mod baseline;
 pub mod clipboard;
 pub mod config;
 pub mod conflict;
@@ -17,6 +18,7 @@ pub mod picker;
 pub mod plugin;
 pub mod theme;
 
+pub use baseline::BaselineOutcome;
 pub use clipboard::ClipboardPlugin;
 pub use config::{
     ConfigCache, ConfigError, MemoryConfigCache, parse_config_auto, parse_config_json,

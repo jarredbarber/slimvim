@@ -104,7 +104,7 @@ fn input_translates_keys_modifiers_and_ime_to_intents() -> TestResult {
     )?;
     assert_eq!(esc.key, KeyCode::Escape);
 
-    let ime_commit = ime_to_intent(&Ime::Commit("hello 世界".to_owned()), 5, Some((2, 5)));
+    let ime_commit = ime_to_intent(&Ime::Commit("hello 世界".to_owned()), Some((2, 5)));
     assert_eq!(
         ime_commit,
         Some(EditIntent::Text(TextIntent::CompositionCommit {
@@ -114,7 +114,7 @@ fn input_translates_keys_modifiers_and_ime_to_intents() -> TestResult {
         }))
     );
 
-    let ime_commit_no_preedit = ime_to_intent(&Ime::Commit("abc".to_owned()), 5, None);
+    let ime_commit_no_preedit = ime_to_intent(&Ime::Commit("abc".to_owned()), None);
     assert_eq!(
         ime_commit_no_preedit,
         Some(EditIntent::Text(TextIntent::Insert {
@@ -315,7 +315,7 @@ fn headless_offscreen_wgpu_renders_all_layers_and_detects_edit_delta() -> TestRe
         10,
     )?;
 
-    let mut frame_before = session.clone_render_frame();
+    let mut frame_before = session.frame().clone();
     let pm = PrimitiveMetrics {
         cw: session.atlas().cell_width,
         ch: session.atlas().cell_height,
@@ -896,5 +896,97 @@ fn load_initial_from_provider_missing_file_sets_new_file_status() -> TestResult 
         session.status_text(),
         Some(format!("New file {}", uri.path()).as_str())
     );
+    Ok(())
+}
+
+#[test]
+fn baseline_page_up_page_down_and_normal_mode_on_transaction_clamping() -> TestResult {
+    let fonts = load_fonts(None, None)?;
+    let mut session = EditorSession::new_in_memory(
+        &fonts.primary,
+        fonts.fallback.as_deref(),
+        14.0,
+        1.25,
+        1.0,
+        ClipboardAdapter::new(Box::new(MemoryClipboard::default())),
+    )?;
+
+    // 1. In Normal mode, baseline TextIntent::Insert should trigger mode_vim::on_transaction clamping.
+    session.open_document(Uri::parse("mem://clamp-test")?, "", None, None)?;
+    assert!(session.dispatch_intent(
+        EditIntent::Text(TextIntent::Insert {
+            text: "ab".to_owned(),
+        }),
+        10,
+    )?);
+    assert_eq!(active_buffer_text(&session), "ab");
+    let head_after_insert = some_or_err(
+        session.workspace().active_view(),
+        "expected active view",
+    )?
+    .selections()
+    .primary()
+    .head;
+    assert_eq!(
+        head_after_insert, 1,
+        "Normal mode on_transaction must clamp cursor onto 'b'"
+    );
+
+    // 2. PageDown / PageUp parity in both modal (Pass) and modeless modes.
+    let many_lines = (0..80)
+        .map(|i| format!("line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    session.open_document(Uri::parse("mem://page-test")?, &many_lines, None, None)?;
+    session.resize(800, 220);
+    let page_rows = some_or_err(
+        session.workspace().active_view(),
+        "expected active view",
+    )?
+    .viewport
+    .height_rows
+    .max(1);
+
+    assert!(session.dispatch_intent(
+        EditIntent::KeyChord(KeyChord {
+            key: KeyCode::PageDown,
+            modifiers: KeyModifiers::default(),
+        }),
+        20,
+    )?);
+    let view_after_down = some_or_err(
+        session.workspace().active_view(),
+        "expected active view",
+    )?;
+    let buf_after_down = some_or_err(
+        session.workspace().buffer(view_after_down.buffer_id),
+        "expected active buffer",
+    )?;
+    let (line_after_down, _) = buf_after_down.utf8_byte_to_line_col_utf8(
+        view_after_down.selections().primary().head,
+    );
+    assert_eq!(line_after_down, page_rows);
+    assert_eq!(view_after_down.viewport.scroll_line, page_rows);
+
+    assert!(session.dispatch_intent(
+        EditIntent::KeyChord(KeyChord {
+            key: KeyCode::PageUp,
+            modifiers: KeyModifiers::default(),
+        }),
+        30,
+    )?);
+    let view_after_up = some_or_err(
+        session.workspace().active_view(),
+        "expected active view",
+    )?;
+    let buf_after_up = some_or_err(
+        session.workspace().buffer(view_after_up.buffer_id),
+        "expected active buffer",
+    )?;
+    let (line_after_up, _) = buf_after_up.utf8_byte_to_line_col_utf8(
+        view_after_up.selections().primary().head,
+    );
+    assert_eq!(line_after_up, 0);
+    assert_eq!(view_after_up.viewport.scroll_line, 0);
     Ok(())
 }

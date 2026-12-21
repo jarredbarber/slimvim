@@ -141,17 +141,17 @@ pub(crate) fn build_text_intent_outcome(
     buf_id: BufferId,
     view_id: ViewId,
     rope: &Rope,
-    selections: &SelectionSet,
+    current_selections: &SelectionSet,
     origin: EditOrigin,
     text_intent: &TextIntent,
 ) -> TextIntentOutcome {
     match text_intent {
         TextIntent::Insert { text } => {
-            let mut changes = Vec::with_capacity(selections.selections().len());
-            let mut next_sels = Vec::with_capacity(selections.selections().len());
+            let mut changes = Vec::with_capacity(current_selections.selections().len());
+            let mut next_sels = Vec::with_capacity(current_selections.selections().len());
             let mut shift: isize = 0;
 
-            for sel in selections.selections() {
+            for sel in current_selections.selections() {
                 let start = clamp_byte_to_char_boundary(rope, sel.start());
                 let end = clamp_byte_to_char_boundary(rope, sel.end()).max(start);
                 changes.push(TextChange::new(start, end, text.as_str()));
@@ -169,7 +169,10 @@ pub(crate) fn build_text_intent_outcome(
                     .target_view(view_id)
                     .origin(origin)
                     .changes(changes)
-                    .set_selections(SelectionSet::from_vec(next_sels, selections.primary_index()))
+                    .set_selections(SelectionSet::from_vec(
+                        next_sels,
+                        current_selections.primary_index(),
+                    ))
                     .build(),
             )
         }
@@ -192,8 +195,8 @@ pub(crate) fn build_text_intent_outcome(
             }
 
             let mut raw_ranges: Vec<(usize, usize)> =
-                Vec::with_capacity(selections.selections().len());
-            for sel in selections.selections() {
+                Vec::with_capacity(current_selections.selections().len());
+            for sel in current_selections.selections() {
                 let (start, end) = if !sel.is_collapsed() || *direction == DeleteDirection::Range {
                     let s = clamp_byte_to_char_boundary(rope, sel.start());
                     let e = clamp_byte_to_char_boundary(rope, sel.end()).max(s);
@@ -235,7 +238,7 @@ pub(crate) fn build_text_intent_outcome(
                         .changes(changes)
                         .set_selections(SelectionSet::from_vec(
                             next_sels,
-                            selections.primary_index(),
+                            current_selections.primary_index(),
                         ))
                         .build(),
                 )
@@ -283,14 +286,22 @@ pub(crate) fn build_text_intent_outcome(
         TextIntent::SetSelections {
             selections,
             primary_index,
-        } => TextIntentOutcome::Transaction(
-            Transaction::builder(buf_id)
-                .target_view(view_id)
-                .origin(origin)
-                .record_undo(false)
-                .set_selections(SelectionSet::from_vec(selections.clone(), *primary_index))
-                .build(),
-        ),
+        } => {
+            let mut sel_set = SelectionSet::from_vec(selections.clone(), *primary_index);
+            sel_set.clamp_to_rope(rope);
+            if &sel_set == current_selections {
+                TextIntentOutcome::Noop
+            } else {
+                TextIntentOutcome::Transaction(
+                    Transaction::builder(buf_id)
+                        .target_view(view_id)
+                        .origin(origin)
+                        .record_undo(false)
+                        .set_selections(sel_set)
+                        .build(),
+                )
+            }
+        }
         TextIntent::Undo => TextIntentOutcome::ViewAction(ViewAction::Undo(Some(view_id))),
         TextIntent::Redo => TextIntentOutcome::ViewAction(ViewAction::Redo(Some(view_id))),
     }

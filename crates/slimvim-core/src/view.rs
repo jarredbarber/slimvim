@@ -131,12 +131,32 @@ impl SelectionSet {
     }
 
     pub fn clamp_to_buffer(&mut self, buffer: &Buffer) {
-        let rope = buffer.rope();
+        self.clamp_to_rope(buffer.rope());
+    }
+
+    pub fn clamp_to_rope(&mut self, rope: &ropey::Rope) {
         for sel in &mut self.selections {
             sel.anchor = clamp_byte_to_char_boundary(rope, sel.anchor);
             sel.head = clamp_byte_to_char_boundary(rope, sel.head);
         }
         self.normalize();
+    }
+
+    /// Extract non-empty selected UTF-8 text segments across all selections in order.
+    #[must_use]
+    pub fn extract_segments(&self, buffer: &Buffer) -> Vec<String> {
+        let rope = buffer.rope();
+        let mut segments = Vec::new();
+        for sel in &self.selections {
+            let start = clamp_byte_to_char_boundary(rope, sel.start());
+            let end = clamp_byte_to_char_boundary(rope, sel.end()).max(start);
+            if start < end {
+                let s_char = rope.byte_to_char(start);
+                let e_char = rope.byte_to_char(end);
+                segments.push(rope.slice(s_char..e_char).to_string());
+            }
+        }
+        segments
     }
 
     pub fn map_forward(&mut self, delta: &EditDelta, bias: MappingBias, buffer: &Buffer) {
