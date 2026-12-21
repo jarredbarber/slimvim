@@ -3,9 +3,14 @@
 //! Shared wire protocol types, URI identifiers, and JSON-RPC envelopes
 //! shared by `editor` and `slimvim-daemon`.
 
+pub mod colorschemes;
 pub mod messages;
 pub mod theme;
 pub mod uri;
+
+pub use colorschemes::{
+    BUILTIN_COLORSCHEME_NAMES, builtin_colorscheme, builtin_colorscheme_names,
+};
 
 pub use messages::{
     BaseRevision, ConfigFile, ConflictInfo, ErrorCode, FileMetadata, JSONRPC_VERSION,

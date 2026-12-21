@@ -9,7 +9,9 @@ pub use key_sequence::{
     KeymapError, ParsedKey, ParsedModifiers, parse_key_sequence_tokens, validate_key_sequence,
 };
 
-use slimvim_protocol::{ConfigFile, ThemeError, validate_theme_tokens};
+use slimvim_protocol::{
+    ConfigFile, ThemeError, builtin_colorscheme, validate_theme_tokens,
+};
 use thiserror::Error;
 
 /// Errors produced when parsing, validating, or caching `ConfigFile`.
@@ -105,6 +107,12 @@ pub fn parse_config_or_default(input: &str) -> (ConfigFile, Option<ConfigError>)
     }
 }
 
+/// Validate and serialize a `ConfigFile` into pretty TOML for persistence.
+pub fn serialize_config_toml(config: &ConfigFile) -> Result<String, ConfigError> {
+    validate_config(config)?;
+    toml::to_string_pretty(config).map_err(|err| ConfigError::Toml(err.to_string()))
+}
+
 fn decode_and_validate(raw: serde_json::Value) -> Result<ConfigFile, ConfigError> {
     let serde_json::Value::Object(map) = raw else {
         return Err(ConfigError::InvalidStructure(
@@ -120,7 +128,15 @@ fn decode_and_validate(raw: serde_json::Value) -> Result<ConfigFile, ConfigError
         }
     }
 
-    let mut merged = serde_json::to_value(ConfigFile::default())
+    let mut base_config = ConfigFile::default();
+    if let Some(serde_json::Value::Object(theme_map)) = map.get("theme")
+        && let Some(serde_json::Value::String(theme_name)) = theme_map.get("name")
+        && let Some(preset) = builtin_colorscheme(theme_name)
+    {
+        base_config.theme = preset;
+    }
+
+    let mut merged = serde_json::to_value(base_config)
         .map_err(|err| ConfigError::InvalidStructure(err.to_string()))?;
 
     let mut normalized_map = map;

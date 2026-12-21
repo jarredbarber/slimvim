@@ -7,6 +7,7 @@ pub mod exec_service;
 pub mod file_service;
 pub mod local;
 pub mod lsp_service;
+pub mod nvim_theme;
 pub mod path_guard;
 mod process_guard;
 pub mod provider;
@@ -38,6 +39,10 @@ pub use config_service::{
 pub use file_service::{FileService, FileServiceError, RevisionCache};
 pub use local::LocalSystem;
 pub use lsp_service::LspStreamManager;
+pub use nvim_theme::{
+    NVIM_QUERY_GROUPS, NvimImportError, NvimImportOptions, build_nvim_hl_lua_script,
+    import_neovim_colorscheme, import_neovim_colorscheme_with_options, parse_nvim_hl_json,
+};
 pub use path_guard::{
     PathGuardError, canonicalize_root, resolve_candidate_within_canon_root,
     resolve_child_in_verified_dir, resolve_removed_within_canon_root,
