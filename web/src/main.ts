@@ -1,0 +1,285 @@
+import initWasm, { SlimVimEditor } from './wasm-pkg/slimvim_wasm';
+import { encodeKeyboardEventToIntent } from './input/keyEncode';
+import { SystemClient, type BaseRevision } from './net/systemClient';
+import { normalizeDpr, WebGL2View } from './renderer/webgl2';
+
+const DEFAULT_FONT_SIZE_CSS = 14;
+const DEFAULT_LINE_HEIGHT = 1.25;
+const PRIMARY_FONT_URL = '/fonts/JetBrainsMono-Regular.ttf';
+const FALLBACK_FONT_URL = '/fonts/SymbolsNerdFontMono-Regular.ttf';
+
+interface HealthPayload {
+  status: string;
+  workspace_root: string;
+}
+
+export interface SlimVimDebugHandle {
+  isReady: () => boolean;
+  isConnected: () => boolean;
+  activeUri: () => string | null;
+  isDirty: () => boolean;
+  activeText: () => string;
+  cols: () => number;
+  rows: () => number;
+  cellWidth: () => number;
+  cellHeight: () => number;
+  bgCount: () => number;
+  glyphCount: () => number;
+  primitiveCount: () => number;
+  overlayCount: () => number;
+  getRowText: (row: number) => string;
+  cursorRow: () => number | null;
+  cursorCol: () => number | null;
+  fontUrlsFetched: () => string[];
+  save: () => Promise<boolean>;
+  triggerMemoryGrow: (pages: number) => { prevBytes: number; nextBytes: number };
+  forceRender: () => void;
+}
+
+declare global {
+  interface Window {
+    __slimvim?: SlimVimDebugHandle;
+  }
+}
+
+async function fetchFontBytes(url: string, required: boolean): Promise<Uint8Array | null> {
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    if (required) {
+      throw new Error(`Failed to fetch font ${url}: HTTP ${resp.status}`);
+    }
+    return null;
+  }
+  const buf = await resp.arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+function toFileUri(pathOrUri: string): string {
+  if (pathOrUri.startsWith('file://') || pathOrUri.startsWith('mem://')) {
+    return pathOrUri;
+  }
+  const normalized = pathOrUri.startsWith('/') ? pathOrUri : `/${pathOrUri}`;
+  return `file://${normalized}`;
+}
+
+function inferLanguageId(uri: string): string | null {
+  const lower = uri.toLowerCase();
+  if (lower.endsWith('.rs')) return 'rust';
+  if (lower.endsWith('.ts')) return 'typescript';
+  if (lower.endsWith('.tsx')) return 'tsx';
+  if (lower.endsWith('.js') || lower.endsWith('.mjs')) return 'javascript';
+  if (lower.endsWith('.py')) return 'python';
+  if (lower.endsWith('.lua')) return 'lua';
+  if (lower.endsWith('.json')) return 'json';
+  if (lower.endsWith('.toml')) return 'toml';
+  if (lower.endsWith('.sh') || lower.endsWith('.bash')) return 'bash';
+  if (lower.endsWith('.md')) return 'markdown';
+  return null;
+}
+
+async function bootstrap(): Promise<void> {
+  const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
+  const fileUriEl = document.getElementById('file-uri');
+  const dirtyBadgeEl = document.getElementById('dirty-badge');
+  const wsStatusEl = document.getElementById('ws-status');
+  const saveBtn = document.getElementById('save-btn') as HTMLButtonElement | null;
+
+  if (!canvas) {
+    throw new Error('Missing #editor-canvas');
+  }
+
+  const fetchedFontUrls: string[] = [];
+  const [wasmOut, primaryFont, fallbackFont] = await Promise.all([
+    initWasm(),
+    fetchFontBytes(PRIMARY_FONT_URL, true).then((b) => {
+      if (b) fetchedFontUrls.push(PRIMARY_FONT_URL);
+      return b;
+    }),
+    fetchFontBytes(FALLBACK_FONT_URL, false).then((b) => {
+      if (b) fetchedFontUrls.push(FALLBACK_FONT_URL);
+      return b;
+    }),
+  ]);
+
+  if (!primaryFont) {
+    throw new Error('Primary font missing');
+  }
+
+  const editor = new SlimVimEditor(
+    primaryFont,
+    fallbackFont ?? undefined,
+    DEFAULT_FONT_SIZE_CSS,
+    DEFAULT_LINE_HEIGHT,
+    normalizeDpr(window.devicePixelRatio),
+  );
+
+  const view = new WebGL2View(canvas, wasmOut.memory);
+  let rafScheduled = false;
+
+  const updateToolbar = (): void => {
+    const uri = editor.active_uri() ?? 'mem://scratch';
+    const dirty = editor.is_dirty();
+    if (fileUriEl) fileUriEl.textContent = uri;
+    if (dirtyBadgeEl) dirtyBadgeEl.hidden = !dirty;
+    if (saveBtn) {
+      const canSave = uri.startsWith('file://') && client.isConnected() && dirty;
+      saveBtn.disabled = !canSave;
+    }
+  };
+
+  const renderNow = (): void => {
+    rafScheduled = false;
+    view.render(editor);
+    updateToolbar();
+  };
+
+  const scheduleRender = (): void => {
+    if (rafScheduled) return;
+    rafScheduled = true;
+    requestAnimationFrame(renderNow);
+  };
+
+  const syncLayout = (): void => {
+    view.measureAndResizeCanvas(editor, DEFAULT_FONT_SIZE_CSS, DEFAULT_LINE_HEIGHT);
+    renderNow();
+  };
+
+  const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsUrl = `${wsProto}//${window.location.host}/ws`;
+  const client = new SystemClient({
+    url: wsUrl,
+    onStatusChange: (connected, err) => {
+      if (wsStatusEl) {
+        wsStatusEl.textContent = connected ? 'connected' : err ? 'error' : 'disconnected';
+        wsStatusEl.classList.toggle('is-connected', connected);
+        wsStatusEl.classList.toggle('is-error', Boolean(err));
+      }
+      updateToolbar();
+    },
+  });
+
+  const saveActiveDocument = async (): Promise<boolean> => {
+    const uri = editor.active_uri();
+    if (!uri || !uri.startsWith('file://') || !client.isConnected()) {
+      return false;
+    }
+    const baseRevRaw = editor.base_revision_json();
+    const expectedBase = baseRevRaw ? (JSON.parse(baseRevRaw) as BaseRevision) : null;
+    const outcome = await client.writeCas(uri, expectedBase, editor.active_text());
+    if (outcome.ok) {
+      editor.mark_saved(JSON.stringify(outcome.result.base_revision));
+      scheduleRender();
+      return true;
+    }
+    if (wsStatusEl) {
+      wsStatusEl.textContent = `conflict: ${outcome.conflict.message}`;
+      wsStatusEl.classList.add('is-error');
+    }
+    return false;
+  };
+
+  // Expose synchronous inspection & test hooks before async WS connect
+  window.__slimvim = {
+    isReady: () => true,
+    isConnected: () => client.isConnected(),
+    activeUri: () => editor.active_uri() ?? null,
+    isDirty: () => editor.is_dirty(),
+    activeText: () => editor.active_text(),
+    cols: () => editor.cols(),
+    rows: () => editor.rows(),
+    cellWidth: () => editor.cell_width(),
+    cellHeight: () => editor.cell_height(),
+    bgCount: () => editor.bg_count(),
+    glyphCount: () => editor.glyph_count(),
+    primitiveCount: () => editor.primitive_count(),
+    overlayCount: () => editor.overlay_count(),
+    getRowText: (row: number) => editor.get_row_text(row),
+    cursorRow: () => editor.cursor_row() ?? null,
+    cursorCol: () => editor.cursor_col() ?? null,
+    fontUrlsFetched: () => [...fetchedFontUrls],
+    save: saveActiveDocument,
+    triggerMemoryGrow: (pages: number) => {
+      const prevBytes = wasmOut.memory.buffer.byteLength;
+      wasmOut.memory.grow(pages);
+      const nextBytes = wasmOut.memory.buffer.byteLength;
+      return { prevBytes, nextBytes };
+    },
+    forceRender: () => {
+      editor.rebuild_frame();
+      renderNow();
+    },
+  };
+
+  saveBtn?.addEventListener('click', () => {
+    void saveActiveDocument();
+  });
+
+  canvas.addEventListener('keydown', (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === 's') {
+      ev.preventDefault();
+      void saveActiveDocument();
+      return;
+    }
+    const intent = encodeKeyboardEventToIntent(ev);
+    if (!intent) return;
+    ev.preventDefault();
+    const changed = editor.apply_edit_intent(JSON.stringify(intent));
+    if (changed) {
+      scheduleRender();
+    }
+  });
+
+  const resizeObserver = new ResizeObserver(() => {
+    syncLayout();
+  });
+  resizeObserver.observe(canvas);
+  window.addEventListener('resize', syncLayout);
+
+  // Initial measure + open scratch buffer before connecting so canvas is immediately usable
+  editor.open_document('mem://scratch', '', undefined, undefined);
+  syncLayout();
+
+  // Connect to slimvim-daemon and open requested or first workspace file
+  const params = new URLSearchParams(window.location.search);
+  const requestedFile = params.get('file');
+  const offline = params.get('offline') === '1';
+
+  if (!offline) {
+    try {
+      await client.connect();
+      let targetUri: string | null = requestedFile ? toFileUri(requestedFile) : null;
+
+      if (!targetUri) {
+        const healthResp = await fetch('/health');
+        if (healthResp.ok) {
+          const health = (await healthResp.json()) as HealthPayload;
+          const rootUri = toFileUri(health.workspace_root);
+          const listed = await client.list(rootUri, false);
+          const firstFile = listed.entries.find((e) => !e.is_dir);
+          if (firstFile) {
+            targetUri = firstFile.uri;
+          }
+        }
+      }
+
+      if (targetUri) {
+        const doc = await client.read(targetUri);
+        const lang = inferLanguageId(doc.uri) ?? undefined;
+        editor.open_document(
+          doc.uri,
+          doc.content,
+          JSON.stringify(doc.base_revision),
+          lang,
+        );
+        syncLayout();
+      }
+    } catch (err) {
+      if (wsStatusEl) {
+        wsStatusEl.textContent = err instanceof Error ? err.message : 'connection failed';
+        wsStatusEl.classList.add('is-error');
+      }
+    }
+  }
+}
+
+void bootstrap();

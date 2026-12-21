@@ -1,0 +1,681 @@
+use slimvim_core::{
+    Buffer, CoreError, DeleteDirection, EditIntent, EditOrigin, KeyCode, Selection, SelectionSet,
+    TextIntent, Transaction, Workspace, clamp_byte_to_char_boundary,
+};
+use slimvim_protocol::{BaseRevision, ThemeTokens, Uri, UriError};
+use slimvim_render::RenderError;
+use slimvim_render::atlas::GlyphAtlas;
+use slimvim_render::frame::{GLYPH_STRIDE_FLOATS, QUAD_STRIDE_FLOATS, RenderFrame};
+use slimvim_render::primitives::PRIMITIVE_STRIDE_FLOATS;
+use thiserror::Error;
+
+#[cfg(feature = "syntax")]
+use slimvim_syntax::SyntaxLanguage;
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    Render(#[from] RenderError),
+    #[error(transparent)]
+    Core(#[from] CoreError),
+    #[error(transparent)]
+    Uri(#[from] UriError),
+    #[error("invalid JSON payload: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("no active buffer or view")]
+    NoActiveDocument,
+}
+
+/// Pure-Rust synchronous editor engine combining `Workspace`, `GlyphAtlas`, and `RenderFrame`.
+pub struct EditorEngine {
+    workspace: Workspace,
+    atlas: GlyphAtlas,
+    frame: RenderFrame,
+    theme: ThemeTokens,
+    width_px: u32,
+    height_px: u32,
+}
+
+impl EditorEngine {
+    pub fn new(
+        primary_font: &[u8],
+        fallback_font: Option<&[u8]>,
+        font_size_css: f32,
+        line_height: f32,
+        dpr: f32,
+    ) -> Result<Self, EngineError> {
+        let atlas = GlyphAtlas::new(primary_font, fallback_font, font_size_css, line_height, dpr)?;
+        let mut engine = Self {
+            workspace: Workspace::new(),
+            atlas,
+            frame: RenderFrame::default(),
+            theme: ThemeTokens::default(),
+            width_px: 800,
+            height_px: 600,
+        };
+        engine.rebuild_frame();
+        Ok(engine)
+    }
+
+    pub fn set_metrics(&mut self, font_size_css: f32, line_height: f32, dpr: f32) -> bool {
+        let changed = self.atlas.set_metrics(font_size_css, line_height, dpr);
+        if changed {
+            self.sync_active_viewport_dimensions();
+            self.rebuild_frame();
+        }
+        changed
+    }
+
+    pub fn resize(&mut self, width_px: u32, height_px: u32) {
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        if self.width_px != w || self.height_px != h {
+            self.width_px = w;
+            self.height_px = h;
+            self.sync_active_viewport_dimensions();
+            self.rebuild_frame();
+        }
+    }
+
+    pub fn open_document(
+        &mut self,
+        uri_str: &str,
+        text: &str,
+        base_revision: Option<BaseRevision>,
+        language_id: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let uri = Uri::parse(uri_str)?;
+        #[cfg(feature = "syntax")]
+        let lang = language_id.and_then(SyntaxLanguage::from_id);
+        #[cfg(not(feature = "syntax"))]
+        let lang = {
+            let _ = language_id;
+            None
+        };
+        self.workspace.open_buffer(uri, text, base_revision, lang)?;
+        self.sync_active_viewport_dimensions();
+        self.rebuild_frame();
+        Ok(())
+    }
+
+    pub fn set_theme_json(&mut self, theme_json: &str) -> Result<(), EngineError> {
+        self.theme = serde_json::from_str(theme_json)?;
+        self.rebuild_frame();
+        Ok(())
+    }
+
+    pub fn apply_edit_intent_json(&mut self, intent_json: &str) -> Result<bool, EngineError> {
+        let intent: EditIntent = serde_json::from_str(intent_json)?;
+        self.apply_edit_intent(intent)
+    }
+
+    pub fn apply_edit_intent(&mut self, intent: EditIntent) -> Result<bool, EngineError> {
+        let Some(view_id) = self.workspace.active_view_id() else {
+            return Ok(false);
+        };
+        let Some(view) = self.workspace.view(view_id) else {
+            return Ok(false);
+        };
+        let buffer_id = view.buffer_id;
+
+        let changed = match intent {
+            EditIntent::Text(text_intent) => self.apply_text_intent(buffer_id, view_id, text_intent)?,
+            EditIntent::KeyChord(chord) => match chord.key {
+                KeyCode::Char('z' | 'Z') if chord.modifiers.ctrl || chord.modifiers.meta => {
+                    if chord.modifiers.shift {
+                        self.workspace.redo(view_id)?.is_some()
+                    } else {
+                        self.workspace.undo(view_id)?.is_some()
+                    }
+                }
+                KeyCode::Char('y') if chord.modifiers.ctrl => {
+                    self.workspace.redo(view_id)?.is_some()
+                }
+                KeyCode::Char(ch) if !chord.modifiers.ctrl && !chord.modifiers.meta => {
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    self.apply_text_intent(
+                        buffer_id,
+                        view_id,
+                        TextIntent::Insert {
+                            text: s.to_owned(),
+                        },
+                    )?
+                }
+                KeyCode::Enter => self.apply_text_intent(
+                    buffer_id,
+                    view_id,
+                    TextIntent::Insert {
+                        text: "\n".to_owned(),
+                    },
+                )?,
+                KeyCode::Tab => self.apply_text_intent(
+                    buffer_id,
+                    view_id,
+                    TextIntent::Insert {
+                        text: "\t".to_owned(),
+                    },
+                )?,
+                KeyCode::Backspace => self.apply_text_intent(
+                    buffer_id,
+                    view_id,
+                    TextIntent::Delete {
+                        range: None,
+                        direction: DeleteDirection::Backward,
+                    },
+                )?,
+                KeyCode::Delete => self.apply_text_intent(
+                    buffer_id,
+                    view_id,
+                    TextIntent::Delete {
+                        range: None,
+                        direction: DeleteDirection::Forward,
+                    },
+                )?,
+                KeyCode::Left => self.move_cursor(buffer_id, view_id, CursorMove::Left)?,
+                KeyCode::Right => self.move_cursor(buffer_id, view_id, CursorMove::Right)?,
+                KeyCode::Up => self.move_cursor(buffer_id, view_id, CursorMove::Up)?,
+                KeyCode::Down => self.move_cursor(buffer_id, view_id, CursorMove::Down)?,
+                KeyCode::Home => self.move_cursor(buffer_id, view_id, CursorMove::Home)?,
+                KeyCode::End => self.move_cursor(buffer_id, view_id, CursorMove::End)?,
+                KeyCode::PageUp => self.move_cursor(buffer_id, view_id, CursorMove::PageUp)?,
+                KeyCode::PageDown => self.move_cursor(buffer_id, view_id, CursorMove::PageDown)?,
+                _ => false,
+            },
+            EditIntent::Command { .. } => false,
+        };
+
+        if changed {
+            self.ensure_cursor_visible(view_id);
+            self.rebuild_frame();
+        }
+        Ok(changed)
+    }
+
+    pub fn mark_saved(&mut self, base_revision: Option<BaseRevision>) -> Result<(), EngineError> {
+        let Some(view) = self.workspace.active_view() else {
+            return Err(EngineError::NoActiveDocument);
+        };
+        let buffer_id = view.buffer_id;
+        let view_id = view.id;
+        let tx = Transaction::builder(buffer_id)
+            .target_view(view_id)
+            .origin(EditOrigin::System)
+            .record_undo(false)
+            .mark_dirty(false)
+            .base_revision(base_revision)
+            .build();
+        self.workspace.apply_transaction(tx)?;
+        self.rebuild_frame();
+        Ok(())
+    }
+
+    pub fn rebuild_frame(&mut self) {
+        self.frame.rebuild(
+            &self.workspace,
+            &self.theme,
+            &mut self.atlas,
+            self.width_px,
+            self.height_px,
+        );
+    }
+
+    #[must_use]
+    pub fn cell_width(&self) -> f32 {
+        self.atlas.cell_width
+    }
+
+    #[must_use]
+    pub fn cell_height(&self) -> f32 {
+        self.atlas.cell_height
+    }
+
+    #[must_use]
+    pub fn cols(&self) -> usize {
+        self.frame.cols
+    }
+
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.frame.rows
+    }
+
+    #[must_use]
+    pub fn default_bg_r(&self) -> f32 {
+        self.frame.default_bg_rgba[0]
+    }
+
+    #[must_use]
+    pub fn default_bg_g(&self) -> f32 {
+        self.frame.default_bg_rgba[1]
+    }
+
+    #[must_use]
+    pub fn default_bg_b(&self) -> f32 {
+        self.frame.default_bg_rgba[2]
+    }
+
+    #[must_use]
+    pub fn atlas_dirty(&self) -> bool {
+        self.atlas.dirty
+    }
+
+    #[must_use]
+    pub fn atlas_needs_full_upload(&self) -> bool {
+        self.atlas.needs_full_upload
+    }
+
+    #[must_use]
+    pub fn atlas_dirty_y_min(&self) -> u32 {
+        self.atlas.dirty_y_min()
+    }
+
+    #[must_use]
+    pub fn atlas_dirty_y_max(&self) -> u32 {
+        self.atlas.dirty_y_max()
+    }
+
+    pub fn clear_atlas_dirty(&mut self) {
+        self.atlas.clear_dirty();
+    }
+
+    #[must_use]
+    pub fn atlas_width(&self) -> u32 {
+        self.atlas.width
+    }
+
+    #[must_use]
+    pub fn atlas_height(&self) -> u32 {
+        self.atlas.height
+    }
+
+    #[must_use]
+    pub fn atlas_bytes(&self) -> &[u8] {
+        &self.atlas.pixels
+    }
+
+    #[must_use]
+    pub fn bg_slice(&self) -> &[f32] {
+        &self.frame.bg_instances
+    }
+
+    #[must_use]
+    pub fn bg_count(&self) -> usize {
+        self.frame.bg_instances.len() / QUAD_STRIDE_FLOATS
+    }
+
+    #[must_use]
+    pub fn glyph_slice(&self) -> &[f32] {
+        &self.frame.glyph_instances
+    }
+
+    #[must_use]
+    pub fn glyph_count(&self) -> usize {
+        self.frame.glyph_instances.len() / GLYPH_STRIDE_FLOATS
+    }
+
+    #[must_use]
+    pub fn primitive_slice(&self) -> &[f32] {
+        &self.frame.primitive_instances
+    }
+
+    #[must_use]
+    pub fn primitive_count(&self) -> usize {
+        self.frame.primitive_instances.len() / PRIMITIVE_STRIDE_FLOATS
+    }
+
+    #[must_use]
+    pub fn overlay_slice(&self) -> &[f32] {
+        &self.frame.overlay_instances
+    }
+
+    #[must_use]
+    pub fn overlay_count(&self) -> usize {
+        self.frame.overlay_instances.len() / QUAD_STRIDE_FLOATS
+    }
+
+    #[must_use]
+    pub fn clip_x(&self) -> f32 {
+        self.frame.clip_rect.x
+    }
+
+    #[must_use]
+    pub fn clip_y(&self) -> f32 {
+        self.frame.clip_rect.y
+    }
+
+    #[must_use]
+    pub fn clip_w(&self) -> f32 {
+        self.frame.clip_rect.w
+    }
+
+    #[must_use]
+    pub fn clip_h(&self) -> f32 {
+        self.frame.clip_rect.h
+    }
+
+    #[must_use]
+    pub fn row_text(&self, row: usize) -> String {
+        self.frame.row_texts.get(row).cloned().unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn cursor_visual_row(&self) -> Option<usize> {
+        self.frame.cursor_visual_row
+    }
+
+    #[must_use]
+    pub fn cursor_visual_col(&self) -> Option<usize> {
+        self.frame.cursor_visual_col
+    }
+
+    #[must_use]
+    pub fn active_text(&self) -> String {
+        let Some(view) = self.workspace.active_view() else {
+            return String::new();
+        };
+        self.workspace
+            .buffer(view.buffer_id)
+            .map(slimvim_core::Buffer::text)
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn active_uri(&self) -> Option<String> {
+        let view = self.workspace.active_view()?;
+        let buf = self.workspace.buffer(view.buffer_id)?;
+        Some(buf.uri().as_str().to_owned())
+    }
+
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.workspace
+            .active_view()
+            .and_then(|v| self.workspace.buffer(v.buffer_id))
+            .is_some_and(slimvim_core::Buffer::is_dirty)
+    }
+
+    #[must_use]
+    pub fn base_revision(&self) -> Option<BaseRevision> {
+        self.workspace
+            .active_view()
+            .and_then(|v| self.workspace.buffer(v.buffer_id))
+            .and_then(|b| b.base_revision().cloned())
+    }
+
+    fn apply_text_intent(
+        &mut self,
+        buffer_id: slimvim_core::BufferId,
+        view_id: slimvim_core::ViewId,
+        text_intent: TextIntent,
+    ) -> Result<bool, EngineError> {
+        let Some(buf) = self.workspace.buffer(buffer_id) else {
+            return Ok(false);
+        };
+        let Some(view) = self.workspace.view(view_id) else {
+            return Ok(false);
+        };
+        let primary = view.selections().primary();
+
+        match text_intent {
+            TextIntent::Insert { text } => {
+                let start = clamp_byte_to_char_boundary(buf.rope(), primary.start());
+                let end = clamp_byte_to_char_boundary(buf.rope(), primary.end());
+                let next_cursor = start.saturating_add(text.len());
+                let tx = Transaction::builder(buffer_id)
+                    .target_view(view_id)
+                    .replace(start, end, text)
+                    .set_selections(SelectionSet::single(Selection::cursor(next_cursor)))
+                    .build();
+                self.workspace.apply_transaction(tx)?;
+                Ok(true)
+            }
+            TextIntent::Delete { range, direction } => {
+                let (start, end) = if let Some(r) = range {
+                    let s = clamp_byte_to_char_boundary(buf.rope(), r.start);
+                    let e = clamp_byte_to_char_boundary(buf.rope(), r.end).max(s);
+                    (s, e)
+                } else if !primary.is_collapsed() {
+                    let s = clamp_byte_to_char_boundary(buf.rope(), primary.start());
+                    let e = clamp_byte_to_char_boundary(buf.rope(), primary.end()).max(s);
+                    (s, e)
+                } else {
+                    let head = clamp_byte_to_char_boundary(buf.rope(), primary.head);
+                    let rope = buf.rope();
+                    match direction {
+                        DeleteDirection::Backward => {
+                            let ch_idx = rope.byte_to_char(head);
+                            if ch_idx == 0 {
+                                return Ok(false);
+                            }
+                            let prev_byte = rope.char_to_byte(ch_idx - 1);
+                            (prev_byte, head)
+                        }
+                        DeleteDirection::Forward => {
+                            let ch_idx = rope.byte_to_char(head);
+                            if ch_idx >= rope.len_chars() {
+                                return Ok(false);
+                            }
+                            let next_byte = rope.char_to_byte(ch_idx + 1);
+                            (head, next_byte)
+                        }
+                        DeleteDirection::Range => return Ok(false),
+                    }
+                };
+                if start >= end {
+                    return Ok(false);
+                }
+                let tx = Transaction::builder(buffer_id)
+                    .target_view(view_id)
+                    .replace(start, end, "")
+                    .set_selections(SelectionSet::single(Selection::cursor(start)))
+                    .build();
+                self.workspace.apply_transaction(tx)?;
+                Ok(true)
+            }
+            TextIntent::ReplaceRange {
+                start_byte,
+                end_byte,
+                text,
+            }
+            | TextIntent::CompositionCommit {
+                start_byte,
+                end_byte,
+                text,
+            } => {
+                let s = clamp_byte_to_char_boundary(buf.rope(), start_byte);
+                let e = clamp_byte_to_char_boundary(buf.rope(), end_byte).max(s);
+                let next_cursor = s.saturating_add(text.len());
+                let tx = Transaction::builder(buffer_id)
+                    .target_view(view_id)
+                    .replace(s, e, text)
+                    .set_selections(SelectionSet::single(Selection::cursor(next_cursor)))
+                    .build();
+                self.workspace.apply_transaction(tx)?;
+                Ok(true)
+            }
+            TextIntent::ReplaceRangeUtf16 {
+                start_utf16,
+                end_utf16,
+                text,
+            } => {
+                let s = buf.utf16_to_utf8_byte(start_utf16);
+                let e = buf.utf16_to_utf8_byte(end_utf16).max(s);
+                let next_cursor = s.saturating_add(text.len());
+                let tx = Transaction::builder(buffer_id)
+                    .target_view(view_id)
+                    .replace(s, e, text)
+                    .set_selections(SelectionSet::single(Selection::cursor(next_cursor)))
+                    .build();
+                self.workspace.apply_transaction(tx)?;
+                Ok(true)
+            }
+            TextIntent::SetSelections {
+                selections,
+                primary_index,
+            } => {
+                let sel_set = SelectionSet::from_vec(selections, primary_index);
+                let tx = Transaction::builder(buffer_id)
+                    .target_view(view_id)
+                    .record_undo(false)
+                    .set_selections(sel_set)
+                    .build();
+                self.workspace.apply_transaction(tx)?;
+                Ok(true)
+            }
+            TextIntent::Undo => Ok(self.workspace.undo(view_id)?.is_some()),
+            TextIntent::Redo => Ok(self.workspace.redo(view_id)?.is_some()),
+        }
+    }
+
+    fn move_cursor(
+        &mut self,
+        buffer_id: slimvim_core::BufferId,
+        view_id: slimvim_core::ViewId,
+        movement: CursorMove,
+    ) -> Result<bool, EngineError> {
+        let Some(buf) = self.workspace.buffer(buffer_id) else {
+            return Ok(false);
+        };
+        let Some(view) = self.workspace.view(view_id) else {
+            return Ok(false);
+        };
+        let rope = buf.rope();
+        let head = clamp_byte_to_char_boundary(rope, view.selections().primary().head);
+        let ch_idx = rope.byte_to_char(head);
+        let line_idx = rope.char_to_line(ch_idx);
+        let line_start_char = rope.line_to_char(line_idx);
+        let col_chars = ch_idx.saturating_sub(line_start_char);
+        let page_rows = view.viewport.height_rows.max(1);
+
+        let next_byte = match movement {
+            CursorMove::Left => {
+                if ch_idx == 0 {
+                    head
+                } else {
+                    rope.char_to_byte(ch_idx - 1)
+                }
+            }
+            CursorMove::Right => {
+                if ch_idx >= rope.len_chars() {
+                    head
+                } else {
+                    rope.char_to_byte(ch_idx + 1)
+                }
+            }
+            CursorMove::Home => rope.char_to_byte(line_start_char),
+            CursorMove::End => {
+                let len = line_content_char_len(buf, line_idx);
+                rope.char_to_byte(line_start_char.saturating_add(len))
+            }
+            CursorMove::Up => {
+                if line_idx == 0 {
+                    head
+                } else {
+                    let prev_line = line_idx - 1;
+                    let target_col = col_chars.min(line_content_char_len(buf, prev_line));
+                    rope.char_to_byte(rope.line_to_char(prev_line).saturating_add(target_col))
+                }
+            }
+            CursorMove::Down => {
+                if line_idx.saturating_add(1) >= rope.len_lines() {
+                    head
+                } else {
+                    let next_line = line_idx + 1;
+                    let target_col = col_chars.min(line_content_char_len(buf, next_line));
+                    rope.char_to_byte(rope.line_to_char(next_line).saturating_add(target_col))
+                }
+            }
+            CursorMove::PageUp => {
+                let prev_line = line_idx.saturating_sub(page_rows);
+                let target_col = col_chars.min(line_content_char_len(buf, prev_line));
+                rope.char_to_byte(rope.line_to_char(prev_line).saturating_add(target_col))
+            }
+            CursorMove::PageDown => {
+                let max_line = rope.len_lines().saturating_sub(1);
+                let next_line = line_idx.saturating_add(page_rows).min(max_line);
+                let target_col = col_chars.min(line_content_char_len(buf, next_line));
+                rope.char_to_byte(rope.line_to_char(next_line).saturating_add(target_col))
+            }
+        };
+
+        if next_byte == head {
+            return Ok(false);
+        }
+
+        let tx = Transaction::builder(buffer_id)
+            .target_view(view_id)
+            .record_undo(false)
+            .set_selections(SelectionSet::single(Selection::cursor(next_byte)))
+            .build();
+        self.workspace.apply_transaction(tx)?;
+        Ok(true)
+    }
+
+    fn sync_active_viewport_dimensions(&mut self) {
+        let cw = self.atlas.cell_width.max(1.0);
+        let ch = self.atlas.cell_height.max(1.0);
+        let total_cols = ((self.width_px as f32) / cw).floor().max(1.0) as usize;
+        let total_rows = ((self.height_px as f32) / ch).floor().max(1.0) as usize;
+        let text_rows = if total_rows >= 2 {
+            total_rows.saturating_sub(1)
+        } else {
+            total_rows
+        };
+
+        if let Some(view_id) = self.workspace.active_view_id()
+            && let Some(view) = self.workspace.view_mut(view_id)
+        {
+            view.viewport.width_cols = total_cols;
+            view.viewport.height_rows = text_rows;
+        }
+    }
+
+    fn ensure_cursor_visible(&mut self, view_id: slimvim_core::ViewId) {
+        let Some(view) = self.workspace.view(view_id) else {
+            return;
+        };
+        let buffer_id = view.buffer_id;
+        let Some(buf) = self.workspace.buffer(buffer_id) else {
+            return;
+        };
+        let head = view.selections().primary().head.min(buf.len_bytes());
+        let (cursor_line, _) = buf.utf8_byte_to_line_col_utf8(head);
+        let height = view.viewport.height_rows.max(1);
+        let mut scroll_line = view.viewport.scroll_line;
+
+        if cursor_line < scroll_line {
+            scroll_line = cursor_line;
+        } else if cursor_line >= scroll_line.saturating_add(height) {
+            scroll_line = cursor_line.saturating_add(1).saturating_sub(height);
+        }
+
+        if let Some(view_mut) = self.workspace.view_mut(view_id) {
+            view_mut.viewport.scroll_line = scroll_line;
+        }
+    }
+}
+
+enum CursorMove {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
+
+fn line_content_char_len(buf: &Buffer, line_idx: usize) -> usize {
+    let line = buf.rope().line(line_idx);
+    let mut len = line.len_chars();
+    let mut chars = line.chars_at(len);
+    if chars.prev() == Some('\n') {
+        len = len.saturating_sub(1);
+        if chars.prev() == Some('\r') {
+            len = len.saturating_sub(1);
+        }
+    }
+    len
+}

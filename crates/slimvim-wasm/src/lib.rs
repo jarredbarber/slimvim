@@ -1,9 +1,256 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+pub mod engine;
+
+use slimvim_protocol::BaseRevision;
 use wasm_bindgen::prelude::*;
+
+use crate::engine::EditorEngine;
 
 #[cfg(feature = "syntax")]
 use slimvim_syntax::{InputEdit, ParseReport, Point, SyntaxLanguage, SyntaxSession, sample_source};
+
+/// Thin WebAssembly binding around `EditorEngine` (`Workspace`, `GlyphAtlas`, `RenderFrame`).
+#[wasm_bindgen]
+pub struct SlimVimEditor {
+    inner: EditorEngine,
+}
+
+#[wasm_bindgen]
+impl SlimVimEditor {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        primary_font: &[u8],
+        fallback_font: Option<Vec<u8>>,
+        font_size_css: f32,
+        line_height: f32,
+        dpr: f32,
+    ) -> Result<Self, JsValue> {
+        let inner = EditorEngine::new(
+            primary_font,
+            fallback_font.as_deref(),
+            font_size_css,
+            line_height,
+            dpr,
+        )
+        .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    pub fn set_metrics(&mut self, font_size_css: f32, line_height: f32, dpr: f32) -> bool {
+        self.inner.set_metrics(font_size_css, line_height, dpr)
+    }
+
+    pub fn resize(&mut self, width_px: u32, height_px: u32) {
+        self.inner.resize(width_px, height_px);
+    }
+
+    pub fn open_document(
+        &mut self,
+        uri: &str,
+        text: &str,
+        base_revision_json: Option<String>,
+        language_id: Option<String>,
+    ) -> Result<(), JsValue> {
+        let base_rev: Option<BaseRevision> = match base_revision_json {
+            Some(raw) if !raw.is_empty() => Some(
+                serde_json::from_str(&raw)
+                    .map_err(|err| JsValue::from_str(&format!("invalid base_revision: {err}")))?,
+            ),
+            _ => None,
+        };
+        self.inner
+            .open_document(uri, text, base_rev, language_id.as_deref())
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn set_theme_json(&mut self, theme_json: &str) -> Result<(), JsValue> {
+        self.inner
+            .set_theme_json(theme_json)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn apply_edit_intent(&mut self, intent_json: &str) -> Result<bool, JsValue> {
+        self.inner
+            .apply_edit_intent_json(intent_json)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn mark_saved(&mut self, base_revision_json: Option<String>) -> Result<(), JsValue> {
+        let base_rev: Option<BaseRevision> = match base_revision_json {
+            Some(raw) if !raw.is_empty() => Some(
+                serde_json::from_str(&raw)
+                    .map_err(|err| JsValue::from_str(&format!("invalid base_revision: {err}")))?,
+            ),
+            _ => None,
+        };
+        self.inner
+            .mark_saved(base_rev)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn rebuild_frame(&mut self) {
+        self.inner.rebuild_frame();
+    }
+
+    pub fn cell_width(&self) -> f32 {
+        self.inner.cell_width()
+    }
+
+    pub fn cell_height(&self) -> f32 {
+        self.inner.cell_height()
+    }
+
+    pub fn cols(&self) -> usize {
+        self.inner.cols()
+    }
+
+    pub fn rows(&self) -> usize {
+        self.inner.rows()
+    }
+
+    pub fn default_bg_r(&self) -> f32 {
+        self.inner.default_bg_r()
+    }
+
+    pub fn default_bg_g(&self) -> f32 {
+        self.inner.default_bg_g()
+    }
+
+    pub fn default_bg_b(&self) -> f32 {
+        self.inner.default_bg_b()
+    }
+
+    pub fn atlas_dirty(&self) -> bool {
+        self.inner.atlas_dirty()
+    }
+
+    pub fn atlas_needs_full_upload(&self) -> bool {
+        self.inner.atlas_needs_full_upload()
+    }
+
+    pub fn atlas_dirty_y_min(&self) -> u32 {
+        self.inner.atlas_dirty_y_min()
+    }
+
+    pub fn atlas_dirty_y_max(&self) -> u32 {
+        self.inner.atlas_dirty_y_max()
+    }
+
+    pub fn clear_atlas_dirty(&mut self) {
+        self.inner.clear_atlas_dirty();
+    }
+
+    pub fn atlas_width(&self) -> u32 {
+        self.inner.atlas_width()
+    }
+
+    pub fn atlas_height(&self) -> u32 {
+        self.inner.atlas_height()
+    }
+
+    pub fn atlas_ptr(&self) -> usize {
+        self.inner.atlas_bytes().as_ptr() as usize
+    }
+
+    pub fn atlas_len(&self) -> usize {
+        self.inner.atlas_bytes().len()
+    }
+
+    pub fn bg_ptr(&self) -> usize {
+        self.inner.bg_slice().as_ptr() as usize
+    }
+
+    pub fn bg_len(&self) -> usize {
+        self.inner.bg_slice().len()
+    }
+
+    pub fn bg_count(&self) -> usize {
+        self.inner.bg_count()
+    }
+
+    pub fn glyph_ptr(&self) -> usize {
+        self.inner.glyph_slice().as_ptr() as usize
+    }
+
+    pub fn glyph_len(&self) -> usize {
+        self.inner.glyph_slice().len()
+    }
+
+    pub fn glyph_count(&self) -> usize {
+        self.inner.glyph_count()
+    }
+
+    pub fn primitive_ptr(&self) -> usize {
+        self.inner.primitive_slice().as_ptr() as usize
+    }
+
+    pub fn primitive_len(&self) -> usize {
+        self.inner.primitive_slice().len()
+    }
+
+    pub fn primitive_count(&self) -> usize {
+        self.inner.primitive_count()
+    }
+
+    pub fn overlay_ptr(&self) -> usize {
+        self.inner.overlay_slice().as_ptr() as usize
+    }
+
+    pub fn overlay_len(&self) -> usize {
+        self.inner.overlay_slice().len()
+    }
+
+    pub fn overlay_count(&self) -> usize {
+        self.inner.overlay_count()
+    }
+
+    pub fn clip_x(&self) -> f32 {
+        self.inner.clip_x()
+    }
+
+    pub fn clip_y(&self) -> f32 {
+        self.inner.clip_y()
+    }
+
+    pub fn clip_w(&self) -> f32 {
+        self.inner.clip_w()
+    }
+
+    pub fn clip_h(&self) -> f32 {
+        self.inner.clip_h()
+    }
+
+    pub fn get_row_text(&self, row: usize) -> String {
+        self.inner.row_text(row)
+    }
+
+    pub fn cursor_row(&self) -> Option<usize> {
+        self.inner.cursor_visual_row()
+    }
+
+    pub fn cursor_col(&self) -> Option<usize> {
+        self.inner.cursor_visual_col()
+    }
+
+    pub fn active_text(&self) -> String {
+        self.inner.active_text()
+    }
+
+    pub fn active_uri(&self) -> Option<String> {
+        self.inner.active_uri()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.inner.is_dirty()
+    }
+
+    pub fn base_revision_json(&self) -> Option<String> {
+        self.inner
+            .base_revision()
+            .and_then(|rev| serde_json::to_string(&rev).ok())
+    }
+}
 
 #[wasm_bindgen]
 pub fn spike_ping() -> u32 {
