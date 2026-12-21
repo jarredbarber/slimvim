@@ -13,19 +13,22 @@ pub use text_object::TextObject;
 use crate::context::{OverlayKind, OverlaySpec, PluginContext, ViewAction};
 use crate::host::FocusTarget;
 use crate::keymap::PendingOperatorSpec;
-use crate::plugin::{Plugin, PluginDispatch, TimeoutEvent};
-use ex::{infer_language_id, resolve_path_to_uri};
+use crate::plugin::{
+    Plugin, PluginDispatch, TimeoutEvent, build_text_intent_outcome, infer_language_id,
+    queue_text_intent_outcome,
+};
+use ex::resolve_path_to_uri;
 use motion::{
     byte_at_line_char_col, char_col_on_line, char_len_at_byte, clamp_insert_cursor,
     clamp_normal_cursor, ensure_cursor_visible, first_non_blank_byte, line_bounds, linewise_span,
-    next_char_byte, prev_char_byte, resolve_motion,
+    resolve_motion,
 };
 use ropey::Rope;
 use search::{SearchQuery, find_next_match};
 use slimvim_core::{
     Buffer, BufferId, DeleteDirection, EditIntent, EditOrigin, KeyChord, KeyCode, Selection,
     SelectionSet, SplitDirection, TextIntent, Transaction, TransactionReceipt, ViewId, Viewport,
-    Workspace, clamp_byte_to_char_boundary, utf16_offset_to_utf8_byte,
+    Workspace, clamp_byte_to_char_boundary, next_char_byte, prev_char_byte,
 };
 use slimvim_protocol::{RequestId, SystemRequest, SystemResponse, Uri};
 use text_object::resolve_text_object;
@@ -769,125 +772,15 @@ impl ModeVimPlugin {
         text_intent: &TextIntent,
         ctx: &mut PluginContext<'_>,
     ) -> PluginDispatch {
-        let rope = &snap.rope;
-        let sel = snap.selection;
-
-        match text_intent {
-            TextIntent::Insert { text } => {
-                let start = clamp_byte_to_char_boundary(rope, sel.start());
-                let end = clamp_byte_to_char_boundary(rope, sel.end()).max(start);
-                let next_pos = start.saturating_add(text.len());
-                self.queue_edit_tx(
-                    snap.buf_id,
-                    snap.view_id,
-                    start,
-                    end,
-                    text.clone(),
-                    Selection::cursor(next_pos),
-                    None,
-                    ctx,
-                );
-                PluginDispatch::Handled
-            }
-            TextIntent::Delete { range, direction } => {
-                let (start, end) = if let Some(r) = range {
-                    let s = clamp_byte_to_char_boundary(rope, r.start);
-                    let e = clamp_byte_to_char_boundary(rope, r.end).max(s);
-                    (s, e)
-                } else if !sel.is_collapsed() || *direction == DeleteDirection::Range {
-                    (
-                        clamp_byte_to_char_boundary(rope, sel.start()),
-                        clamp_byte_to_char_boundary(rope, sel.end()),
-                    )
-                } else {
-                    let pos = clamp_byte_to_char_boundary(rope, sel.head);
-                    match direction {
-                        DeleteDirection::Backward => (prev_char_byte(rope, pos), pos),
-                        DeleteDirection::Forward => (pos, next_char_byte(rope, pos)),
-                        DeleteDirection::Range => (pos, pos),
-                    }
-                };
-                if start < end {
-                    self.queue_edit_tx(
-                        snap.buf_id,
-                        snap.view_id,
-                        start,
-                        end,
-                        String::new(),
-                        Selection::cursor(start),
-                        None,
-                        ctx,
-                    );
-                }
-                PluginDispatch::Handled
-            }
-            TextIntent::ReplaceRange {
-                start_byte,
-                end_byte,
-                text,
-            }
-            | TextIntent::CompositionCommit {
-                start_byte,
-                end_byte,
-                text,
-            } => {
-                let s = clamp_byte_to_char_boundary(rope, *start_byte);
-                let e = clamp_byte_to_char_boundary(rope, *end_byte).max(s);
-                let next_pos = s.saturating_add(text.len());
-                self.queue_edit_tx(
-                    snap.buf_id,
-                    snap.view_id,
-                    s,
-                    e,
-                    text.clone(),
-                    Selection::cursor(next_pos),
-                    None,
-                    ctx,
-                );
-                PluginDispatch::Handled
-            }
-            TextIntent::ReplaceRangeUtf16 {
-                start_utf16,
-                end_utf16,
-                text,
-            } => {
-                let s = utf16_offset_to_utf8_byte(rope, *start_utf16);
-                let e = utf16_offset_to_utf8_byte(rope, *end_utf16).max(s);
-                let next_pos = s.saturating_add(text.len());
-                self.queue_edit_tx(
-                    snap.buf_id,
-                    snap.view_id,
-                    s,
-                    e,
-                    text.clone(),
-                    Selection::cursor(next_pos),
-                    None,
-                    ctx,
-                );
-                PluginDispatch::Handled
-            }
-            TextIntent::SetSelections {
-                selections,
-                primary_index,
-            } => {
-                let tx = Transaction::builder(snap.buf_id)
-                    .target_view(snap.view_id)
-                    .origin(self.origin())
-                    .record_undo(false)
-                    .set_selections(SelectionSet::from_vec(selections.clone(), *primary_index))
-                    .build();
-                ctx.queue_transaction(tx);
-                PluginDispatch::Handled
-            }
-            TextIntent::Undo => {
-                ctx.queue_view_action(ViewAction::Undo(Some(snap.view_id)));
-                PluginDispatch::Handled
-            }
-            TextIntent::Redo => {
-                ctx.queue_view_action(ViewAction::Redo(Some(snap.view_id)));
-                PluginDispatch::Handled
-            }
-        }
+        let outcome = build_text_intent_outcome(
+            snap.buf_id,
+            snap.view_id,
+            &snap.rope,
+            &SelectionSet::single(snap.selection),
+            self.origin(),
+            text_intent,
+        );
+        queue_text_intent_outcome(outcome, ctx)
     }
 
     fn handle_modal_chord(
@@ -1780,12 +1673,7 @@ impl ModeVimPlugin {
                 );
             }
             RegisterKind::Linewise => {
-                let line_body = entry
-                    .text
-                    .strip_suffix('\n')
-                    .unwrap_or(&entry.text)
-                    .strip_suffix('\r')
-                    .unwrap_or(entry.text.strip_suffix('\n').unwrap_or(&entry.text));
+                let line_body = strip_line_ending(&entry.text);
                 let mut block = String::with_capacity(
                     line_body.len().saturating_mul(count).saturating_add(count),
                 );
@@ -2111,7 +1999,7 @@ impl Plugin for ModeVimPlugin {
                     return;
                 };
                 self.pending_reads.remove(idx);
-                let language_id = infer_language_id(uri.path());
+                let language_id = infer_language_id(uri.path()).map(str::to_owned);
                 ctx.queue_view_action(ViewAction::Open {
                     uri: uri.clone(),
                     text: content.clone(),
@@ -2275,6 +2163,11 @@ const fn single_char_motion(c: char, count: Option<usize>) -> Option<Motion> {
         'G' => Some(Motion::FileEnd { line: count }),
         _ => None,
     }
+}
+
+fn strip_line_ending(s: &str) -> &str {
+    let no_lf = s.strip_suffix('\n').unwrap_or(s);
+    no_lf.strip_suffix('\r').unwrap_or(no_lf)
 }
 
 fn clamp_post_delete_normal(rope: &Rope, del_start: usize, del_end: usize) -> usize {

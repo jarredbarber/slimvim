@@ -1,8 +1,13 @@
-use crate::context::PluginContext;
+use crate::context::{PluginContext, ViewAction};
 use crate::host::FocusTarget;
 use crate::keymap::PendingOperator;
-use slimvim_core::{EditIntent, KeyChord, TransactionReceipt};
-use slimvim_protocol::{KeymapBinding, RequestId, SystemResponse};
+use ropey::Rope;
+use slimvim_core::{
+    BufferId, DeleteDirection, EditIntent, EditOrigin, KeyChord, Selection, SelectionSet,
+    TextChange, TextIntent, Transaction, TransactionReceipt, ViewId, apply_signed_shift,
+    clamp_byte_to_char_boundary, next_char_byte, prev_char_byte, utf16_offset_to_utf8_byte,
+};
+use slimvim_protocol::{KeymapBinding, RequestId, SystemResponse, Uri};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginDispatch {
@@ -87,10 +92,231 @@ pub trait Plugin {
     fn on_timeout(&mut self, _event: &TimeoutEvent, _ctx: &mut PluginContext<'_>) {}
 }
 
-pub(crate) const fn apply_signed_shift(base: usize, shift: isize) -> usize {
-    if shift >= 0 {
-        base.saturating_add(shift.unsigned_abs())
-    } else {
-        base.saturating_sub(shift.unsigned_abs())
+/// Infer a Tree-sitter `language_id` from the extension of `path`'s final segment.
+#[must_use]
+pub fn infer_language_id(path: &str) -> Option<&'static str> {
+    let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let (stem, ext) = filename.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        return None;
     }
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" => Some("rust"),
+        "ts" => Some("typescript"),
+        "tsx" => Some("tsx"),
+        "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
+        "py" => Some("python"),
+        "lua" => Some("lua"),
+        "json" => Some("json"),
+        "toml" => Some("toml"),
+        "md" | "markdown" => Some("markdown"),
+        "sh" | "bash" => Some("bash"),
+        _ => None,
+    }
+}
+
+/// Return the parent directory `file://` URI for a `file://` URI.
+pub(crate) fn parent_dir_uri(uri: &Uri) -> Option<Uri> {
+    if !uri.is_file() {
+        return None;
+    }
+    let trimmed = uri.path().trim_end_matches('/');
+    let parent = match trimmed.rfind('/') {
+        Some(0) | None => "/",
+        Some(idx) => trimmed.get(..idx)?,
+    };
+    Uri::file(parent).ok()
+}
+
+pub(crate) enum TextIntentOutcome {
+    Transaction(Transaction),
+    ViewAction(ViewAction),
+    Noop,
+}
+
+pub(crate) fn build_text_intent_outcome(
+    buf_id: BufferId,
+    view_id: ViewId,
+    rope: &Rope,
+    selections: &SelectionSet,
+    origin: EditOrigin,
+    text_intent: &TextIntent,
+) -> TextIntentOutcome {
+    match text_intent {
+        TextIntent::Insert { text } => {
+            let mut changes = Vec::with_capacity(selections.selections().len());
+            let mut next_sels = Vec::with_capacity(selections.selections().len());
+            let mut shift: isize = 0;
+
+            for sel in selections.selections() {
+                let start = clamp_byte_to_char_boundary(rope, sel.start());
+                let end = clamp_byte_to_char_boundary(rope, sel.end()).max(start);
+                changes.push(TextChange::new(start, end, text.as_str()));
+
+                let new_start = apply_signed_shift(start, shift);
+                next_sels.push(Selection::cursor(new_start.saturating_add(text.len())));
+
+                let old_len = isize::try_from(end.saturating_sub(start)).unwrap_or(isize::MAX);
+                let new_len = isize::try_from(text.len()).unwrap_or(isize::MAX);
+                shift = shift.saturating_add(new_len.saturating_sub(old_len));
+            }
+
+            TextIntentOutcome::Transaction(
+                Transaction::builder(buf_id)
+                    .target_view(view_id)
+                    .origin(origin)
+                    .changes(changes)
+                    .set_selections(SelectionSet::from_vec(next_sels, selections.primary_index()))
+                    .build(),
+            )
+        }
+        TextIntent::Delete { range, direction } => {
+            if let Some(explicit) = range {
+                let start = clamp_byte_to_char_boundary(rope, explicit.start);
+                let end = clamp_byte_to_char_boundary(rope, explicit.end).max(start);
+                return if start < end {
+                    TextIntentOutcome::Transaction(
+                        Transaction::builder(buf_id)
+                            .target_view(view_id)
+                            .origin(origin)
+                            .replace(start, end, "")
+                            .set_selections(SelectionSet::single(Selection::cursor(start)))
+                            .build(),
+                    )
+                } else {
+                    TextIntentOutcome::Noop
+                };
+            }
+
+            let mut raw_ranges: Vec<(usize, usize)> =
+                Vec::with_capacity(selections.selections().len());
+            for sel in selections.selections() {
+                let (start, end) = if !sel.is_collapsed() || *direction == DeleteDirection::Range {
+                    let s = clamp_byte_to_char_boundary(rope, sel.start());
+                    let e = clamp_byte_to_char_boundary(rope, sel.end()).max(s);
+                    (s, e)
+                } else {
+                    let pos = clamp_byte_to_char_boundary(rope, sel.head);
+                    match direction {
+                        DeleteDirection::Backward => (prev_char_byte(rope, pos), pos),
+                        DeleteDirection::Forward => (pos, next_char_byte(rope, pos)),
+                        DeleteDirection::Range => (pos, pos),
+                    }
+                };
+                raw_ranges.push((start, end));
+            }
+
+            let merged = merge_sorted_ranges(raw_ranges);
+            let mut changes = Vec::new();
+            let mut next_sels = Vec::with_capacity(merged.len());
+            let mut shift: isize = 0;
+
+            for (start, end) in merged {
+                let new_cursor = apply_signed_shift(start, shift);
+                next_sels.push(Selection::cursor(new_cursor));
+                if start < end {
+                    changes.push(TextChange::new(start, end, ""));
+                    let removed =
+                        isize::try_from(end.saturating_sub(start)).unwrap_or(isize::MAX);
+                    shift = shift.saturating_sub(removed);
+                }
+            }
+
+            if changes.is_empty() {
+                TextIntentOutcome::Noop
+            } else {
+                TextIntentOutcome::Transaction(
+                    Transaction::builder(buf_id)
+                        .target_view(view_id)
+                        .origin(origin)
+                        .changes(changes)
+                        .set_selections(SelectionSet::from_vec(
+                            next_sels,
+                            selections.primary_index(),
+                        ))
+                        .build(),
+                )
+            }
+        }
+        TextIntent::ReplaceRange {
+            start_byte,
+            end_byte,
+            text,
+        }
+        | TextIntent::CompositionCommit {
+            start_byte,
+            end_byte,
+            text,
+        } => {
+            let start = clamp_byte_to_char_boundary(rope, *start_byte);
+            let end = clamp_byte_to_char_boundary(rope, *end_byte).max(start);
+            let next_pos = start.saturating_add(text.len());
+            TextIntentOutcome::Transaction(
+                Transaction::builder(buf_id)
+                    .target_view(view_id)
+                    .origin(origin)
+                    .replace(start, end, text.as_str())
+                    .set_selections(SelectionSet::single(Selection::cursor(next_pos)))
+                    .build(),
+            )
+        }
+        TextIntent::ReplaceRangeUtf16 {
+            start_utf16,
+            end_utf16,
+            text,
+        } => {
+            let start = utf16_offset_to_utf8_byte(rope, *start_utf16);
+            let end = utf16_offset_to_utf8_byte(rope, *end_utf16).max(start);
+            let next_pos = start.saturating_add(text.len());
+            TextIntentOutcome::Transaction(
+                Transaction::builder(buf_id)
+                    .target_view(view_id)
+                    .origin(origin)
+                    .replace(start, end, text.as_str())
+                    .set_selections(SelectionSet::single(Selection::cursor(next_pos)))
+                    .build(),
+            )
+        }
+        TextIntent::SetSelections {
+            selections,
+            primary_index,
+        } => TextIntentOutcome::Transaction(
+            Transaction::builder(buf_id)
+                .target_view(view_id)
+                .origin(origin)
+                .record_undo(false)
+                .set_selections(SelectionSet::from_vec(selections.clone(), *primary_index))
+                .build(),
+        ),
+        TextIntent::Undo => TextIntentOutcome::ViewAction(ViewAction::Undo(Some(view_id))),
+        TextIntent::Redo => TextIntentOutcome::ViewAction(ViewAction::Redo(Some(view_id))),
+    }
+}
+
+pub(crate) fn queue_text_intent_outcome(
+    outcome: TextIntentOutcome,
+    ctx: &mut PluginContext<'_>,
+) -> PluginDispatch {
+    match outcome {
+        TextIntentOutcome::Transaction(tx) => ctx.queue_transaction(tx),
+        TextIntentOutcome::ViewAction(va) => ctx.queue_view_action(va),
+        TextIntentOutcome::Noop => {}
+    }
+    PluginDispatch::Handled
+}
+
+fn merge_sorted_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+            && (last.0 < last.1 || start < end)
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    merged
 }

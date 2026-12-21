@@ -342,3 +342,193 @@ fn wal_property_fuzz_encode_decode_replay_preserves_exact_state_and_handles_clea
     // Sanity check unused BufferId import isn't needed if not referenced
     let _ = BufferId(1);
 }
+
+#[test]
+fn wal_replays_redo_and_redo_branch_across_branching_history() {
+    let uri = Uri::file("/tmp/wal_branch.rs").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut ws = Workspace::new();
+    let (buf_id, view_id) = ws
+        .open_buffer(uri.clone(), "root", None, None)
+        .unwrap_or_else(|e| panic!("open: {e}"));
+
+    let snap = {
+        let buf = ws.buffer(buf_id).unwrap_or_else(|| panic!("buf"));
+        let view = ws.view(view_id).unwrap_or_else(|| panic!("view"));
+        WalSnapshot {
+            uri: uri.clone(),
+            base_revision: buf.base_revision().cloned(),
+            language_id: None,
+            base_text: buf.text(),
+            base_buffer_revision: buf.revision(),
+            selections: view.selections().clone(),
+            viewport: view.viewport,
+        }
+    };
+
+    let tx_a = Transaction::builder(buf_id)
+        .target_view(view_id)
+        .origin(EditOrigin::User)
+        .replace(4, 4, " A")
+        .set_selections(SelectionSet::single(Selection::cursor(6)))
+        .build();
+    let r_a = ws
+        .apply_transaction(tx_a.clone())
+        .unwrap_or_else(|e| panic!("tx_a: {e}"));
+
+    let u1 = ws
+        .undo(view_id)
+        .unwrap_or_else(|e| panic!("u1: {e}"))
+        .unwrap_or_else(|| panic!("u1 receipt"));
+
+    let tx_b = Transaction::builder(buf_id)
+        .target_view(view_id)
+        .origin(EditOrigin::User)
+        .replace(4, 4, " B")
+        .set_selections(SelectionSet::single(Selection::cursor(6)))
+        .build();
+    let r_b = ws
+        .apply_transaction(tx_b.clone())
+        .unwrap_or_else(|e| panic!("tx_b: {e}"));
+
+    let u2 = ws
+        .undo(view_id)
+        .unwrap_or_else(|e| panic!("u2: {e}"))
+        .unwrap_or_else(|| panic!("u2 receipt"));
+
+    let redo_b = ws
+        .redo(view_id)
+        .unwrap_or_else(|e| panic!("redo_b: {e}"))
+        .unwrap_or_else(|| panic!("redo_b receipt"));
+    assert_eq!(ws.buffer(buf_id).map(Buffer::text).as_deref(), Some("root B"));
+
+    let mut base_records = vec![
+        WalRecord::Snapshot(snap),
+        WalRecord::Tx(WalTxEntry {
+            uri: uri.clone(),
+            seq: 1,
+            from_rev: r_a.from_rev,
+            to_rev: r_a.to_rev,
+            kind: WalTxKind::Apply {
+                origin: tx_a.origin,
+                changes: tx_a.changes,
+                selection_update: tx_a.selection_update,
+                viewport_update: tx_a.viewport_update,
+                record_undo: tx_a.record_undo,
+                mark_dirty: tx_a.mark_dirty,
+                base_revision_update: tx_a.base_revision_update,
+            },
+        }),
+        WalRecord::Tx(WalTxEntry {
+            uri: uri.clone(),
+            seq: 2,
+            from_rev: u1.from_rev,
+            to_rev: u1.to_rev,
+            kind: WalTxKind::Undo,
+        }),
+        WalRecord::Tx(WalTxEntry {
+            uri: uri.clone(),
+            seq: 3,
+            from_rev: r_b.from_rev,
+            to_rev: r_b.to_rev,
+            kind: WalTxKind::Apply {
+                origin: tx_b.origin,
+                changes: tx_b.changes,
+                selection_update: tx_b.selection_update,
+                viewport_update: tx_b.viewport_update,
+                record_undo: tx_b.record_undo,
+                mark_dirty: tx_b.mark_dirty,
+                base_revision_update: tx_b.base_revision_update,
+            },
+        }),
+        WalRecord::Tx(WalTxEntry {
+            uri: uri.clone(),
+            seq: 4,
+            from_rev: u2.from_rev,
+            to_rev: u2.to_rev,
+            kind: WalTxKind::Undo,
+        }),
+        WalRecord::Tx(WalTxEntry {
+            uri: uri.clone(),
+            seq: 5,
+            from_rev: redo_b.from_rev,
+            to_rev: redo_b.to_rev,
+            kind: WalTxKind::Redo,
+        }),
+    ];
+
+    // 1. Replay ending at WalTxKind::Redo -> restores branch B ("root B") as active branch
+    let encoded_redo = encode_wal_frames(&base_records).unwrap_or_else(|e| panic!("encode redo: {e}"));
+    let mut ws_redo = Workspace::new();
+    let report_redo = slimvim_core::wal::replay_wal_bytes(&mut ws_redo, &encoded_redo)
+        .unwrap_or_else(|e| panic!("replay redo: {e}"));
+    assert_eq!(report_redo.applied_tx_count, 5);
+    let b_redo_id = ws_redo
+        .buffer_id_for_uri(&uri)
+        .unwrap_or_else(|| panic!("redo buf id"));
+    let b_redo = ws_redo
+        .buffer(b_redo_id)
+        .unwrap_or_else(|| panic!("redo buf"));
+    assert_eq!(b_redo.text(), "root B");
+    assert_eq!(b_redo.revision(), BufferRevision(5));
+    assert_eq!(b_redo.undo_tree().current_node_id(), 2);
+
+    // 2. Undo again and switch to branch 0 via WalTxKind::RedoBranch { branch_index: 0 } -> "root A"
+    let u3 = ws
+        .undo(view_id)
+        .unwrap_or_else(|e| panic!("u3: {e}"))
+        .unwrap_or_else(|| panic!("u3 receipt"));
+    let redo_a = ws
+        .redo_branch(view_id, 0)
+        .unwrap_or_else(|e| panic!("redo_a: {e}"))
+        .unwrap_or_else(|| panic!("redo_a receipt"));
+
+    base_records.push(WalRecord::Tx(WalTxEntry {
+        uri: uri.clone(),
+        seq: 6,
+        from_rev: u3.from_rev,
+        to_rev: u3.to_rev,
+        kind: WalTxKind::Undo,
+    }));
+    base_records.push(WalRecord::Tx(WalTxEntry {
+        uri: uri.clone(),
+        seq: 7,
+        from_rev: redo_a.from_rev,
+        to_rev: redo_a.to_rev,
+        kind: WalTxKind::RedoBranch { branch_index: 0 },
+    }));
+
+    let encoded_branch =
+        encode_wal_frames(&base_records).unwrap_or_else(|e| panic!("encode branch: {e}"));
+    let mut ws_branch = Workspace::new();
+    let report_branch = slimvim_core::wal::replay_wal_bytes(&mut ws_branch, &encoded_branch)
+        .unwrap_or_else(|e| panic!("replay branch: {e}"));
+    assert_eq!(report_branch.applied_tx_count, 7);
+
+    let b_branch_id = ws_branch
+        .buffer_id_for_uri(&uri)
+        .unwrap_or_else(|| panic!("branch buf id"));
+    let b_branch_view = ws_branch.active_view_id().unwrap_or_else(|| panic!("branch view id"));
+    let b_branch = ws_branch
+        .buffer(b_branch_id)
+        .unwrap_or_else(|| panic!("branch buf"));
+    assert_eq!(b_branch.text(), "root A");
+    assert_eq!(b_branch.revision(), BufferRevision(7));
+    assert_eq!(b_branch.undo_tree().current_node_id(), 1);
+
+    // Active branch on root is now branch 0 ("root A"): undo + default redo returns to "root A".
+    ws_branch
+        .undo(b_branch_view)
+        .unwrap_or_else(|e| panic!("post-replay undo: {e}"));
+    assert_eq!(
+        ws_branch.buffer(b_branch_id).map(Buffer::undo_tree).map(|t| t.current_children_count()),
+        Some(2)
+    );
+    ws_branch
+        .redo(b_branch_view)
+        .unwrap_or_else(|e| panic!("post-replay redo: {e}"));
+    let b_after = ws_branch
+        .buffer(b_branch_id)
+        .unwrap_or_else(|| panic!("post-replay buf"));
+    assert_eq!(b_after.text(), "root A");
+    assert_eq!(b_after.undo_tree().current_node_id(), 1);
+}

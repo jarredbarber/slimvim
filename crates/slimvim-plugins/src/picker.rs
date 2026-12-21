@@ -1,7 +1,7 @@
 use crate::context::{OverlayItem, OverlayKind, OverlaySpec, PluginContext, ViewAction};
-use crate::fuzzy::{FuzzyScratch, PreparedQuery, fuzzy_match_prepared};
+use crate::fuzzy::{FuzzyScratch, PreparedCandidate, PreparedQuery};
 use crate::host::FocusTarget;
-use crate::plugin::{Plugin, PluginDispatch};
+use crate::plugin::{Plugin, PluginDispatch, infer_language_id, parent_dir_uri};
 use slimvim_core::{DeleteDirection, EditIntent, KeyCode, TextIntent};
 use slimvim_protocol::{
     FileMetadata, KeymapBinding, RequestId, SearchMatch, SystemRequest, SystemResponse, Uri,
@@ -62,9 +62,7 @@ impl PickerMode {
 struct CachedFileCandidate {
     uri: Uri,
     rel_path: String,
-    path_chars: Vec<char>,
-    path_lower: Vec<char>,
-    filename_start: usize,
+    prepared: PreparedCandidate,
     byte_len: u64,
 }
 
@@ -290,13 +288,8 @@ impl PickerPlugin {
                 } else {
                     let mut ranked: Vec<(i64, usize)> = Vec::new();
                     for (idx, cand) in self.cached_files.iter().enumerate() {
-                        if let Some((score, _)) = fuzzy_match_prepared(
-                            &prepared,
-                            &cand.path_chars,
-                            &cand.path_lower,
-                            cand.filename_start,
-                            &mut scratch,
-                        ) {
+                        if let Some((score, _)) = cand.prepared.match_query(&prepared, &mut scratch)
+                        {
                             ranked.push((score, idx));
                         }
                     }
@@ -336,25 +329,10 @@ impl PickerPlugin {
                     };
                     if prepared.is_empty() {
                         candidates.push((0, label, buf.uri().clone(), detail));
-                    } else {
-                        let chars: Vec<char> = label.chars().collect();
-                        let lower: Vec<char> = chars
-                            .iter()
-                            .map(|c| c.to_lowercase().next().unwrap_or(*c))
-                            .collect();
-                        let fname_start = chars
-                            .iter()
-                            .rposition(|&c| c == '/' || c == '\\')
-                            .map_or(0, |p| p.saturating_add(1));
-                        if let Some((score, _)) = fuzzy_match_prepared(
-                            &prepared,
-                            &chars,
-                            &lower,
-                            fname_start,
-                            &mut scratch,
-                        ) {
-                            candidates.push((score, label, buf.uri().clone(), detail));
-                        }
+                    } else if let Some((score, _)) =
+                        PreparedCandidate::new(&label).match_query(&prepared, &mut scratch)
+                    {
+                        candidates.push((score, label, buf.uri().clone(), detail));
                     }
                 }
                 if !prepared.is_empty() {
@@ -461,21 +439,11 @@ impl PickerPlugin {
             .filter(|meta| !meta.is_dir)
             .map(|meta| {
                 let rel_path = self.display_rel_path(&meta.uri);
-                let path_chars: Vec<char> = rel_path.chars().collect();
-                let path_lower: Vec<char> = path_chars
-                    .iter()
-                    .map(|c| c.to_lowercase().next().unwrap_or(*c))
-                    .collect();
-                let filename_start = path_chars
-                    .iter()
-                    .rposition(|&c| c == '/' || c == '\\')
-                    .map_or(0, |p| p.saturating_add(1));
+                let prepared = PreparedCandidate::new(&rel_path);
                 CachedFileCandidate {
                     uri: meta.uri.clone(),
                     rel_path,
-                    path_chars,
-                    path_lower,
-                    filename_start,
+                    prepared,
                     byte_len: meta.byte_len,
                 }
             })
@@ -683,9 +651,7 @@ impl Plugin for PickerPlugin {
     ) {
         match response {
             SystemResponse::List { entries, .. } => {
-                let matches_pending = self.active_list_request.is_none()
-                    || id.is_some_and(|req| self.active_list_request.as_ref() == Some(req));
-                if matches_pending {
+                if id.is_some_and(|req| self.active_list_request.as_ref() == Some(req)) {
                     self.active_list_request = None;
                     self.ingest_file_list(entries);
                     if self.is_open && self.mode == PickerMode::Files {
@@ -725,7 +691,7 @@ impl Plugin for PickerPlugin {
                 {
                     let jump = pending.jump;
                     self.pending_open = None;
-                    let lang = infer_language_id(uri).map(str::to_owned);
+                    let lang = infer_language_id(uri.path()).map(str::to_owned);
                     ctx.queue_view_action(ViewAction::Open {
                         uri: uri.clone(),
                         text: content.clone(),
@@ -754,39 +720,5 @@ impl Plugin for PickerPlugin {
             }
             _ => {}
         }
-    }
-}
-
-fn parent_dir_uri(uri: &Uri) -> Option<Uri> {
-    if !uri.is_file() {
-        return None;
-    }
-    let path = uri.path();
-    let trimmed = path.trim_end_matches('/');
-    let parent = match trimmed.rfind('/') {
-        Some(0) | None => "/",
-        Some(idx) => trimmed.get(..idx)?,
-    };
-    Uri::file(parent).ok()
-}
-
-fn infer_language_id(uri: &Uri) -> Option<&'static str> {
-    let path = uri.path();
-    let ext = path.rsplit('.').next()?;
-    if ext == path {
-        return None;
-    }
-    match ext.to_ascii_lowercase().as_str() {
-        "rs" => Some("rust"),
-        "ts" => Some("typescript"),
-        "tsx" => Some("tsx"),
-        "js" | "mjs" | "cjs" => Some("javascript"),
-        "py" => Some("python"),
-        "lua" => Some("lua"),
-        "json" => Some("json"),
-        "toml" => Some("toml"),
-        "md" | "markdown" => Some("markdown"),
-        "sh" | "bash" => Some("bash"),
-        _ => None,
     }
 }

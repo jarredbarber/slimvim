@@ -7,7 +7,7 @@ use slimvim_core::{
     Buffer, BufferId, BufferRevision, CoreError, DeleteDirection, EditIntent, EditOrigin, KeyCode,
     Selection, SelectionSet, TextIntent, Transaction, TransactionReceipt, ViewId, Workspace,
     clamp_byte_to_char_boundary, diff_utf8_strings, line_content_col_utf16_to_utf8_byte,
-    rope_line_content_byte_len,
+    next_char_byte, prev_char_byte, rope_line_content_byte_len,
 };
 use slimvim_plugins::{
     ConflictHandle, ConflictPlugin, HostBootstrap, HostError, PluginDispatch, ResolvedTheme,
@@ -966,22 +966,8 @@ impl EditorEngine {
                     let head = clamp_byte_to_char_boundary(buf.rope(), primary.head);
                     let rope = buf.rope();
                     match direction {
-                        DeleteDirection::Backward => {
-                            let ch_idx = rope.byte_to_char(head);
-                            if ch_idx == 0 {
-                                return Ok(IntentOutcome::no_change());
-                            }
-                            let prev_byte = rope.char_to_byte(ch_idx - 1);
-                            (prev_byte, head)
-                        }
-                        DeleteDirection::Forward => {
-                            let ch_idx = rope.byte_to_char(head);
-                            if ch_idx >= rope.len_chars() {
-                                return Ok(IntentOutcome::no_change());
-                            }
-                            let next_byte = rope.char_to_byte(ch_idx + 1);
-                            (head, next_byte)
-                        }
+                        DeleteDirection::Backward => (prev_char_byte(rope, head), head),
+                        DeleteDirection::Forward => (head, next_char_byte(rope, head)),
                         DeleteDirection::Range => return Ok(IntentOutcome::no_change()),
                     }
                 };
@@ -1102,20 +1088,8 @@ impl EditorEngine {
         let page_rows = view.viewport.height_rows.max(1);
 
         let next_byte = match movement {
-            CursorMove::Left => {
-                if ch_idx == 0 {
-                    head
-                } else {
-                    rope.char_to_byte(ch_idx - 1)
-                }
-            }
-            CursorMove::Right => {
-                if ch_idx >= rope.len_chars() {
-                    head
-                } else {
-                    rope.char_to_byte(ch_idx + 1)
-                }
-            }
+            CursorMove::Left => prev_char_byte(rope, head),
+            CursorMove::Right => next_char_byte(rope, head),
             CursorMove::Home => rope.char_to_byte(line_start_char),
             CursorMove::End => {
                 let len = buf.line_content_char_len(line_idx).unwrap_or(0);

@@ -115,9 +115,10 @@ impl EditDelta {
     }
 }
 
-pub(crate) fn apply_signed_shift(offset: usize, shift: isize) -> usize {
+#[must_use]
+pub const fn apply_signed_shift(offset: usize, shift: isize) -> usize {
     if shift >= 0 {
-        offset.saturating_add(shift as usize)
+        offset.saturating_add(shift.unsigned_abs())
     } else {
         offset.saturating_sub(shift.unsigned_abs())
     }

@@ -1123,3 +1123,31 @@ fn diff_utf8_strings_preserves_surrogate_pairs_and_handles_splits_joins_and_repe
         Some((0, 1, String::new()))
     );
 }
+
+#[test]
+fn apply_signed_shift_and_char_boundary_steps_are_safe_and_exact() {
+    use ropey::Rope;
+    use slimvim_core::{apply_signed_shift, next_char_byte, prev_char_byte};
+
+    assert_eq!(apply_signed_shift(10, 5), 15);
+    assert_eq!(apply_signed_shift(10, -4), 6);
+    assert_eq!(apply_signed_shift(3, -10), 0);
+    assert_eq!(apply_signed_shift(usize::MAX - 1, 10), usize::MAX);
+
+    let rope = Rope::from_str("aé🦀z");
+    // Byte offsets: a=0..1, é=1..3, 🦀=3..7, z=7..8
+    assert_eq!(prev_char_byte(&rope, 0), 0);
+    assert_eq!(prev_char_byte(&rope, 1), 0);
+    assert_eq!(prev_char_byte(&rope, 3), 1);
+    assert_eq!(prev_char_byte(&rope, 5), 1); // mid-'🦀' floors to 3, prev is 1
+    assert_eq!(prev_char_byte(&rope, 8), 7);
+    assert_eq!(prev_char_byte(&rope, 999), 7);
+
+    assert_eq!(next_char_byte(&rope, 0), 1);
+    assert_eq!(next_char_byte(&rope, 1), 3);
+    assert_eq!(next_char_byte(&rope, 2), 3); // mid-'é' floors to 1, next is 3
+    assert_eq!(next_char_byte(&rope, 3), 7);
+    assert_eq!(next_char_byte(&rope, 7), 8);
+    assert_eq!(next_char_byte(&rope, 8), 8);
+    assert_eq!(next_char_byte(&rope, 999), 8);
+}

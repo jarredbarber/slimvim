@@ -1,6 +1,6 @@
 use crate::context::{PluginContext, ViewAction};
-use crate::mode_vim::ex::{infer_language_id, resolve_path_to_uri};
-use crate::plugin::{Plugin, PluginDispatch};
+use crate::mode_vim::ex::resolve_path_to_uri;
+use crate::plugin::{Plugin, PluginDispatch, infer_language_id};
 use serde::{Deserialize, Serialize};
 use slimvim_core::{BufferId, EditOrigin, SelectionSet, Transaction};
 use slimvim_protocol::{
@@ -261,7 +261,7 @@ impl ConflictPlugin {
         let language_id = args
             .get(1)
             .cloned()
-            .or_else(|| infer_language_id(uri.path()));
+            .or_else(|| infer_language_id(uri.path()).map(str::to_owned));
         let req_id = ctx.send_system_request(SystemRequest::Read { uri: uri.clone() });
         let mut guard = self.lock_state();
         guard
@@ -855,7 +855,7 @@ impl Plugin for ConflictPlugin {
                         uri: uri.clone(),
                         text: content,
                         base_revision: Some(base_revision.clone()),
-                        language_id: infer_language_id(uri.path()),
+                        language_id: infer_language_id(uri.path()).map(str::to_owned),
                     });
                     if source_uri != *uri
                         && let Some((src_id, _)) = buffer_id_and_len_for_uri(ctx, &source_uri)

@@ -607,3 +607,72 @@ fn editor_engine_conflict_watch_notices_and_wal_clear_flow() {
     assert_eq!(engine.active_text(), "remote2");
     assert!(engine.conflict_snapshot_json().unwrap().contains("binary_file"));
 }
+
+#[test]
+fn editor_engine_replay_wal_bytes_reports_corrupt_tail_and_recovers_prefix() {
+    let font = load_primary_font();
+    let mut engine = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(800, 600);
+
+    let rev0 = BaseRevision::new(3, "abc");
+    engine
+        .open_document("file:///tmp/corrupt_engine.txt", "abc", Some(rev0.clone()), None)
+        .unwrap();
+    engine
+        .apply_edit_intent_json(&key_intent_json(KeyCode::End))
+        .unwrap();
+
+    // Edit 1 ("def") -> emits Snapshot + Tx 1
+    engine
+        .apply_edit_intent_json(&insert_intent_json("def"))
+        .unwrap();
+    let mut wal_prefix = Vec::new();
+    while engine.pop_wal_op().is_some() {
+        wal_prefix.extend_from_slice(&engine.take_wal_frame_bytes());
+    }
+
+    // Edit 2 ("ghi") -> emits Tx 2
+    engine
+        .apply_edit_intent_json(&insert_intent_json("ghi"))
+        .unwrap();
+    let mut frame_tail = Vec::new();
+    while engine.pop_wal_op().is_some() {
+        frame_tail.extend_from_slice(&engine.take_wal_frame_bytes());
+    }
+    assert!(frame_tail.len() > 4);
+
+    // 1. Truncated tail: keep intact prefix + partial final frame
+    let cut = frame_tail.len() / 2;
+    let mut truncated = wal_prefix.clone();
+    truncated.extend_from_slice(&frame_tail[..cut]);
+
+    let mut restored_trunc = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();
+    restored_trunc.resize(800, 600);
+    let report_trunc = restored_trunc.replay_wal_bytes(&truncated).unwrap();
+    assert!(report_trunc.had_corrupt_tail);
+    assert_eq!(report_trunc.truncated_tail_bytes, cut);
+    assert_eq!(report_trunc.applied_tx_count, 1);
+    assert_eq!(
+        restored_trunc.active_uri().as_deref(),
+        Some("file:///tmp/corrupt_engine.txt")
+    );
+    assert_eq!(restored_trunc.active_text(), "abcdef");
+    assert!(restored_trunc.is_dirty());
+    assert_eq!(restored_trunc.base_revision(), Some(rev0.clone()));
+
+    // 2. Bit-flipped corrupt tail: keep intact prefix + corrupted final frame
+    let mut corrupted = wal_prefix;
+    corrupted.extend_from_slice(&frame_tail);
+    if let Some(last) = corrupted.last_mut() {
+        *last ^= 0xFF;
+    }
+
+    let mut restored_corrupt = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();
+    restored_corrupt.resize(800, 600);
+    let report_corrupt = restored_corrupt.replay_wal_bytes(&corrupted).unwrap();
+    assert!(report_corrupt.had_corrupt_tail);
+    assert_eq!(report_corrupt.truncated_tail_bytes, frame_tail.len());
+    assert_eq!(report_corrupt.applied_tx_count, 1);
+    assert_eq!(restored_corrupt.active_text(), "abcdef");
+    assert_eq!(restored_corrupt.base_revision(), Some(rev0));
+}

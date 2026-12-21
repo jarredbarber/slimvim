@@ -1,6 +1,8 @@
 use crate::context::PluginContext;
-use crate::plugin::{Plugin, PluginDispatch, apply_signed_shift};
-use slimvim_core::{EditOrigin, Selection, SelectionSet, TextChange, Transaction};
+use crate::plugin::{Plugin, PluginDispatch};
+use slimvim_core::{
+    EditOrigin, Selection, SelectionSet, TextChange, Transaction, apply_signed_shift,
+};
 use slimvim_protocol::KeymapBinding;
 
 /// Toggleable clipboard plugin supporting copy/cut/paste across single and multi-cursor selections.

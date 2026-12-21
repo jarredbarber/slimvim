@@ -1524,3 +1524,89 @@ async fn cancel_aborts_active_search_and_exec_and_reaps_child() {
         }
     );
 }
+
+#[tokio::test]
+async fn exec_missing_command_and_output_cap_return_expected_errors() {
+    let srv = spawn_daemon(|_| {}).await;
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+
+    // 1. Missing executable -> ErrorCode::NotFound
+    let missing_resp = rpc_call(
+        &mut ws,
+        1,
+        SystemRequest::Exec {
+            command: "__slimvim_nonexistent_exec_binary_for_test__".to_owned(),
+            args: Vec::new(),
+            cwd: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            missing_resp,
+            SystemResponse::Error(ref err) if err.code == ErrorCode::NotFound
+        ),
+        "expected ErrorCode::NotFound, got {missing_resp:?}"
+    );
+
+    // 2. Output exceeding MAX_EXEC_OUTPUT_BYTES (4 MiB) -> ErrorCode::FileTooLarge
+    let cap_res = rpc_stream_call(
+        &mut ws,
+        2,
+        SystemRequest::Exec {
+            command: "sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "head -c 4300000 /dev/zero | tr '\\0' 'a'".to_owned(),
+            ],
+            cwd: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            cap_res.last(),
+            Some(SystemResponse::Error(err)) if err.code == ErrorCode::FileTooLarge
+        ),
+        "expected terminal ErrorCode::FileTooLarge, got {:?}",
+        cap_res.last()
+    );
+}
+
+#[tokio::test]
+async fn search_with_zero_max_results_returns_truncated_without_matches() {
+    let srv = spawn_daemon(|_| {}).await;
+    std::fs::write(srv.canon_root.join("sample.txt"), "needle one\nneedle two\n")
+        .unwrap_or_else(|e| panic!("write sample.txt: {e}"));
+
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+
+    let res = rpc_stream_call(
+        &mut ws,
+        1,
+        SystemRequest::Search {
+            query: "needle".to_owned(),
+            root: None,
+            case_sensitive: false,
+            max_results: Some(0),
+        },
+    )
+    .await;
+
+    let match_count = res
+        .iter()
+        .filter(|r| matches!(r, SystemResponse::SearchMatch(_)))
+        .count();
+    assert_eq!(match_count, 0, "expected 0 matches, got {res:?}");
+    assert_eq!(
+        res.last(),
+        Some(&SystemResponse::SearchDone {
+            total_matches: 0,
+            truncated: true,
+        })
+    );
+}
