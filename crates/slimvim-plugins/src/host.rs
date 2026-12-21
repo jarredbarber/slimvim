@@ -4,7 +4,7 @@ use crate::keymap::{
     ChordOutcome, KeymapEntry, KeymapError, KeymapResolver, KeymapSource, PendingOperator,
     parse_key_sequence,
 };
-use crate::plugin::{Plugin, PluginDispatch, PluginState, TimeoutEvent};
+use crate::plugin::{DisplayOptions, Plugin, PluginDispatch, PluginState, TimeoutEvent};
 use crate::settings::UiSettings;
 use crate::theme::{ResolvedTheme, ThemeError};
 use slimvim_core::wal::WalTxKind;
@@ -398,6 +398,16 @@ impl HostBootstrap {
     #[must_use]
     pub fn status_message(&self) -> Option<&str> {
         self.state.status_message.as_deref()
+    }
+
+    #[must_use]
+    pub fn display_options(&self) -> DisplayOptions {
+        self.plugins
+            .iter()
+            .rev()
+            .filter(|slot| slot.enabled)
+            .find_map(|slot| slot.plugin.display_options())
+            .unwrap_or_default()
     }
 
     #[must_use]

@@ -1336,3 +1336,48 @@ fn viewport_defaults_and_deserializes_legacy_json_without_scrolloff_or_relativen
     .unwrap_or_else(|e| panic!("roundtrip: {e}"));
     assert_eq!(roundtrip, custom);
 }
+
+#[test]
+fn replace_or_open_buffer_resets_scroll_offsets_on_reused_view() {
+    let mut ws = Workspace::new();
+    let uri_a = Uri::parse("file:///tmp/a.txt").unwrap_or_else(|e| panic!("uri_a: {e}"));
+    let uri_b = Uri::parse("file:///tmp/b.txt").unwrap_or_else(|e| panic!("uri_b: {e}"));
+    let content: String = (0..100).map(|i| format!("line {i} with long text\n")).collect();
+
+    let (_, v1) = ws
+        .open_buffer(uri_a.clone(), &content, None, None)
+        .unwrap_or_else(|e| panic!("open: {e}"));
+
+    if let Some(view) = ws.view_mut(v1) {
+        view.viewport.scroll_line = 25;
+        view.viewport.scroll_col = 12;
+        view.add_fold(FoldRange {
+            start_line: 1,
+            end_line: 3,
+            placeholder: None,
+        });
+    }
+
+    // Replacing the same URI on the reused view resets scroll offsets
+    let (_, reused_v1) = ws
+        .replace_or_open_buffer(uri_a, "fresh\n", None, BufferRevision(1), None)
+        .unwrap_or_else(|e| panic!("replace same: {e}"));
+    assert_eq!(reused_v1, v1);
+    let view = ws.view(v1).unwrap_or_else(|| panic!("missing view"));
+    assert_eq!(view.viewport.scroll_line, 0);
+    assert_eq!(view.viewport.scroll_col, 0);
+    assert!(view.folds().is_empty());
+
+    // Opening a different URI via replace_or_open_buffer also resets scroll offsets
+    if let Some(view) = ws.view_mut(v1) {
+        view.viewport.scroll_line = 9;
+        view.viewport.scroll_col = 7;
+    }
+    let (_, reused_v2) = ws
+        .replace_or_open_buffer(uri_b, "second\n", None, BufferRevision(2), None)
+        .unwrap_or_else(|e| panic!("replace other: {e}"));
+    assert_eq!(reused_v2, v1);
+    let view = ws.view(v1).unwrap_or_else(|| panic!("missing view"));
+    assert_eq!(view.viewport.scroll_line, 0);
+    assert_eq!(view.viewport.scroll_col, 0);
+}

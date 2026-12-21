@@ -25,16 +25,18 @@ pub use ex::{ExCommand, VimOptions};
 pub use macro_rec::MacroRecorder;
 pub use motion::Motion;
 pub use nav::{ChangeStepOutcome, GlobalMark, JumpEntry, MarkTarget, NavState};
+pub use quickfix::QF_OVERLAY_ID;
 pub use register::{RegisterEntry, RegisterKind, RegisterStore};
 pub use search::SearchDirection;
+pub use spell::SPELL_OVERLAY_ID;
 pub use text_object::TextObject;
 
 use crate::context::{OverlayKind, OverlaySpec, PluginContext, ViewAction};
 use crate::host::FocusTarget;
 use crate::keymap::PendingOperatorSpec;
 use crate::plugin::{
-    Plugin, PluginDispatch, TimeoutEvent, build_text_intent_outcome, infer_language_id,
-    queue_text_intent_outcome,
+    DisplayOptions, Plugin, PluginDispatch, TimeoutEvent, build_text_intent_outcome,
+    infer_language_id, queue_text_intent_outcome,
 };
 use edit::{
     CaseTransform, IndentAction, PlannedEdit, char_range_to_indent_lines,
@@ -5340,6 +5342,38 @@ impl ModeVimPlugin {
                 self.set_soft_wrap(None, ctx);
                 PluginDispatch::Handled
             }
+            "mode_vim.quickfix.select_index" => {
+                if let Some(idx) = args.first().and_then(|s| s.parse::<usize>().ok()) {
+                    self.quickfix.select_index(idx, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            "mode_vim.quickfix.scroll" => {
+                if let Some(delta) = args.first().and_then(|s| s.parse::<isize>().ok()) {
+                    self.quickfix.scroll_overlay(delta, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            "mode_vim.quickfix.confirm" => {
+                self.quickfix.confirm_overlay(ctx);
+                PluginDispatch::Handled
+            }
+            "mode_vim.spell_suggest.select_index" => {
+                if let Some(idx) = args.first().and_then(|s| s.parse::<usize>().ok()) {
+                    self.spell.select_index(idx, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            "mode_vim.spell_suggest.scroll" => {
+                if let Some(delta) = args.first().and_then(|s| s.parse::<isize>().ok()) {
+                    self.spell.scroll_overlay(delta, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            "mode_vim.spell_suggest.confirm" => {
+                self.spell.confirm_overlay(self.origin(), ctx);
+                PluginDispatch::Handled
+            }
             _ => PluginDispatch::Pass,
         }
     }
@@ -5713,6 +5747,14 @@ impl Plugin for ModeVimPlugin {
 
     fn default_enabled(&self) -> bool {
         true
+    }
+
+    fn display_options(&self) -> Option<DisplayOptions> {
+        Some(DisplayOptions {
+            number: self.options.number,
+            relativenumber: self.options.relativenumber,
+            cursorline: self.options.cursorline,
+        })
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) {

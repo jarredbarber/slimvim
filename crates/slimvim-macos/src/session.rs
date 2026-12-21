@@ -685,6 +685,7 @@ impl EditorSession {
             active_overlay: self.host.active_overlay(),
             read_only: false,
             workspace_root: self.workspace_root.as_deref(),
+            ..FrameContext::default()
         };
         self.frame.rebuild_with_context(
             self.host.workspace(),

@@ -86,6 +86,24 @@ pub struct HitTarget {
     pub in_gutter: bool,
 }
 
+/// Display flags controlling gutter line numbers and cursor-line highlight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderOptions {
+    pub number: bool,
+    pub relativenumber: bool,
+    pub cursorline: bool,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            number: true,
+            relativenumber: false,
+            cursorline: true,
+        }
+    }
+}
+
 /// Dynamic editor UI state passed into `RenderFrame::rebuild_with_context`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameContext<'a> {
@@ -95,6 +113,7 @@ pub struct FrameContext<'a> {
     pub active_overlay: Option<&'a OverlaySpec>,
     pub read_only: bool,
     pub workspace_root: Option<&'a str>,
+    pub options: RenderOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -243,6 +262,7 @@ pub struct RenderFrame {
     pub cols: usize,
     pub rows: usize,
     pub gutter_cols: usize,
+    pub gutter_texts: Vec<String>,
     pub row_texts: Vec<String>,
     pub cursor_visual_row: Option<usize>,
     pub cursor_visual_col: Option<usize>,
@@ -285,6 +305,19 @@ impl RenderFrame {
         } else {
             0
         }
+    }
+
+    /// Number of line-number gutter columns reserved for `line_count` lines under `options`.
+    #[must_use]
+    pub fn gutter_cols_for_options(
+        total_cols: usize,
+        line_count: usize,
+        options: RenderOptions,
+    ) -> usize {
+        if !options.number && !options.relativenumber {
+            return 0;
+        }
+        Self::gutter_cols_for_line_count(total_cols, line_count)
     }
 
     /// Number of visible text columns after subtracting the line-number gutter.
@@ -432,6 +465,7 @@ impl RenderFrame {
         self.primitive_instances.clear();
         self.overlay_instances.clear();
         self.layers.clear();
+        self.gutter_texts.clear();
         self.row_texts.clear();
         self.pane_geometries.clear();
         self.status_line_text.clear();
@@ -726,7 +760,11 @@ impl RenderFrame {
         let pane_rows = (pane.rect.h / ch).floor().max(1.0) as usize;
         let line_count = buffer.len_lines().max(1);
         let line_digits = digits_count(line_count);
-        let gutter_cols = Self::gutter_cols_for_line_count(pane_cols, line_count);
+        let pane_options = RenderOptions {
+            relativenumber: ctx.options.relativenumber || view.viewport.relativenumber,
+            ..ctx.options
+        };
+        let gutter_cols = Self::gutter_cols_for_options(pane_cols, line_count, pane_options);
         let text_cols = pane_cols.saturating_sub(gutter_cols).max(1);
 
         let mut proj_view = view.clone();
@@ -818,8 +856,10 @@ impl RenderFrame {
             let y = pane.rect.y + v_idx as f32 * ch;
             row_cells.clear();
 
-            let is_cursor_line =
-                is_active && vrow.virtual_line.is_none() && vrow.logical_line == cursor_line;
+            let is_cursor_line = ctx.options.cursorline
+                && is_active
+                && vrow.virtual_line.is_none()
+                && vrow.logical_line == cursor_line;
             let row_default_bg = if is_cursor_line {
                 theme.line_highlight
             } else {
@@ -838,16 +878,19 @@ impl RenderFrame {
             }
 
             if gutter_cols > 0 {
-                push_gutter_cells(
+                let gutter_label = push_gutter_cells(
                     row_cells,
                     vrow,
+                    cursor_line,
+                    pane_options,
                     gutter_cols,
                     line_digits,
-                    view.viewport.relativenumber,
-                    cursor_line,
                     theme.gutter_fg,
                     theme.gutter_bg,
                 );
+                if is_active {
+                    self.gutter_texts.push(gutter_label);
+                }
             }
 
             let mut visible_text = String::new();
@@ -1832,20 +1875,28 @@ fn flush_strikethrough_span(
 fn push_gutter_cells(
     out: &mut Vec<RenderCell>,
     vrow: &VisualRow,
+    cursor_line: usize,
+    options: RenderOptions,
     gutter_cols: usize,
     line_digits: usize,
-    relativenumber: bool,
-    cursor_line: usize,
     fg: RgbaColor,
     bg: RgbaColor,
-) {
+) -> String {
     let label = if vrow.virtual_line.is_none() && vrow.wrap_index == 0 {
-        let display_num = if relativenumber && vrow.logical_line != cursor_line {
-            vrow.logical_line.abs_diff(cursor_line)
+        let marker = if vrow.is_folded_summary { '+' } else { ' ' };
+        let display_num = if options.relativenumber {
+            if vrow.logical_line == cursor_line {
+                if options.number {
+                    vrow.logical_line + 1
+                } else {
+                    0
+                }
+            } else {
+                vrow.logical_line.abs_diff(cursor_line)
+            }
         } else {
             vrow.logical_line + 1
         };
-        let marker = if vrow.is_folded_summary { '+' } else { ' ' };
         format!("{:>width$}{marker}", display_num, width = line_digits + 1)
     } else {
         " ".repeat(gutter_cols)
@@ -1865,6 +1916,7 @@ fn push_gutter_cells(
     while out.len() < gutter_cols {
         out.push(RenderCell::blank(fg, bg));
     }
+    label
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2112,6 +2164,26 @@ pub fn sync_workspace_viewports(
     height_px: u32,
     active_override_rows: Option<usize>,
 ) {
+    sync_workspace_viewports_with_gutter(
+        workspace,
+        atlas,
+        width_px,
+        height_px,
+        active_override_rows,
+        true,
+    );
+}
+
+/// Synchronize `width_cols` and `height_rows` across every split pane in `workspace`,
+/// accounting for whether the line-number gutter is visible.
+pub fn sync_workspace_viewports_with_gutter(
+    workspace: &mut Workspace,
+    atlas: &GlyphAtlas,
+    width_px: u32,
+    height_px: u32,
+    active_override_rows: Option<usize>,
+    show_gutter: bool,
+) {
     let cw = atlas.cell_width.max(1.0);
     let ch = atlas.cell_height.max(1.0);
     let layout = solve_workspace_split_layout(workspace, atlas, width_px, height_px);
@@ -2129,7 +2201,14 @@ pub fn sync_workspace_viewports(
             .view(pane.view_id)
             .and_then(|v| workspace.buffer(v.buffer_id))
             .map_or(1, Buffer::len_lines);
-        let text_cols = RenderFrame::text_cols_for_line_count(pane_cols, line_count);
+        let has_rnu = workspace
+            .view(pane.view_id)
+            .is_some_and(|v| v.viewport.relativenumber);
+        let text_cols = if show_gutter || has_rnu {
+            RenderFrame::text_cols_for_line_count(pane_cols, line_count)
+        } else {
+            pane_cols.max(1)
+        };
         if let Some(view) = workspace.view_mut(pane.view_id) {
             view.viewport.width_cols = text_cols;
             view.viewport.height_rows = pane_rows;

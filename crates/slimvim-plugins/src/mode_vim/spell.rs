@@ -346,6 +346,46 @@ impl SpellState {
         }
     }
 
+    pub fn select_index(&mut self, index: usize, ctx: &mut PluginContext<'_>) {
+        let Some(pending) = &mut self.pending_suggestion else {
+            return;
+        };
+        let len = pending.suggestions.len();
+        pending.selected_index = if len == 0 {
+            0
+        } else {
+            index.min(len.saturating_sub(1))
+        };
+        self.refresh_suggestion_overlay(ctx);
+    }
+
+    pub fn scroll_overlay(&mut self, delta: isize, ctx: &mut PluginContext<'_>) {
+        let Some(pending) = &mut self.pending_suggestion else {
+            return;
+        };
+        let len = pending.suggestions.len();
+        pending.selected_index = if len == 0 {
+            0
+        } else if delta >= 0 {
+            pending
+                .selected_index
+                .saturating_add(delta.unsigned_abs())
+                .min(len.saturating_sub(1))
+        } else {
+            pending
+                .selected_index
+                .saturating_sub(delta.unsigned_abs())
+        };
+        self.refresh_suggestion_overlay(ctx);
+    }
+
+    pub fn confirm_overlay(&mut self, origin: EditOrigin, ctx: &mut PluginContext<'_>) {
+        let Some(idx) = self.pending_suggestion.as_ref().map(|p| p.selected_index) else {
+            return;
+        };
+        self.apply_suggestion(idx, origin, ctx);
+    }
+
     fn move_suggestion_selection(&mut self, delta: isize, ctx: &mut PluginContext<'_>) {
         let Some(pending) = &mut self.pending_suggestion else {
             return;

@@ -13,7 +13,8 @@ use slimvim_plugins::{
     ClipboardPlugin, CommittedWalTx, ConflictHandle, ConflictPlugin, DispatchReport, ExCommand,
     FILE_BROWSER_OVERLAY_ID, FileBrowserPlugin, FocusTarget, HostBootstrap, HostError,
     LspClientPlugin, ModeTouchPlugin, ModeVimPlugin, OverlayKind, OverlaySpec, PICKER_OVERLAY_ID,
-    PickerPlugin, PluginDispatch, ResolvedTheme, SETTINGS_OVERLAY_ID, SettingsPlugin, UiSettings,
+    PickerPlugin, PluginDispatch, QF_OVERLAY_ID, ResolvedTheme, SETTINGS_OVERLAY_ID,
+    SPELL_OVERLAY_ID, SettingsPlugin, UiSettings,
 };
 use slimvim_protocol::{
     BaseRevision, ConfigFile, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope,
@@ -23,7 +24,8 @@ use slimvim_render::RenderError;
 use slimvim_render::atlas::{GlyphAtlas, clamp_dpr};
 use slimvim_render::frame::{
     FrameContext, GLYPH_STRIDE_FLOATS, HitTarget, LayerKind, QUAD_STRIDE_FLOATS, RenderFrame,
-    RenderLayer, ensure_view_cursor_visible, format_display_path, sync_workspace_viewports,
+    RenderLayer, RenderOptions, ensure_view_cursor_visible, format_display_path,
+    sync_workspace_viewports_with_gutter,
 };
 use slimvim_render::primitives::PRIMITIVE_STRIDE_FLOATS;
 use std::collections::{BTreeSet, VecDeque};
@@ -1401,6 +1403,37 @@ impl EditorEngine {
             let _ = self.dispatch_command_internal("settings.select_index", &idx_arg, now_ms, false);
             let activate_ms = self.next_clock_ms();
             let _ = self.dispatch_command_internal("settings.activate", &[], activate_ms, false);
+        } else if overlay.id == QF_OVERLAY_ID {
+            let _ = self.dispatch_command_internal(
+                "mode_vim.quickfix.select_index",
+                &idx_arg,
+                now_ms,
+                false,
+            );
+            let confirm_ms = self.next_clock_ms();
+            let _ = self.dispatch_command_internal(
+                "mode_vim.quickfix.confirm",
+                &[],
+                confirm_ms,
+                false,
+            );
+        } else if overlay.id == SPELL_OVERLAY_ID {
+            if self.read_only {
+                return false;
+            }
+            let _ = self.dispatch_command_internal(
+                "mode_vim.spell_suggest.select_index",
+                &idx_arg,
+                now_ms,
+                false,
+            );
+            let confirm_ms = self.next_clock_ms();
+            let _ = self.dispatch_command_internal(
+                "mode_vim.spell_suggest.confirm",
+                &[],
+                confirm_ms,
+                false,
+            );
         } else if overlay.id.starts_with("lsp.") || overlay.id.starts_with("lsp_client.") {
             let _ = self.dispatch_command_internal(
                 "lsp.completion_select",
@@ -1438,6 +1471,21 @@ impl EditorEngine {
         if overlay.id == SETTINGS_OVERLAY_ID {
             return self
                 .dispatch_command_internal("settings.scroll", &delta_arg, now_ms, false)
+                .unwrap_or(false);
+        }
+        if overlay.id == QF_OVERLAY_ID {
+            return self
+                .dispatch_command_internal("mode_vim.quickfix.scroll", &delta_arg, now_ms, false)
+                .unwrap_or(false);
+        }
+        if overlay.id == SPELL_OVERLAY_ID {
+            return self
+                .dispatch_command_internal(
+                    "mode_vim.spell_suggest.scroll",
+                    &delta_arg,
+                    now_ms,
+                    false,
+                )
                 .unwrap_or(false);
         }
         if overlay.id.starts_with("lsp.") || overlay.id.starts_with("lsp_client.") {
@@ -1496,6 +1544,7 @@ impl EditorEngine {
             .keymap_resolver()
             .pending_operator()
             .map(|p| p.operator.as_str());
+        let display = self.host.display_options();
         let ctx = FrameContext {
             active_mode: self.host.active_mode(),
             pending_operator: pending_op,
@@ -1503,6 +1552,11 @@ impl EditorEngine {
             active_overlay: self.host.active_overlay(),
             read_only: self.read_only,
             workspace_root: self.workspace_root.as_deref(),
+            options: RenderOptions {
+                number: display.number,
+                relativenumber: display.relativenumber,
+                cursorline: display.cursorline,
+            },
         };
         self.frame.rebuild_with_context(
             self.host.workspace(),
@@ -1816,6 +1870,15 @@ impl EditorEngine {
                             && is_ex_command_mutating(&overlay.input)
                     })
                 }
+                EditIntent::KeyChord(chord)
+                    if matches!(self.host.focus_target(), FocusTarget::Overlay(id) if id == SPELL_OVERLAY_ID) =>
+                {
+                    chord.key == KeyCode::Enter
+                        || (matches!(chord.key, KeyCode::Char('1'..='9'))
+                            && !chord.modifiers.ctrl
+                            && !chord.modifiers.alt
+                            && !chord.modifiers.meta)
+                }
                 _ => false,
             };
         }
@@ -2033,12 +2096,15 @@ impl EditorEngine {
     }
 
     fn sync_all_viewport_dimensions(&mut self) {
-        sync_workspace_viewports(
+        let display = self.host.display_options();
+        let show_gutter = display.number || display.relativenumber;
+        sync_workspace_viewports_with_gutter(
             self.host.workspace_mut(),
             &self.atlas,
             self.width_px,
             self.height_px,
             self.touch_viewport_rows,
+            show_gutter,
         );
     }
 
@@ -2092,13 +2158,24 @@ fn is_command_mutating(name: &str, args: &[String]) -> bool {
             | "lsp.completion_accept"
             | "lsp.confirm"
             | "settings.save"
+            | "mode_vim.spell_suggest.confirm"
     )
 }
 
 fn is_ex_command_mutating(raw: &str) -> bool {
     matches!(
         ExCommand::parse(raw),
-        ExCommand::Write | ExCommand::WriteQuit
+        ExCommand::Write
+            | ExCommand::WriteQuit
+            | ExCommand::Substitute { .. }
+            | ExCommand::RepeatSubstitute { .. }
+            | ExCommand::Global { .. }
+            | ExCommand::Normal { .. }
+            | ExCommand::Exec { .. }
+            | ExCommand::DeleteLines { .. }
+            | ExCommand::DiffGet
+            | ExCommand::DiffPut
+            | ExCommand::Fold { .. }
     )
 }
 

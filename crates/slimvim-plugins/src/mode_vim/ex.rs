@@ -29,7 +29,7 @@ impl Default for VimOptions {
     fn default() -> Self {
         let indent = IndentConfig::default();
         Self {
-            number: false,
+            number: true,
             relativenumber: false,
             wrap: false,
             ignorecase: false,
@@ -40,7 +40,7 @@ impl Default for VimOptions {
             hlsearch: true,
             incsearch: false,
             scrolloff: 0,
-            cursorline: false,
+            cursorline: true,
             spell: false,
         }
     }
