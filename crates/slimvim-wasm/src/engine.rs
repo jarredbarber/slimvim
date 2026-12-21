@@ -122,6 +122,7 @@ pub struct EditorEngine {
     next_wal_seq: u64,
     pending_wal_ops: VecDeque<PendingWalOp>,
     last_wal_frame: Vec<u8>,
+    pending_clipboard_write: Option<String>,
     pointer_drag_view: Option<ViewId>,
     pointer_anchor_byte: Option<usize>,
     syntax_step_limit: Option<usize>,
@@ -161,6 +162,7 @@ impl EditorEngine {
             next_wal_seq: 1,
             pending_wal_ops: VecDeque::new(),
             last_wal_frame: Vec::new(),
+            pending_clipboard_write: None,
             pointer_drag_view: None,
             pointer_anchor_byte: None,
             syntax_step_limit: None,
@@ -467,6 +469,7 @@ impl EditorEngine {
         let prev_status = self.host.status_message().map(str::to_owned);
 
         let report = self.host.handle_system_response(envelope, now_ms)?;
+        self.drain_host_clipboard_outbox();
         self.drain_conflict_wal_clears();
         self.record_wal_for_report(&pre_states, &report)?;
 
@@ -495,6 +498,16 @@ impl EditorEngine {
     pub fn take_outbound_requests_json(&mut self) -> Result<String, EngineError> {
         let reqs = self.host.drain_system_requests();
         Ok(serde_json::to_string(&reqs)?)
+    }
+
+    pub fn take_pending_clipboard_write(&mut self) -> Option<String> {
+        self.pending_clipboard_write.take()
+    }
+
+    fn drain_host_clipboard_outbox(&mut self) {
+        if let Some(last) = self.host.take_clipboard_outbox().into_iter().last() {
+            self.pending_clipboard_write = Some(last);
+        }
     }
 
     pub fn dispatch_conflict_command(
@@ -727,6 +740,7 @@ impl EditorEngine {
         report: &DispatchReport,
         scroll_to_cursor: bool,
     ) -> Result<bool, EngineError> {
+        self.drain_host_clipboard_outbox();
         self.sync_all_viewport_dimensions();
         if !report.transactions.is_empty() || !report.wal_txs.is_empty() {
             if scroll_to_cursor && let Some(view_id) = self.host.workspace().active_view_id() {
@@ -1383,6 +1397,7 @@ impl EditorEngine {
         if text.is_empty() {
             return Ok(false);
         }
+        self.host.set_clipboard_text(text);
         self.apply_edit_intent_at(
             EditIntent::Text(TextIntent::Insert {
                 text: text.to_owned(),

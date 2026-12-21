@@ -1081,3 +1081,43 @@ fn macos_styled_fonts_relative_window_title_and_translucent_float_blur() -> Test
     );
     Ok(())
 }
+
+#[test]
+fn macos_session_syncs_plus_and_star_registers_with_clipboard_adapter() -> TestResult {
+    let fonts = load_fonts(None, None)?;
+    let mut session = EditorSession::new_in_memory(
+        &fonts.primary,
+        fonts.fallback.as_deref(),
+        14.0,
+        1.25,
+        1.0,
+        ClipboardAdapter::new(Box::new(MemoryClipboard::default())),
+    )?;
+    session.open_document(Uri::parse("mem://macos-clip")?, "first line\nsecond", None, None)?;
+
+    // `"+yy` yanks line into native ClipboardAdapter
+    for (idx, ch) in ['"', '+', 'y', 'y'].into_iter().enumerate() {
+        session.dispatch_intent(
+            EditIntent::KeyChord(KeyChord {
+                key: KeyCode::Char(ch),
+                modifiers: KeyModifiers::default(),
+            }),
+            (idx as u64) + 10,
+        )?;
+    }
+    assert_eq!(session.clipboard_mut().get_text()?, "first line\n");
+
+    // External native clipboard update is read by `"*p`
+    session.clipboard_mut().set_text("OS_CLIP")?;
+    for (idx, ch) in ['j', '"', '*', 'p'].into_iter().enumerate() {
+        session.dispatch_intent(
+            EditIntent::KeyChord(KeyChord {
+                key: KeyCode::Char(ch),
+                modifiers: KeyModifiers::default(),
+            }),
+            (idx as u64) + 30,
+        )?;
+    }
+    assert_eq!(active_buffer_text(&session), "first line\nsOS_CLIPecond");
+    Ok(())
+}

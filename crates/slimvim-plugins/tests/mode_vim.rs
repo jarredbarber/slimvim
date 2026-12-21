@@ -2646,7 +2646,166 @@ fn visual_block_selection_utf8_ragged_and_corner_switching() {
     type_str(&mut host, "Ge^0wbe", 180);
     assert_eq!(host.active_mode(), "visual_block");
     feed_keys(&mut host, &[chord_key(KeyCode::Escape)], 190);
+}
+
+#[test]
+fn clipboard_registers_plus_and_star_sync_with_clipboard_plugin_and_host_outbox() {
+    let uri = Uri::mem("test/clip.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut ws = Workspace::new();
+    ws.open_buffer(uri, "alpha one\nbeta\ngamma", None, None)
+        .unwrap_or_else(|e| panic!("open: {e}"));
+    let mut host = HostBootstrap::new(ws);
+    host.register_plugin(Box::new(ModeVimPlugin::new()), 0)
+        .unwrap_or_else(|e| panic!("register mode_vim: {e}"));
+    host.register_plugin(Box::new(slimvim_plugins::ClipboardPlugin::new()), 0)
+        .unwrap_or_else(|e| panic!("register clipboard: {e}"));
+
+    // `"+yy` yanks line 0 linewise into `"+`, emits clipboard outbox, and updates shared clipboard
+    type_str(&mut host, "\"+yy", 10);
+    assert_eq!(host.take_clipboard_outbox(), vec!["alpha one\n".to_owned()]);
+    assert_eq!(host.clipboard_text(), "alpha one\n");
+
+    // Moving to line 2 and `"+p` preserves linewise shape from `"+yy`
+    type_str(&mut host, "2j\"+p", 30);
+    assert_eq!(active_text(&host), "alpha one\nbeta\ngamma\nalpha one");
+
+    // `"*dw` deletes charwise into `"*` and updates clipboard outbox
+    type_str(&mut host, "gg\"*dw", 50);
+    assert_eq!(active_text(&host), "one\nbeta\ngamma\nalpha one");
+    assert_eq!(host.take_clipboard_outbox(), vec!["alpha ".to_owned()]);
+
+    // External host clipboard update via `clipboard.set` is readable by `"+p` and `"*p`
+    host.dispatch_command("clipboard.set", &["CLIP".to_owned()], 70)
+        .unwrap_or_else(|e| panic!("clipboard.set: {e}"));
+    assert!(
+        host.take_clipboard_outbox().is_empty(),
+        "clipboard.set from host must not echo back into clipboard_outbox"
+    );
+    type_str(&mut host, "gg\"+p", 80);
+    assert_eq!(active_text(&host), "oCLIPne\nbeta\ngamma\nalpha one");
+
+    // `clipboard.copy` in ClipboardPlugin emits outbox and is readable via `"*p`
+    host.dispatch_intent(
+        EditIntent::Text(TextIntent::SetSelections {
+            selections: vec![Selection::new(0, 5)],
+            primary_index: 0,
+        }),
+        90,
+    )
+    .unwrap_or_else(|e| panic!("set sel: {e}"));
+    host.dispatch_command("clipboard.copy", &[], 100)
+        .unwrap_or_else(|e| panic!("clipboard.copy: {e}"));
+    assert_eq!(host.take_clipboard_outbox(), vec!["oCLIP".to_owned()]);
+    type_str(&mut host, "G0\"*P", 110);
+    assert_eq!(active_text(&host), "oCLIPne\nbeta\ngamma\noCLIPalpha one");
+}
+
+#[test]
+fn black_hole_numbered_delete_stack_and_readonly_registers() {
+    let uri = Uri::file("/workspace/src/demo.rs").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\nL11");
+
+    // Seed `"0` with a yank and `"_` black-hole delete must NOT clobber `""`, `"0`, or `"1`
+    type_str(&mut host, "yw", 10); // "0 = "L1", "" = "L1"
+    type_str(&mut host, "\"_dd", 20);
+    assert_eq!(active_text(&host), "L2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\nL11");
+    type_str(&mut host, "p", 30); // unnamed `""` still holds "L1" from yw
+    assert_eq!(active_text(&host), "LL12\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\nL11");
+
+    // Undo the put and test `"1.."9` shift stack on 10 linewise deletes
+    type_str(&mut host, "u", 40);
+    for step in 0..10 {
+        type_str(&mut host, "dd", 50 + (step as u64) * 10);
+    }
+    // Deleted in order: L2..L11 -> "1 = L11, "2 = L10, ..., "9 = L3 (L2 fell off)
+    assert_eq!(active_text(&host), "");
+    type_str(&mut host, "\"1p\"9p", 200);
+    assert_eq!(active_text(&host), "L11\nL3");
+
+    // Single-line charwise delete (`dw`, `x`) must NOT shift `"1.."9`
+    type_str(&mut host, "gg0iword \x1b", 220);
+    type_str(&mut host, "0dw", 240);
+    type_str(&mut host, "G\"1p", 260);
+    assert_eq!(active_text(&host), "L11\nL3\nL11");
+
+    // Multi-line charwise visual delete (`vjd`) DOES shift `"1.."9`
+    type_str(&mut host, "ggvjd", 280);
+    assert_eq!(active_text(&host), "3\nL11");
+    type_str(&mut host, "G0\"1P", 300);
+    assert_eq!(active_text(&host), "3\nL11\nLL11");
+
+    // Read-only registers: `".` (last insert), `"%` (active path), `":` (last Ex cmd), `"/` (last search)
+    type_str(&mut host, "gg0iABC\x1b", 320);
+    type_str(&mut host, "G$\".p", 340);
+    assert!(active_text(&host).ends_with("ABC"));
+
+    type_str(&mut host, ":set wrap\n", 360);
+    type_str(&mut host, "G$\":p", 380);
+    assert!(active_text(&host).ends_with("set wrap"));
+
+    type_str(&mut host, "/L11\n", 400);
+    type_str(&mut host, "G$\"/p", 420);
+    assert!(active_text(&host).ends_with("L11"));
+
+    type_str(&mut host, "G$\"%p", 440);
+    assert!(active_text(&host).ends_with("/workspace/src/demo.rs"));
+
+    // Writing to read-only registers must not clobber `""` or `".`
+    type_str(&mut host, "gg\"ayw\".dd", 460);
+    type_str(&mut host, "G$\".p", 480);
+    assert!(active_text(&host).ends_with("ABC"));
+}
+
+#[test]
+fn expression_register_normal_visual_and_insert_ctrl_r_equals() {
+    let uri = Uri::mem("test/expr.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "alpha\nbeta\ngamma");
+
+    // Yank "beta" into `"a`, then Normal `"=` arithmetic + register lookup + concat
+    type_str(&mut host, "j\"ayw", 10);
+    type_str(&mut host, "gg\"=(2 + 3) * 4 . '-' . @a\n", 30);
     assert_eq!(host.active_mode(), "normal");
+    type_str(&mut host, "p", 50);
+    assert_eq!(active_text(&host), "a20-betalpha\nbeta\ngamma");
+
+    // Normal `"=` with count + `line('.')` and `col('.')`
+    type_str(&mut host, "j0ll", 70); // line 2 (1-based), col 3 (1-based, on 't' of beta)
+    type_str(&mut host, "2\"=line('.') . ':' . col('.')\np", 90);
+    assert_eq!(active_text(&host), "a20-betalpha\nbet2:32:3a\ngamma");
+
+    // Visual `"=` replaces selected text on `p`
+    type_str(&mut host, "G0viw\"=7 % 4\np", 110);
+    assert_eq!(host.active_mode(), "normal");
+    assert_eq!(active_text(&host), "a20-betalpha\nbet2:32:3a\n3");
+
+    // Insert `<C-r>=` evaluates and inserts directly while staying in Insert mode, and `<C-r>a` inserts `"a`
+    type_str(&mut host, "G$a ", 130);
+    assert_eq!(host.active_mode(), "insert");
+    feed_keys(&mut host, &[chord_ctrl('r'), chord_char('=')], 150);
+    assert_eq!(host.active_mode(), "command");
+    assert_eq!(
+        host.active_overlay().map(|o| o.prompt.as_str()),
+        Some("=")
+    );
+    type_str(&mut host, "10 / 2 + 1\n", 170);
+    assert_eq!(host.active_mode(), "insert");
+    feed_keys(&mut host, &[chord_ctrl('r'), chord_char('a')], 190);
+    type_str(&mut host, "\x1b", 210);
+    assert_eq!(host.active_mode(), "normal");
+    assert_eq!(active_text(&host), "a20-betalpha\nbet2:32:3a\n3 6beta");
+
+    // Invalid expression (e.g. division by zero) reports error cleanly without panicking
+    type_str(&mut host, "\"=1/0\n", 230);
+    assert!(host.status_message().is_some());
+    assert_eq!(host.active_mode(), "normal");
+
+    // VisualLine `V` `p` on last line without trailing newline must not eat preceding newline
+    let uri2 = Uri::mem("test/vline_last.txt").unwrap_or_else(|e| panic!("uri2: {e}"));
+    let mut host2 = setup_host_with_text(uri2, "alpha\nbeta");
+    type_str(&mut host2, "yyGVp", 10);
+    assert_eq!(active_text(&host2), "alpha\nalpha");
+    type_str(&mut host2, "GV\"=\"GAMMA\"\np", 30);
+    assert_eq!(active_text(&host2), "alpha\nGAMMA");
 }
 
 #[test]
@@ -3675,4 +3834,97 @@ fn fold_commands_and_visual_projection() {
     );
     type_str(&mut lt_host, "zM", 10);
     assert_eq!(folds_for_active(&lt_host), vec![(0, 3)]);
+}
+
+#[test]
+fn macros_record_append_count_replay_dot_dot_and_recursion_guard() {
+    let uri = Uri::mem("test/macro.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "one\ntwo\nthree\nfour");
+
+    // `qa` starts recording and sets `recording @a` status
+    type_str(&mut host, "qa", 10);
+    assert_eq!(host.status_message(), Some("recording @a"));
+
+    // Record: insert `// ` at start of line, exit insert, move down
+    type_str(&mut host, "I// \x1bj", 30);
+    assert_eq!(host.status_message(), Some("recording @a"));
+
+    // `q` stops recording and clears status
+    type_str(&mut host, "q", 60);
+    assert_eq!(host.status_message(), None);
+    assert_eq!(active_text(&host), "// one\ntwo\nthree\nfour");
+
+    // `[count]@a` replays macro `a` twice
+    type_str(&mut host, "2@a", 80);
+    assert_eq!(active_text(&host), "// one\n// two\n// three\nfour");
+
+    // `@@` replays last macro (`@a`) on line 4
+    type_str(&mut host, "@@", 100);
+    assert_eq!(active_text(&host), "// one\n// two\n// three\n// four");
+
+    // Uppercase `qA` appends to existing macro `a` (`A!` at end of line)
+    type_str(&mut host, "ggqAA!\x1bq", 120);
+    type_str(&mut host, "j@a", 150);
+    assert_eq!(active_text(&host), "// one!\n// // two\n// three!\n// four");
+
+    // Recursive macro `qb@bq` must terminate cleanly via recursion depth guard
+    let uri2 = Uri::mem("test/rec.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host2 = setup_host_with_text(uri2, "abc");
+    type_str(&mut host2, "qbl@bq", 10);
+    type_str(&mut host2, "0@b", 30);
+    assert!(
+        host2.status_message().is_some(),
+        "recursive macro must report recursion limit status"
+    );
+
+    // After hitting recursion limit, recording and replaying a new macro still works
+    type_str(&mut host2, "qcA!\x1bq@c", 50);
+    assert_eq!(active_text(&host2), "abc!!");
+
+    // Even if a replayed intent fails with HostError::EffectRecursionLimit, replay_depth unwinds cleanly
+    struct ErrorReplayPlugin;
+    impl Plugin for ErrorReplayPlugin {
+        fn id(&self) -> &'static str {
+            "error_replay"
+        }
+        fn handle_command(
+            &mut self,
+            name: &str,
+            _args: &[String],
+            ctx: &mut PluginContext<'_>,
+        ) -> PluginDispatch {
+            if name == "test.loop_error" {
+                ctx.queue_replay_intents(vec![EditIntent::Command {
+                    name: "test.loop_error".to_owned(),
+                    args: Vec::new(),
+                }]);
+                return PluginDispatch::Handled;
+            }
+            PluginDispatch::Pass
+        }
+    }
+    let uri3 = Uri::mem("test/rec_err.txt").unwrap_or_else(|e| panic!("uri3: {e}"));
+    let mut host3 = setup_host_with_text(uri3, "xyz");
+    host3
+        .register_plugin(Box::new(ErrorReplayPlugin), 0)
+        .unwrap_or_else(|e| panic!("register error_replay: {e}"));
+    type_str(&mut host3, "qa", 10);
+    feed_keys(&mut host3, &[chord_key(KeyCode::F(2))], 20);
+    type_str(&mut host3, "q", 30);
+    let mut cfg = ConfigFile::default();
+    cfg.keymaps.push(KeymapBinding {
+        mode: "normal".to_owned(),
+        sequence: "<F2>".to_owned(),
+        command: "test.loop_error".to_owned(),
+        args: Vec::new(),
+    });
+    host3
+        .apply_config(cfg, 35)
+        .unwrap_or_else(|e| panic!("apply_config: {e}"));
+    feed_keys(&mut host3, &[chord_char('@')], 40);
+    let err = host3.dispatch_intent(EditIntent::KeyChord(chord_char('a')), 50);
+    assert!(err.is_err(), "expected EffectRecursionLimit error from replayed intent");
+    // Macro recording & replay must still work (replay_depth did not leak)
+    type_str(&mut host3, "qbA!\x1bq@b", 60);
+    assert_eq!(active_text(&host3), "xyz!!");
 }

@@ -182,6 +182,8 @@ struct HostState {
     overlay_owner: Option<String>,
     overlay_keymaps: Vec<OverlayKeymapRecord>,
     status_message: Option<String>,
+    clipboard_text: String,
+    clipboard_outbox: Vec<String>,
     next_request_id: u64,
     outbound_requests: Vec<SystemRequestEnvelope>,
 }
@@ -210,6 +212,8 @@ impl HostBootstrap {
                 overlay_owner: None,
                 overlay_keymaps: Vec::new(),
                 status_message: None,
+                clipboard_text: String::new(),
+                clipboard_outbox: Vec::new(),
                 next_request_id: 1,
                 outbound_requests: Vec::new(),
             },
@@ -383,6 +387,51 @@ impl HostBootstrap {
     #[must_use]
     pub fn status_message(&self) -> Option<&str> {
         self.state.status_message.as_deref()
+    }
+
+    #[must_use]
+    pub fn clipboard_text(&self) -> &str {
+        &self.state.clipboard_text
+    }
+
+    pub fn take_clipboard_outbox(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.state.clipboard_outbox)
+    }
+
+    pub fn set_clipboard_text(&mut self, text: impl Into<String>) {
+        let next = text.into();
+        self.state.clipboard_text = next.clone();
+        self.sync_clipboard_plugin_silent(&next);
+    }
+
+    fn sync_clipboard_plugin_silent(&mut self, text: &str) {
+        let Some(idx) = self
+            .plugins
+            .iter()
+            .position(|slot| slot.enabled && slot.plugin.id() == "clipboard")
+        else {
+            return;
+        };
+        let Some(slot) = self.plugins.get_mut(idx) else {
+            return;
+        };
+        let plugin_id = slot.plugin.id();
+        let settings = self.state.config.plugin_settings.get(plugin_id);
+        let mut ctx = PluginContext::new(
+            plugin_id,
+            &self.state.workspace,
+            &self.state.active_mode,
+            &self.state.clipboard_text,
+            &self.state.theme,
+            self.state.focus_router.current(),
+            self.state.keymap_resolver.pending_operator(),
+            self.state.active_overlay.as_ref(),
+            settings,
+            &mut self.state.next_request_id,
+        );
+        let _ = slot
+            .plugin
+            .handle_command("clipboard.set", &[text.to_owned()], &mut ctx);
     }
 
     #[must_use]
@@ -812,6 +861,9 @@ impl HostBootstrap {
                 depth,
             )?;
             if result != PluginDispatch::Pass {
+                if name == "clipboard.set" {
+                    self.state.clipboard_text = args.first().cloned().unwrap_or_default();
+                }
                 return Ok(result);
             }
         }
@@ -895,6 +947,7 @@ impl HostBootstrap {
                 plugin_id,
                 &self.state.workspace,
                 &self.state.active_mode,
+                &self.state.clipboard_text,
                 &self.state.theme,
                 self.state.focus_router.current(),
                 self.state.keymap_resolver.pending_operator(),
@@ -1112,6 +1165,13 @@ impl HostBootstrap {
                 ViewAction::ClearFolds { target_view } => {
                     self.resolve_view_mut(target_view)?.clear_folds();
                 }
+                ViewAction::SetClipboard(text) => {
+                    self.state.clipboard_text = text.clone();
+                    self.state.clipboard_outbox.push(text.clone());
+                    if source_plugin_id != "clipboard" {
+                        self.sync_clipboard_plugin_silent(&text);
+                    }
+                }
             }
         }
         if had_view_actions {
@@ -1185,6 +1245,25 @@ impl HostBootstrap {
         let new_focus = self.state.focus_router.current().clone();
         if new_focus != prev_focus {
             self.notify_focus_change(&prev_focus, &new_focus, now_ms, report, next_depth)?;
+        }
+
+        let mut pending_replay = effects.replay_intents.into_iter();
+        let mut replay_err: Option<HostError> = None;
+        for intent in &mut pending_replay {
+            if let Err(err) = self.dispatch_intent_into(intent, now_ms, report, next_depth) {
+                replay_err = Some(err);
+                break;
+            }
+        }
+        if let Some(err) = replay_err {
+            for remaining in pending_replay {
+                if let EditIntent::Command { name, args } = remaining
+                    && name == "mode_vim.macro_exit"
+                {
+                    let _ = self.dispatch_command_into(&name, &args, now_ms, report, 0);
+                }
+            }
+            return Err(err);
         }
 
         Ok(())

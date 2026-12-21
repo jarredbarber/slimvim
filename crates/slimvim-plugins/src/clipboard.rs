@@ -1,4 +1,4 @@
-use crate::context::PluginContext;
+use crate::context::{PluginContext, ViewAction};
 use crate::plugin::{Plugin, PluginDispatch};
 use slimvim_core::{
     EditOrigin, Selection, SelectionSet, TextChange, Transaction, apply_signed_shift,
@@ -84,6 +84,7 @@ impl ClipboardPlugin {
             .set_selections(SelectionSet::from_vec(next_sels, sels.primary_index()))
             .build();
         ctx.queue_transaction(tx);
+        ctx.queue_view_action(ViewAction::SetClipboard(self.text.clone()));
     }
 
     fn paste_into_active_selections(&mut self, args: &[String], ctx: &mut PluginContext<'_>) {
@@ -178,6 +179,7 @@ impl Plugin for ClipboardPlugin {
         match name {
             "clipboard.copy" => {
                 if self.copy_active_selections(ctx) {
+                    ctx.queue_view_action(ViewAction::SetClipboard(self.text.clone()));
                     ctx.set_status_message(Some(format!("copied {} bytes", self.text.len())));
                 }
                 PluginDispatch::Handled

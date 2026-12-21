@@ -3,6 +3,8 @@ pub mod diff;
 pub mod edit;
 pub mod ex;
 pub mod ex_exec;
+pub mod expr;
+pub mod macro_rec;
 pub mod motion;
 pub mod nav;
 pub mod quickfix;
@@ -20,6 +22,7 @@ use block::{
     start_block_insert, swap_block_corners, top_left_cursor,
 };
 pub use ex::{ExCommand, VimOptions};
+pub use macro_rec::MacroRecorder;
 pub use motion::Motion;
 pub use nav::{ChangeStepOutcome, GlobalMark, JumpEntry, MarkTarget, NavState};
 pub use register::{RegisterEntry, RegisterKind, RegisterStore};
@@ -44,6 +47,7 @@ use ex_exec::{
     build_atomic_edit_tx, collect_yank_lines, compute_delete_lines, compute_substitute,
     execute_normal_on_lines, line_jump_cursor, matching_lines_in_range, post_commit_line_cursor,
 };
+use expr::{ExprContext, eval_expression};
 use motion::{
     byte_at_line_char_col, char_col_on_line, char_len_at_byte, clamp_insert_cursor,
     clamp_normal_cursor, ensure_cursor_visible, first_non_blank_byte, line_bounds, linewise_span,
@@ -69,6 +73,7 @@ use text_object::{resolve_paragraph_lines, resolve_text_object};
 const CMDLINE_OVERLAY_ID: &str = "mode_vim.cmdline";
 const SEARCH_DECORATION_NS: &str = "mode_vim.search";
 const MAX_SEARCH_HIGHLIGHTS: usize = 2000;
+const MACRO_EXIT_CMD: &str = "mode_vim.macro_exit";
 
 /// Active modal state of `ModeVimPlugin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -188,6 +193,17 @@ enum PendingPrefix {
     BlockReplace,
     MarkSet,
     MarkJump { linewise: bool },
+    MacroRecord,
+    MacroPlay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmdlineKind {
+    Ex,
+    Expression {
+        return_mode: VimMode,
+        insert_directly: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +300,8 @@ impl PendingState {
             (None, Some(PendingPrefix::MarkJump { linewise })) => {
                 if linewise { "'" } else { "`" }.to_owned()
             }
+            (None, Some(PendingPrefix::MacroRecord)) => "q".to_owned(),
+            (None, Some(PendingPrefix::MacroPlay)) => "@".to_owned(),
             (None, None) => "count".to_owned(),
         };
         let count_u32 = self
@@ -388,7 +406,12 @@ pub struct ModeVimPlugin {
     pub(crate) options: VimOptions,
     repeat: RepeatState,
     nav: NavState,
+    macros: MacroRecorder,
     cmdline_input: String,
+    cmdline_kind: CmdlineKind,
+    last_expr: Option<String>,
+    insert_pending_register: bool,
+    current_insert_text: String,
     search_direction: SearchDirection,
     pre_search_mode: VimMode,
     last_search: Option<SearchQuery>,
@@ -424,7 +447,12 @@ impl ModeVimPlugin {
             options: VimOptions::default(),
             repeat: RepeatState::default(),
             nav: NavState::new(),
+            macros: MacroRecorder::new(),
             cmdline_input: String::new(),
+            cmdline_kind: CmdlineKind::Ex,
+            last_expr: None,
+            insert_pending_register: false,
+            current_insert_text: String::new(),
             search_direction: SearchDirection::Forward,
             pre_search_mode: VimMode::Normal,
             last_search: None,
@@ -514,7 +542,12 @@ impl ModeVimPlugin {
         ctx: &mut PluginContext<'_>,
     ) -> PluginDispatch {
         match intent {
-            EditIntent::KeyChord(chord) => self.handle_cmdline_chord(chord, ctx),
+            EditIntent::KeyChord(chord) => {
+                if !self.macros.is_replaying() {
+                    self.macros.record_chord(chord.clone());
+                }
+                self.handle_cmdline_chord(chord, ctx)
+            }
             EditIntent::Text(TextIntent::Insert { text })
             | EditIntent::Text(TextIntent::CompositionCommit { text, .. }) => {
                 self.cmdline_input.push_str(text);
@@ -538,7 +571,12 @@ impl ModeVimPlugin {
 
     fn refresh_cmdline_overlay(&mut self, ctx: &mut PluginContext<'_>) {
         match self.mode {
-            VimMode::Command => self.open_cmdline_overlay(":", "Command", ctx),
+            VimMode::Command => match self.cmdline_kind {
+                CmdlineKind::Ex => self.open_cmdline_overlay(":", "Command", ctx),
+                CmdlineKind::Expression { .. } => {
+                    self.open_cmdline_overlay("=", "Expression", ctx);
+                }
+            },
             VimMode::Search => {
                 self.open_cmdline_overlay(self.search_direction.prompt(), "Search", ctx);
                 if self.options.incsearch {
@@ -574,11 +612,20 @@ impl ModeVimPlugin {
         let was_search = self.mode == VimMode::Search;
         self.cmdline_input.clear();
         ctx.clear_overlay();
-        let target = if was_search {
-            self.pre_search_mode
-        } else {
-            VimMode::Normal
+        let target = match self.mode {
+            VimMode::Search => self.pre_search_mode,
+            VimMode::Command => match self.cmdline_kind {
+                CmdlineKind::Ex => VimMode::Normal,
+                CmdlineKind::Expression { return_mode, .. } => {
+                    if return_mode != VimMode::Insert {
+                        self.clear_pending(ctx);
+                    }
+                    return_mode
+                }
+            },
+            _ => VimMode::Normal,
         };
+        self.cmdline_kind = CmdlineKind::Ex;
         self.transition_mode(target, ctx);
         if was_search && !self.hlsearch_active {
             self.clear_search_highlights(ctx);
@@ -607,9 +654,25 @@ impl ModeVimPlugin {
                 let submitted = std::mem::take(&mut self.cmdline_input);
                 ctx.clear_overlay();
                 if self.mode == VimMode::Command {
-                    self.transition_mode(VimMode::Normal, ctx);
-                    let parsed = ExCommand::parse(&submitted);
-                    self.execute_ex_command(&parsed, ctx);
+                    match self.cmdline_kind {
+                        CmdlineKind::Ex => {
+                            self.cmdline_kind = CmdlineKind::Ex;
+                            self.transition_mode(VimMode::Normal, ctx);
+                            if !submitted.is_empty() {
+                                self.registers.set_last_command(submitted.clone());
+                            }
+                            let parsed = ExCommand::parse(&submitted);
+                            self.execute_ex_command(&parsed, ctx);
+                        }
+                        CmdlineKind::Expression {
+                            return_mode,
+                            insert_directly,
+                        } => {
+                            self.cmdline_kind = CmdlineKind::Ex;
+                            self.transition_mode(return_mode, ctx);
+                            self.submit_expression(&submitted, return_mode, insert_directly, ctx);
+                        }
+                    }
                 } else {
                     let target_mode = self.pre_search_mode;
                     self.transition_mode(target_mode, ctx);
@@ -630,12 +693,93 @@ impl ModeVimPlugin {
 
     fn submit_search(&mut self, pattern: &str, ctx: &mut PluginContext<'_>) {
         if !pattern.is_empty() {
+            self.registers.set_last_search(pattern.to_owned());
             self.last_search = Some(SearchQuery {
                 pattern: pattern.to_owned(),
                 direction: self.search_direction,
             });
         }
         self.run_search(self.search_direction, 1, ctx);
+    }
+
+    fn submit_expression(
+        &mut self,
+        raw_expr: &str,
+        return_mode: VimMode,
+        insert_directly: bool,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let expr_source = if raw_expr.trim().is_empty() {
+            match self.last_expr.as_deref() {
+                Some(prev) => prev.to_owned(),
+                None => {
+                    if return_mode != VimMode::Insert {
+                        self.clear_pending(ctx);
+                    }
+                    return;
+                }
+            }
+        } else {
+            raw_expr.to_owned()
+        };
+
+        let Some(snap) = ActiveSnapshot::capture(ctx) else {
+            return;
+        };
+        match self.eval_vim_expr(&expr_source, &snap, ctx) {
+            Ok(result) => {
+                self.last_expr = Some(expr_source);
+                self.registers.set_expression(result.clone());
+                if insert_directly {
+                    if !result.is_empty() {
+                        let pos = clamp_insert_cursor(&snap.rope, snap.selection.head);
+                        let next_pos = pos.saturating_add(result.len());
+                        self.current_insert_text.push_str(&result);
+                        self.queue_edit_tx(
+                            snap.buf_id,
+                            snap.view_id,
+                            pos,
+                            pos,
+                            result,
+                            Selection::cursor(next_pos),
+                            ensure_cursor_visible(&snap.rope, snap.viewport, pos),
+                            ctx,
+                        );
+                    }
+                } else {
+                    self.pending.register = Some('=');
+                    self.sync_pending_spec(ctx);
+                }
+            }
+            Err(err) => {
+                if return_mode != VimMode::Insert {
+                    self.clear_pending(ctx);
+                }
+                ctx.set_status_message(Some(format!("E15: {err}")));
+            }
+        }
+    }
+
+    fn eval_vim_expr(
+        &self,
+        raw: &str,
+        snap: &ActiveSnapshot,
+        ctx: &PluginContext<'_>,
+    ) -> Result<String, String> {
+        let cursor = clamp_byte_to_char_boundary(&snap.rope, snap.selection.head);
+        let line_0 = snap.rope.byte_to_line(cursor);
+        let (line_start, content_end, _) = line_bounds(&snap.rope, line_0);
+        let active_path = ctx.active_buffer().map(|b| b.uri().path());
+        let expr_ctx = ExprContext {
+            registers: &self.registers,
+            clipboard_text: ctx.clipboard_text(),
+            active_path,
+            cursor_line_1based: line_0.saturating_add(1),
+            cursor_col_1based: cursor.saturating_sub(line_start).saturating_add(1),
+            total_lines: snap.rope.len_lines().max(1),
+            line_len_plus_1: content_end.saturating_sub(line_start).saturating_add(1),
+        };
+        eval_expression(raw, &expr_ctx)
     }
 
     fn run_search(
@@ -1531,6 +1675,19 @@ impl ModeVimPlugin {
         });
     }
 
+    fn begin_insert_session(&mut self) {
+        self.current_insert_text.clear();
+        self.insert_pending_register = false;
+    }
+
+    fn finish_insert_session(&mut self) {
+        self.insert_pending_register = false;
+        if !self.current_insert_text.is_empty() {
+            let text = std::mem::take(&mut self.current_insert_text);
+            self.registers.set_last_insert(text);
+        }
+    }
+
     fn finish_insert_or_replace_on_escape(
         &mut self,
         snap: &ActiveSnapshot,
@@ -1543,6 +1700,7 @@ impl ModeVimPlugin {
             self.nav.reset_insert_change();
         }
         let session = self.repeat.take_session();
+        self.finish_insert_session();
         self.transition_mode(VimMode::Normal, ctx);
 
         if let Some(session) = session {
@@ -1648,16 +1806,70 @@ impl ModeVimPlugin {
 
         match intent {
             EditIntent::KeyChord(chord) => {
+                if !self.macros.is_replaying() {
+                    self.macros.record_chord(chord.clone());
+                }
+                if self.insert_pending_register {
+                    self.insert_pending_register = false;
+                    if is_escape_chord(chord) {
+                        return PluginDispatch::Handled;
+                    }
+                    if let KeyCode::Char(c) = chord.key
+                        && !chord.modifiers.ctrl
+                        && !chord.modifiers.alt
+                        && !chord.modifiers.meta
+                    {
+                        if c == '=' {
+                            self.cmdline_input.clear();
+                            self.cmdline_kind = CmdlineKind::Expression {
+                                return_mode: VimMode::Insert,
+                                insert_directly: true,
+                            };
+                            self.transition_mode(VimMode::Command, ctx);
+                            self.open_cmdline_overlay("=", "Expression", ctx);
+                            return PluginDispatch::Handled;
+                        }
+                        if RegisterStore::is_valid_register(c)
+                            && let Some(entry) = self.resolve_register(Some(c), ctx)
+                            && !entry.text.is_empty()
+                        {
+                            let pos = clamp_insert_cursor(rope, sel.head);
+                            let next_pos = pos.saturating_add(entry.text.len());
+                            self.current_insert_text.push_str(&entry.text);
+                            self.queue_edit_tx(
+                                snap.buf_id,
+                                snap.view_id,
+                                pos,
+                                pos,
+                                entry.text,
+                                Selection::cursor(next_pos),
+                                ensure_cursor_visible(rope, snap.viewport, pos),
+                                ctx,
+                            );
+                        }
+                    }
+                    return PluginDispatch::Handled;
+                }
                 if is_escape_chord(chord) {
                     if !is_replace
                         && let Some(session) = self.block_insert.take()
                     {
                         self.repeat.clear_session();
+                        self.finish_insert_session();
                         self.complete_block_insert(&session, &snap, ctx);
                         return PluginDispatch::Handled;
                     }
                     self.finish_insert_or_replace_on_escape(&snap, ctx);
                     return PluginDispatch::Handled;
+                }
+                if chord.modifiers.ctrl
+                    && !chord.modifiers.alt
+                    && !chord.modifiers.meta
+                    && !chord.modifiers.shift
+                    && matches!(chord.key, KeyCode::Char('r' | 'R'))
+                {
+                    self.insert_pending_register = true;
+                    return PluginDispatch::Pending;
                 }
                 if chord.modifiers.ctrl || chord.modifiers.alt || chord.modifiers.meta {
                     return PluginDispatch::Pass;
@@ -1682,6 +1894,7 @@ impl ModeVimPlugin {
                             let pos = clamp_insert_cursor(rope, sel.head);
                             let s = c.to_string();
                             let next_pos = pos.saturating_add(s.len());
+                            self.current_insert_text.push(c);
                             if let Some(session) = &mut self.repeat.active_session {
                                 session.push_insert_char(c);
                             }
@@ -1706,6 +1919,9 @@ impl ModeVimPlugin {
                             } else {
                                 session.push_insert_char('\n');
                             }
+                        }
+                        if !is_replace {
+                            self.current_insert_text.push('\n');
                         }
                         self.queue_edit_tx(
                             snap.buf_id,
@@ -1741,6 +1957,7 @@ impl ModeVimPlugin {
                             } else {
                                 "\t".to_owned()
                             };
+                            self.current_insert_text.push_str(&inserted);
                             if let Some(session) = &mut self.repeat.active_session {
                                 session.push_insert_str(&inserted);
                             }
@@ -1805,6 +2022,7 @@ impl ModeVimPlugin {
                                 }
                             }
                         } else if pos > 0 {
+                            self.current_insert_text.pop();
                             if let Some(session) = &mut self.repeat.active_session {
                                 session.pop_insert_char();
                             }
@@ -2000,9 +2218,11 @@ impl ModeVimPlugin {
                     }
                 } else if let TextIntent::Insert { text }
                 | TextIntent::CompositionCommit { text, .. } = text_intent
-                    && let Some(session) = &mut self.repeat.active_session
                 {
-                    session.push_insert_str(text);
+                    self.current_insert_text.push_str(text);
+                    if let Some(session) = &mut self.repeat.active_session {
+                        session.push_insert_str(text);
+                    }
                 }
                 self.handle_text_intent(&snap, text_intent, ctx)
             }
@@ -2035,6 +2255,26 @@ impl ModeVimPlugin {
         let Some(snap) = ActiveSnapshot::capture(ctx) else {
             return PluginDispatch::Pass;
         };
+
+        if self.mode == VimMode::Normal
+            && self.macros.is_recording()
+            && !self.macros.is_replaying()
+            && self.pending.prefix.is_none()
+            && self.pending.operator.is_none()
+            && self.pending.register.is_none()
+            && !chord.modifiers.ctrl
+            && !chord.modifiers.alt
+            && !chord.modifiers.meta
+            && chord.key == KeyCode::Char('q')
+        {
+            self.clear_pending(ctx);
+            self.macros.stop_recording();
+            ctx.set_status_message(None);
+            return PluginDispatch::Handled;
+        }
+        if !self.macros.is_replaying() {
+            self.macros.record_chord(chord.clone());
+        }
 
         if is_escape_chord(chord) {
             self.clear_pending(ctx);
@@ -2316,7 +2556,16 @@ impl ModeVimPlugin {
     ) -> PluginDispatch {
         match prefix {
             PendingPrefix::Register => {
-                if RegisterStore::is_valid_register(c) {
+                if c == '=' {
+                    self.cmdline_input.clear();
+                    self.cmdline_kind = CmdlineKind::Expression {
+                        return_mode: self.mode,
+                        insert_directly: false,
+                    };
+                    self.transition_mode(VimMode::Command, ctx);
+                    self.open_cmdline_overlay("=", "Expression", ctx);
+                    PluginDispatch::Handled
+                } else if RegisterStore::is_valid_register(c) {
                     self.pending.register = Some(c);
                     self.sync_pending_spec(ctx);
                     PluginDispatch::Pending
@@ -2324,6 +2573,30 @@ impl ModeVimPlugin {
                     self.clear_pending(ctx);
                     PluginDispatch::Handled
                 }
+            }
+            PendingPrefix::MacroRecord => {
+                self.clear_pending(ctx);
+                if let Some(reg) = self.macros.start_recording(c) {
+                    ctx.set_status_message(Some(format!("recording @{reg}")));
+                }
+                PluginDispatch::Handled
+            }
+            PendingPrefix::MacroPlay => {
+                let count = self.pending.effective_count();
+                self.clear_pending(ctx);
+                let target_reg = if c == '@' {
+                    let Some(last) = self.macros.last_played() else {
+                        ctx.set_status_message(Some("E748: No previously used register".to_owned()));
+                        return PluginDispatch::Handled;
+                    };
+                    last
+                } else if c.is_ascii_alphabetic() {
+                    c.to_ascii_lowercase()
+                } else {
+                    return PluginDispatch::Handled;
+                };
+                self.replay_macro(target_reg, count, ctx);
+                PluginDispatch::Handled
             }
             PendingPrefix::G => {
                 if matches!(c, 't' | 'T')
@@ -2710,6 +2983,17 @@ impl ModeVimPlugin {
             self.clear_pending(ctx);
             return PluginDispatch::Handled;
         }
+        if c == '@' {
+            self.pending.prefix = Some(PendingPrefix::MacroPlay);
+            self.sync_pending_spec(ctx);
+            return PluginDispatch::Pending;
+        }
+        if c == 'q' {
+            self.clear_pending(ctx);
+            self.pending.prefix = Some(PendingPrefix::MacroRecord);
+            self.sync_pending_spec(ctx);
+            return PluginDispatch::Pending;
+        }
 
         let count = self.pending.effective_count();
         let raw_count = self.pending.raw_count();
@@ -2718,6 +3002,7 @@ impl ModeVimPlugin {
 
         match c {
             'i' => {
+                self.begin_insert_session();
                 self.repeat
                     .begin_session(false, InsertEntryKind::Insert, count);
                 self.transition_mode(VimMode::Insert, ctx);
@@ -2726,6 +3011,7 @@ impl ModeVimPlugin {
             'I' => {
                 let line = rope.byte_to_line(head);
                 let target = first_non_blank_byte(rope, line, true);
+                self.begin_insert_session();
                 self.repeat
                     .begin_session(false, InsertEntryKind::InsertFirstNonBlank, count);
                 self.transition_mode(VimMode::Insert, ctx);
@@ -2740,6 +3026,7 @@ impl ModeVimPlugin {
                 } else {
                     head
                 };
+                self.begin_insert_session();
                 self.repeat
                     .begin_session(false, InsertEntryKind::Append, count);
                 self.transition_mode(VimMode::Insert, ctx);
@@ -2749,6 +3036,7 @@ impl ModeVimPlugin {
             'A' => {
                 let line = rope.byte_to_line(head);
                 let (_, content_end, _) = line_bounds(rope, line);
+                self.begin_insert_session();
                 self.repeat
                     .begin_session(false, InsertEntryKind::AppendEnd, count);
                 self.transition_mode(VimMode::Insert, ctx);
@@ -2765,6 +3053,7 @@ impl ModeVimPlugin {
                 let line = rope.byte_to_line(head);
                 let (_, content_end, _) = line_bounds(rope, line);
                 let target = content_end.saturating_add(1);
+                self.begin_insert_session();
                 self.repeat
                     .begin_session(false, InsertEntryKind::OpenBelow, count);
                 self.transition_mode(VimMode::Insert, ctx);
@@ -2783,6 +3072,7 @@ impl ModeVimPlugin {
             'O' => {
                 let line = rope.byte_to_line(head);
                 let (line_start, _, _) = line_bounds(rope, line);
+                self.begin_insert_session();
                 self.repeat
                     .begin_session(false, InsertEntryKind::OpenAbove, count);
                 self.transition_mode(VimMode::Insert, ctx);
@@ -2892,6 +3182,7 @@ impl ModeVimPlugin {
             }
             ':' => {
                 self.cmdline_input.clear();
+                self.cmdline_kind = CmdlineKind::Ex;
                 self.transition_mode(VimMode::Command, ctx);
                 self.open_cmdline_overlay(":", "Command", ctx);
                 PluginDispatch::Handled
@@ -3074,6 +3365,10 @@ impl ModeVimPlugin {
             }
             'J' => {
                 self.apply_visual_join(false, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'p' | 'P' => {
+                self.put_visual_register(reg, snap, ctx);
                 PluginDispatch::Handled
             }
             '/' | '?' => {
@@ -3431,14 +3726,14 @@ impl ModeVimPlugin {
 
         match op {
             Operator::Yank => {
-                self.registers.set_yank(reg, yanked, RegisterKind::Linewise);
+                self.record_yank_or_delete(true, reg, yanked, RegisterKind::Linewise, ctx);
                 let (first_start, _, _) = line_bounds(rope, start_line);
                 let cursor = clamp_normal_cursor(rope, first_start);
                 self.transition_mode(VimMode::Normal, ctx);
                 self.queue_cursor_tx(snap.buf_id, snap.view_id, Selection::cursor(cursor), None, ctx);
             }
             Operator::Delete => {
-                self.registers.set_delete(reg, yanked, RegisterKind::Linewise);
+                self.record_yank_or_delete(false, reg, yanked, RegisterKind::Linewise, ctx);
                 let remaining_lines = rope
                     .len_lines()
                     .saturating_sub(end_line.saturating_sub(start_line).saturating_add(1))
@@ -3476,8 +3771,8 @@ impl ModeVimPlugin {
                 if !change_yank.ends_with('\n') {
                     change_yank.push('\n');
                 }
-                self.registers
-                    .set_delete(reg, change_yank, RegisterKind::Linewise);
+                self.record_yank_or_delete(false, reg, change_yank, RegisterKind::Linewise, ctx);
+                self.begin_insert_session();
                 self.transition_mode(VimMode::Insert, ctx);
                 self.queue_edit_tx(
                     snap.buf_id,
@@ -3552,13 +3847,13 @@ impl ModeVimPlugin {
 
         match op {
             Operator::Yank => {
-                self.registers.set_yank(reg, text, RegisterKind::Charwise);
+                self.record_yank_or_delete(true, reg, text, RegisterKind::Charwise, ctx);
                 let cursor = clamp_normal_cursor(rope, s);
                 self.transition_mode(VimMode::Normal, ctx);
                 self.queue_cursor_tx(snap.buf_id, snap.view_id, Selection::cursor(cursor), None, ctx);
             }
             Operator::Delete => {
-                self.registers.set_delete(reg, text, RegisterKind::Charwise);
+                self.record_yank_or_delete(false, reg, text, RegisterKind::Charwise, ctx);
                 let cursor_after = clamp_post_delete_normal(rope, s, e);
                 self.transition_mode(VimMode::Normal, ctx);
                 self.queue_edit_tx(
@@ -3573,7 +3868,8 @@ impl ModeVimPlugin {
                 );
             }
             Operator::Change => {
-                self.registers.set_delete(reg, text, RegisterKind::Charwise);
+                self.record_yank_or_delete(false, reg, text, RegisterKind::Charwise, ctx);
+                self.begin_insert_session();
                 self.transition_mode(VimMode::Insert, ctx);
                 self.queue_edit_tx(
                     snap.buf_id,
@@ -3742,6 +4038,161 @@ impl ModeVimPlugin {
         }
     }
 
+    fn record_yank_or_delete(
+        &mut self,
+        is_yank: bool,
+        reg: Option<char>,
+        text: String,
+        kind: RegisterKind,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        if reg.is_some_and(RegisterStore::is_read_only_register) {
+            if let Some(r) = reg {
+                ctx.set_status_message(Some(format!("E354: Invalid register name: '{r}'")));
+            }
+            return;
+        }
+        if is_yank {
+            self.registers.set_yank(reg, text.clone(), kind);
+        } else {
+            self.registers.set_delete(reg, text.clone(), kind);
+        }
+        if let Some(r) = reg {
+            if r.is_ascii_alphabetic() {
+                self.macros.clear_slot(r);
+            } else if matches!(r, '+' | '*') {
+                ctx.queue_view_action(ViewAction::SetClipboard(text));
+            }
+        }
+    }
+
+    fn resolve_register(
+        &self,
+        reg: Option<char>,
+        ctx: &PluginContext<'_>,
+    ) -> Option<RegisterEntry> {
+        match reg {
+            Some('+' | '*') => {
+                let clip = ctx.clipboard_text();
+                if clip.is_empty() {
+                    return None;
+                }
+                if let Some(cached) = self.registers.get(Some('+'))
+                    && cached.text == clip
+                {
+                    return Some(cached.clone());
+                }
+                Some(RegisterEntry {
+                    text: clip.to_owned(),
+                    kind: RegisterKind::Charwise,
+                })
+            }
+            Some('%') => ctx
+                .active_buffer()
+                .map(|b| RegisterEntry {
+                    text: b.uri().path().to_owned(),
+                    kind: RegisterKind::Charwise,
+                })
+                .or_else(|| self.registers.get(Some('%')).cloned()),
+            _ => self.registers.get(reg).cloned(),
+        }
+    }
+
+    fn replay_macro(&mut self, reg: char, count: usize, ctx: &mut PluginContext<'_>) {
+        match self.macros.prepare_replay(reg, count, &self.registers) {
+            Ok(chords) => {
+                if chords.is_empty() {
+                    return;
+                }
+                self.macros.enter_replay();
+                let mut intents = Vec::with_capacity(chords.len().saturating_add(1));
+                for chord in chords {
+                    intents.push(EditIntent::KeyChord(chord));
+                }
+                intents.push(EditIntent::Command {
+                    name: MACRO_EXIT_CMD.to_owned(),
+                    args: Vec::new(),
+                });
+                ctx.queue_replay_intents(intents);
+            }
+            Err(err) => {
+                ctx.set_status_message(Some(err));
+            }
+        }
+    }
+
+    fn put_visual_register(
+        &mut self,
+        reg: Option<char>,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let Some(entry) = self.resolve_register(reg, ctx) else {
+            self.transition_mode(VimMode::Normal, ctx);
+            ctx.set_status_message(Some("Nothing in register".to_owned()));
+            return;
+        };
+        let rope = &snap.rope;
+        let sel = snap.selection;
+
+        let (s, e, replaced_kind) = if self.mode == VimMode::VisualLine {
+            let l1 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, sel.anchor));
+            let l2 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, sel.head));
+            let (first_start, _, _) = line_bounds(rope, l1.min(l2));
+            let (_, last_content_end, _) = line_bounds(rope, l1.max(l2));
+            (first_start, last_content_end, RegisterKind::Linewise)
+        } else {
+            let a = clamp_byte_to_char_boundary(rope, sel.anchor);
+            let b = clamp_byte_to_char_boundary(rope, sel.head);
+            let lo = a.min(b);
+            let hi = a.max(b);
+            let hi_line = rope.byte_to_line(hi);
+            let (_, hi_content_end, hi_full_end) = line_bounds(rope, hi_line);
+            let end = if hi < hi_content_end {
+                hi.saturating_add(char_len_at_byte(rope, hi))
+            } else if hi < hi_full_end {
+                hi_full_end
+            } else {
+                hi
+            };
+            (lo, end, RegisterKind::Charwise)
+        };
+
+        let mut replaced_text = rope
+            .get_byte_slice(s..e)
+            .map_or_else(String::new, |slice| slice.to_string());
+        if replaced_kind == RegisterKind::Linewise && !replaced_text.ends_with('\n') {
+            replaced_text.push('\n');
+        }
+        if reg != Some('_') {
+            self.registers
+                .set_delete(None, replaced_text, replaced_kind);
+        }
+
+        let inserted = if replaced_kind == RegisterKind::Linewise {
+            strip_line_ending(&entry.text).to_owned()
+        } else {
+            entry.text
+        };
+        let cursor_after = if replaced_kind == RegisterKind::Linewise || inserted.is_empty() {
+            s
+        } else {
+            let last_len = inserted.chars().next_back().map_or(0, char::len_utf8);
+            s.saturating_add(inserted.len()).saturating_sub(last_len)
+        };
+        self.transition_mode(VimMode::Normal, ctx);
+        self.queue_edit_tx(
+            snap.buf_id,
+            snap.view_id,
+            s,
+            e,
+            inserted,
+            Selection::cursor(cursor_after),
+            None,
+            ctx,
+        );
+    }
+
     fn put_register(
         &mut self,
         after: bool,
@@ -3750,7 +4201,7 @@ impl ModeVimPlugin {
         snap: &ActiveSnapshot,
         ctx: &mut PluginContext<'_>,
     ) {
-        let Some(entry) = self.registers.get(reg) else {
+        let Some(entry) = self.resolve_register(reg, ctx) else {
             ctx.set_status_message(Some("Nothing in register".to_owned()));
             return;
         };
@@ -4743,10 +5194,14 @@ impl ModeVimPlugin {
         match name {
             "vim.escape" | "escape" => {
                 self.clear_pending(ctx);
+                if self.mode == VimMode::Insert {
+                    self.finish_insert_session();
+                }
                 if self.owns_cmdline(ctx) {
                     ctx.clear_overlay();
                     self.cmdline_input.clear();
                 }
+                self.cmdline_kind = CmdlineKind::Ex;
                 if let Some(snap) = ActiveSnapshot::capture(ctx) {
                     if self.mode == VimMode::Insert
                         && let Some(session) = self.block_insert.take()
@@ -4775,8 +5230,15 @@ impl ModeVimPlugin {
                 }
                 PluginDispatch::Handled
             }
+            MACRO_EXIT_CMD => {
+                self.macros.exit_replay();
+                PluginDispatch::Handled
+            }
             "vim.ex" => {
                 if let Some(cmd_str) = args.first() {
+                    if !cmd_str.is_empty() {
+                        self.registers.set_last_command(cmd_str.clone());
+                    }
                     self.execute_ex_command(&ExCommand::parse(cmd_str), ctx);
                     return PluginDispatch::Handled;
                 }
@@ -5257,6 +5719,10 @@ impl Plugin for ModeVimPlugin {
         self.clear_pending(ctx);
         self.repeat.clear_session();
         self.cmdline_input.clear();
+        self.cmdline_kind = CmdlineKind::Ex;
+        self.current_insert_text.clear();
+        self.insert_pending_register = false;
+        self.macros.reset_runtime();
         self.transition_mode(VimMode::Normal, ctx);
     }
 
@@ -5269,6 +5735,10 @@ impl Plugin for ModeVimPlugin {
         self.quickfix.force_close_overlay(ctx);
         self.spell.close_overlay(ctx);
         self.cmdline_input.clear();
+        self.cmdline_kind = CmdlineKind::Ex;
+        self.current_insert_text.clear();
+        self.insert_pending_register = false;
+        self.macros.reset_runtime();
         self.transition_mode(VimMode::Normal, ctx);
     }
 
@@ -5659,6 +6129,12 @@ impl Plugin for ModeVimPlugin {
         {
             return;
         }
+        if *previous == FocusTarget::CommandLine
+            && matches!(current, FocusTarget::BufferView(_))
+            && !matches!(self.mode, VimMode::Command | VimMode::Search)
+        {
+            return;
+        }
         self.clear_pending(ctx);
         if let (FocusTarget::BufferView(prev_vid), FocusTarget::BufferView(new_vid)) =
             (previous, current)
@@ -5669,6 +6145,7 @@ impl Plugin for ModeVimPlugin {
         }
         if matches!(self.mode, VimMode::Command | VimMode::Search) {
             self.cmdline_input.clear();
+            self.cmdline_kind = CmdlineKind::Ex;
             self.transition_mode(VimMode::Normal, ctx);
         } else if matches!(previous, FocusTarget::BufferView(_))
             && matches!(current, FocusTarget::BufferView(_))
@@ -5676,6 +6153,9 @@ impl Plugin for ModeVimPlugin {
             && self.mode != VimMode::Normal
         {
             self.repeat.clear_session();
+            if self.mode == VimMode::Insert {
+                self.finish_insert_session();
+            }
             self.transition_mode(VimMode::Normal, ctx);
         }
     }

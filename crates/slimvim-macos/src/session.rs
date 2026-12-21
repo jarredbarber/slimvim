@@ -213,12 +213,32 @@ impl EditorSession {
         self.host.workspace()
     }
 
+    pub const fn clipboard_mut(&mut self) -> &mut ClipboardAdapter {
+        &mut self.clipboard
+    }
+
+    pub fn sync_clipboard_from_native(&mut self) {
+        if let Ok(text) = self.clipboard.get_text()
+            && text != self.host.clipboard_text()
+        {
+            self.host.set_clipboard_text(text);
+        }
+    }
+
+    fn flush_clipboard_outbox(&mut self) -> Result<(), SessionError> {
+        if let Some(text) = self.host.take_clipboard_outbox().into_iter().last() {
+            self.clipboard.set_text(&text)?;
+        }
+        Ok(())
+    }
+
     pub fn apply_config(
         &mut self,
         config: slimvim_protocol::ConfigFile,
         now_ms: u64,
     ) -> Result<(), SessionError> {
         let _ = self.host.apply_config(config, now_ms)?;
+        self.flush_clipboard_outbox()?;
         self.sync_active_viewport_dimensions();
         self.rebuild_frame();
         Ok(())
@@ -420,8 +440,10 @@ impl EditorSession {
             }
         }
 
+        self.sync_clipboard_from_native();
         let report = self.host.dispatch_intent(intent.clone(), now_ms)?;
         self.forward_host_system_requests();
+        self.flush_clipboard_outbox()?;
 
         let mut changed = !report.transactions.is_empty()
             || report.dispatch != PluginDispatch::Pass
@@ -432,6 +454,7 @@ impl EditorSession {
             && let Some(outcome) = self.host.apply_baseline_intent(&intent, now_ms)?
         {
             self.forward_host_system_requests();
+            self.flush_clipboard_outbox()?;
             changed = true;
             scroll_to_cursor = outcome.scroll_to_cursor;
         }
@@ -452,6 +475,7 @@ impl EditorSession {
     pub fn tick_timeouts(&mut self, now_ms: u64) -> Result<bool, SessionError> {
         let report = self.host.tick_timeouts_with_report(now_ms)?;
         self.forward_host_system_requests();
+        self.flush_clipboard_outbox()?;
         let changed = report.timed_out.is_some()
             || !report.transactions.is_empty()
             || report.dispatch != PluginDispatch::Pass;
@@ -520,6 +544,7 @@ impl EditorSession {
             );
             let report = self.host.handle_system_response(env, now_ms)?;
             self.forward_host_system_requests();
+            self.flush_clipboard_outbox()?;
             if is_config_or_read || !report.transactions.is_empty() {
                 needs_rebuild = true;
             }
@@ -675,7 +700,10 @@ impl EditorSession {
     fn copy_selection_to_native_clipboard(&mut self, now_ms: u64) -> Result<(), SessionError> {
         let selected = self.host.workspace().active_selected_text();
         let _ = self.host.dispatch_command("clipboard.copy", &[], now_ms)?;
-        if let Some(text) = selected {
+        if let Some(outbox_text) = self.host.take_clipboard_outbox().into_iter().last() {
+            self.clipboard.set_text(&outbox_text)?;
+            self.status_override = Some(format!("Copied {} bytes", outbox_text.len()));
+        } else if let Some(text) = selected {
             self.clipboard.set_text(&text)?;
             self.status_override = Some(format!("Copied {} bytes", text.len()));
         }
@@ -685,7 +713,10 @@ impl EditorSession {
     fn cut_selection_to_native_clipboard(&mut self, now_ms: u64) -> Result<(), SessionError> {
         let selected = self.host.workspace().active_selected_text();
         let report = self.host.dispatch_command("clipboard.cut", &[], now_ms)?;
-        if let Some(text) = selected {
+        if let Some(outbox_text) = self.host.take_clipboard_outbox().into_iter().last() {
+            self.clipboard.set_text(&outbox_text)?;
+            self.status_override = Some(format!("Cut {} bytes", outbox_text.len()));
+        } else if let Some(text) = selected {
             self.clipboard.set_text(&text)?;
             self.status_override = Some(format!("Cut {} bytes", text.len()));
         }

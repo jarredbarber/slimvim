@@ -1741,3 +1741,59 @@ fn editor_engine_styled_fonts_display_path_and_overlay_has_blend() {
         .expect("expected Picker overlay layer");
     assert!(overlay_layer.has_blend);
 }
+
+#[test]
+fn editor_engine_clipboard_outbox_syncs_plus_register_and_clipboard_plugin() {
+    let font = load_primary_font();
+    let mut engine = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();
+    engine
+        .open_document("mem://clip-sync.txt", "hello world\nsecond", None, None)
+        .unwrap();
+
+    // `"+yy` queues pending clipboard write via `take_pending_clipboard_write()`
+    for (idx, ch) in ['"', '+', 'y', 'y'].into_iter().enumerate() {
+        assert!(
+            engine
+                .apply_key_chord_json(&key_intent_json(KeyCode::Char(ch)), (idx as f64) + 10.0)
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        engine.take_pending_clipboard_write(),
+        Some("hello world\n".to_owned())
+    );
+    assert_eq!(engine.take_pending_clipboard_write(), None);
+
+    // Host `clipboard.set` updates shared clipboard without re-queueing an outbound write
+    assert!(
+        engine
+            .dispatch_command("clipboard.set", &["FROM_HOST".to_owned()], 50.0)
+            .unwrap()
+    );
+    assert_eq!(engine.take_pending_clipboard_write(), None);
+
+    // `"+p` pastes text from shared clipboard
+    for (idx, ch) in ['"', '+', 'p'].into_iter().enumerate() {
+        assert!(
+            engine
+                .apply_key_chord_json(&key_intent_json(KeyCode::Char(ch)), (idx as f64) + 60.0)
+                .unwrap()
+        );
+    }
+    assert_eq!(engine.active_text(), "hFROM_HOSTello world\nsecond");
+
+    // `clipboard.copy` also populates `take_pending_clipboard_write()`
+    assert!(
+        engine
+            .apply_edit_intent(EditIntent::Text(TextIntent::SetSelections {
+                selections: vec![slimvim_core::Selection::new(0, 10)],
+                primary_index: 0,
+            }))
+            .unwrap()
+    );
+    assert!(engine.dispatch_command("clipboard.copy", &[], 80.0).unwrap());
+    assert_eq!(
+        engine.take_pending_clipboard_write(),
+        Some("hFROM_HOST".to_owned())
+    );
+}
