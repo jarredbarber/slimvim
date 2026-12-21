@@ -51,7 +51,13 @@ test('mobile coarse-pointer activates DomTouchView, toggles with WebGL2View, app
     await page.goto(`${daemon.url}/?file=${encodeURIComponent(daemon.targetFile)}`);
     await page.waitForFunction(() => {
       const s = window.__slimvim;
-      return Boolean(s && s.isReady() && s.isConnected() && s.viewKind() === 'dom-touch');
+      return Boolean(
+        s &&
+          s.isReady() &&
+          s.isConnected() &&
+          s.viewKind() === 'dom-touch' &&
+          s.activeUri()?.endsWith('note.txt'),
+      );
     });
 
     const surface = page.locator('.dom-touch-surface');
@@ -162,7 +168,14 @@ test('DomTouchView virtualizes >500 lines and keeps active-selection row pinned 
     await page.goto(`${daemon.url}/?file=${encodeURIComponent(daemon.targetFile)}&view=touch`);
     await page.waitForFunction(() => {
       const s = window.__slimvim;
-      return Boolean(s && s.isReady() && s.isConnected() && s.domTouchSnapshot()?.total_lines === 600);
+      return Boolean(
+        s &&
+          s.isReady() &&
+          s.isConnected() &&
+          s.viewKind() === 'dom-touch' &&
+          s.activeUri()?.endsWith('note.txt') &&
+          s.domTouchSnapshot()?.total_lines === 600,
+      );
     });
 
     const initialMountedCount = await page.locator('.dom-touch-row').count();
@@ -243,7 +256,14 @@ test('DomTouchView MutationObserver reconciles surrogate pairs, multi-line split
     await page.goto(`${daemon.url}/?file=${encodeURIComponent(daemon.targetFile)}&view=touch`);
     await page.waitForFunction(() => {
       const s = window.__slimvim;
-      return Boolean(s && s.isReady() && s.isConnected() && s.activeText() === 'hello world\nsecond line');
+      return Boolean(
+        s &&
+          s.isReady() &&
+          s.isConnected() &&
+          s.viewKind() === 'dom-touch' &&
+          s.activeUri()?.endsWith('note.txt') &&
+          s.activeText() === 'hello world\nsecond line',
+      );
     });
 
     // 1. Direct CharacterData mutation with surrogate-pair emoji
@@ -451,7 +471,13 @@ test('DomTouchView enforces read-only lock contention across tabs and allows Tak
     await tab1.goto(url);
     await tab1.waitForFunction(() => {
       const s = window.__slimvim;
-      return Boolean(s && s.isReady() && s.isConnected() && s.viewKind() === 'dom-touch');
+      return Boolean(
+        s &&
+          s.isReady() &&
+          s.isConnected() &&
+          s.viewKind() === 'dom-touch' &&
+          s.activeUri()?.endsWith('note.txt'),
+      );
     });
     expect(await tab1.evaluate(() => window.__slimvim!.isReadOnly())).toBe(false);
 
@@ -466,7 +492,13 @@ test('DomTouchView enforces read-only lock contention across tabs and allows Tak
     await tab2.goto(url);
     await tab2.waitForFunction(() => {
       const s = window.__slimvim;
-      return Boolean(s && s.isReady() && s.isConnected() && s.viewKind() === 'dom-touch');
+      return Boolean(
+        s &&
+          s.isReady() &&
+          s.isConnected() &&
+          s.viewKind() === 'dom-touch' &&
+          s.activeUri()?.endsWith('note.txt'),
+      );
     });
     expect(await tab2.evaluate(() => window.__slimvim!.isReadOnly())).toBe(true);
     expect(await tab2.evaluate(() => window.__slimvim!.domTouchSnapshot()?.read_only)).toBe(true);
