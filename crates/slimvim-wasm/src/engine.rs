@@ -10,9 +10,9 @@ use slimvim_core::{
     diff_utf8_strings, line_content_col_utf16_to_utf8_byte, rope_line_content_byte_len,
 };
 use slimvim_plugins::{
-    ClipboardPlugin, CommittedWalTx, ConflictHandle, ConflictPlugin, DispatchReport, FocusTarget,
-    HostBootstrap, HostError, LspClientPlugin, ModeTouchPlugin, ModeVimPlugin, OverlaySpec,
-    PickerPlugin, PluginDispatch, ResolvedTheme,
+    ClipboardPlugin, CommittedWalTx, ConflictHandle, ConflictPlugin, DispatchReport, ExCommand,
+    FocusTarget, HostBootstrap, HostError, LspClientPlugin, ModeTouchPlugin, ModeVimPlugin,
+    OverlayKind, OverlaySpec, PickerPlugin, PluginDispatch, ResolvedTheme,
 };
 use slimvim_protocol::{
     BaseRevision, ConfigFile, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope,
@@ -547,7 +547,7 @@ impl EditorEngine {
         ts: u64,
         track_conflict_snapshot: bool,
     ) -> Result<bool, EngineError> {
-        if self.read_only && is_command_mutating(name) {
+        if self.read_only && is_command_mutating(name, args) {
             return Ok(false);
         }
         let pre_states = self.capture_pre_wal_states();
@@ -1517,7 +1517,17 @@ impl EditorEngine {
     fn intent_blocked_in_readonly(&self, intent: &EditIntent) -> bool {
         if !matches!(self.host.focus_target(), FocusTarget::BufferView(_)) {
             return match intent {
-                EditIntent::Command { name, .. } => is_command_mutating(name),
+                EditIntent::Command { name, args } => is_command_mutating(name, args),
+                EditIntent::KeyChord(chord)
+                    if chord.key == KeyCode::Enter
+                        && matches!(self.host.focus_target(), FocusTarget::CommandLine) =>
+                {
+                    self.host.active_overlay().is_some_and(|overlay| {
+                        overlay.kind == OverlayKind::CommandLine
+                            && overlay.prompt == ":"
+                            && is_ex_command_mutating(&overlay.input)
+                    })
+                }
                 _ => false,
             };
         }
@@ -1532,7 +1542,7 @@ impl EditorEngine {
                 | TextIntent::Redo,
             ) => true,
             EditIntent::Text(TextIntent::SetSelections { .. }) => false,
-            EditIntent::Command { name, .. } => is_command_mutating(name),
+            EditIntent::Command { name, args } => is_command_mutating(name, args),
             EditIntent::KeyChord(chord) => {
                 if self.host.active_mode() == "insert" {
                     return chord.key != KeyCode::Escape;
@@ -1752,7 +1762,10 @@ fn apply_signed_delta(base: usize, delta: i32) -> usize {
     }
 }
 
-fn is_command_mutating(name: &str) -> bool {
+fn is_command_mutating(name: &str, args: &[String]) -> bool {
+    if name == "vim.ex" {
+        return args.first().is_some_and(|raw| is_ex_command_mutating(raw));
+    }
     matches!(
         name,
         "vim.write"
@@ -1768,6 +1781,13 @@ fn is_command_mutating(name: &str) -> bool {
             | "clipboard.paste"
             | "lsp.completion_accept"
             | "lsp.confirm"
+    )
+}
+
+fn is_ex_command_mutating(raw: &str) -> bool {
+    matches!(
+        ExCommand::parse(raw),
+        ExCommand::Write | ExCommand::WriteQuit
     )
 }
 
