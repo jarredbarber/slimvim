@@ -69,7 +69,11 @@ fn file_uri(path: &Path) -> Uri {
     Uri::file(&path.to_string_lossy()).unwrap_or_else(|e| panic!("Uri::file({path:?}): {e}"))
 }
 
-async fn connect_ws(addr: SocketAddr, origin: Option<&str>) -> Result<WsStream, u16> {
+async fn connect_ws_with_headers(
+    addr: SocketAddr,
+    origin: Option<&str>,
+    host: Option<&str>,
+) -> Result<WsStream, u16> {
     let url = format!("ws://{addr}{WS_ROUTE}");
     let mut req = url
         .into_client_request()
@@ -80,12 +84,22 @@ async fn connect_ws(addr: SocketAddr, origin: Option<&str>) -> Result<WsStream, 
             .unwrap_or_else(|e| panic!("header value {orig}: {e}"));
         req.headers_mut().insert("Origin", val);
     }
+    if let Some(host_val) = host {
+        let val = host_val
+            .parse()
+            .unwrap_or_else(|e| panic!("host header value {host_val}: {e}"));
+        req.headers_mut().insert("Host", val);
+    }
 
     match tokio_tungstenite::connect_async(req).await {
         Ok((stream, _resp)) => Ok(stream),
         Err(tungstenite::Error::Http(resp)) => Err(resp.status().as_u16()),
         Err(other) => panic!("unexpected ws connect error: {other}"),
     }
+}
+
+async fn connect_ws(addr: SocketAddr, origin: Option<&str>) -> Result<WsStream, u16> {
+    connect_ws_with_headers(addr, origin, None).await
 }
 
 async fn rpc_call(ws: &mut WsStream, id: u64, request: SystemRequest) -> SystemResponse {
@@ -883,5 +897,130 @@ name = "workspace-toml"
             SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::PathOutsideRoot),
             other => panic!("expected PathOutsideRoot error, got {other:?}"),
         }
+    }
+}
+
+#[tokio::test]
+async fn ws_origin_guard_normalizes_default_ports_against_host_header() {
+    let srv = spawn_daemon(|_| {}).await;
+
+    assert!(
+        connect_ws_with_headers(srv.addr, Some("https://editor.example"), Some("editor.example:443"))
+            .await
+            .is_ok()
+    );
+    assert!(
+        connect_ws_with_headers(srv.addr, Some("https://editor.example:443"), Some("editor.example"))
+            .await
+            .is_ok()
+    );
+    assert!(
+        connect_ws_with_headers(srv.addr, Some("http://editor.example"), Some("editor.example:80"))
+            .await
+            .is_ok()
+    );
+    assert!(
+        connect_ws_with_headers(srv.addr, Some("http://editor.example:80"), Some("editor.example"))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        connect_ws_with_headers(srv.addr, Some("https://editor.example:80"), Some("editor.example"))
+            .await
+            .err(),
+        Some(403)
+    );
+    assert_eq!(
+        connect_ws_with_headers(srv.addr, Some("https://editor.example"), Some("editor.example:8443"))
+            .await
+            .err(),
+        Some(403)
+    );
+}
+
+#[tokio::test]
+async fn concurrent_write_cas_over_ws_serializes_per_path_and_returns_conflict() {
+    let srv = spawn_daemon(|_| {}).await;
+    let target = srv.canon_root.join("concurrent.txt");
+    let uri = file_uri(&target);
+
+    let mut ws1 = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws1 connect: {code}"));
+    let mut ws2 = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws2 connect: {code}"));
+
+    let base_rev = match rpc_call(
+        &mut ws1,
+        1,
+        SystemRequest::WriteCas {
+            uri: uri.clone(),
+            expected_base: None,
+            content: "base content\n".to_owned(),
+        },
+    )
+    .await
+    {
+        SystemResponse::WriteCasOk { base_revision, .. } => base_revision,
+        other => panic!("expected WriteCasOk on setup, got {other:?}"),
+    };
+
+    let (resp1, resp2) = tokio::join!(
+        rpc_call(
+            &mut ws1,
+            2,
+            SystemRequest::WriteCas {
+                uri: uri.clone(),
+                expected_base: Some(base_rev.clone()),
+                content: "from client 1\n".to_owned(),
+            },
+        ),
+        rpc_call(
+            &mut ws2,
+            2,
+            SystemRequest::WriteCas {
+                uri: uri.clone(),
+                expected_base: Some(base_rev.clone()),
+                content: "from client 2\n".to_owned(),
+            },
+        ),
+    );
+
+    let (winner_content, winner_rev) = match (resp1, resp2) {
+        (
+            SystemResponse::WriteCasOk { base_revision, .. },
+            SystemResponse::WriteCasConflict(conflict),
+        ) => {
+            assert!(conflict.exists);
+            assert_eq!(conflict.expected_base, Some(base_rev));
+            assert_eq!(conflict.current_base, Some(base_revision.clone()));
+            ("from client 1\n", base_revision)
+        }
+        (
+            SystemResponse::WriteCasConflict(conflict),
+            SystemResponse::WriteCasOk { base_revision, .. },
+        ) => {
+            assert!(conflict.exists);
+            assert_eq!(conflict.expected_base, Some(base_rev));
+            assert_eq!(conflict.current_base, Some(base_revision.clone()));
+            ("from client 2\n", base_revision)
+        }
+        (r1, r2) => panic!("expected one WriteCasOk and one WriteCasConflict, got {r1:?} and {r2:?}"),
+    };
+
+    let disk = std::fs::read_to_string(&target).unwrap_or_else(|e| panic!("read target: {e}"));
+    assert_eq!(disk, winner_content);
+
+    match rpc_call(&mut ws1, 3, SystemRequest::Read { uri }).await {
+        SystemResponse::Read {
+            content,
+            base_revision,
+            ..
+        } => {
+            assert_eq!(content, winner_content);
+            assert_eq!(base_revision, winner_rev);
+        }
+        other => panic!("expected Read, got {other:?}"),
     }
 }

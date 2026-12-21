@@ -33,59 +33,25 @@ struct ParsedOrigin<'a> {
 }
 
 fn parse_origin(raw: &str) -> Option<ParsedOrigin<'_>> {
-    let trimmed = raw.trim().strip_suffix('/').unwrap_or(raw.trim());
+    let trimmed = raw.trim();
+    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
     if trimmed.is_empty() {
         return None;
     }
 
-    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
-        ("http", r)
-    } else if let Some(r) = trimmed.strip_prefix("https://") {
-        ("https", r)
-    } else if let Some((s, r)) = trimmed.split_once("://") {
-        if s.eq_ignore_ascii_case("http") {
-            ("http", r)
-        } else if s.eq_ignore_ascii_case("https") {
-            ("https", r)
-        } else {
-            return None;
-        }
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = if scheme_raw.eq_ignore_ascii_case("http") {
+        "http"
+    } else if scheme_raw.eq_ignore_ascii_case("https") {
+        "https"
     } else {
         return None;
     };
 
-    if rest.is_empty()
-        || rest.contains(['/', '?', '#', '@'])
-        || rest.chars().any(char::is_whitespace)
-    {
+    if rest.trim() != rest {
         return None;
     }
-
-    let (host, port) = if rest.starts_with('[') {
-        let close = rest.find(']')?;
-        let host_part = rest.get(..=close)?;
-        let after = rest.get(close + 1..)?;
-        if after.is_empty() {
-            (host_part, None)
-        } else if let Some(port_str) = after.strip_prefix(':') {
-            let port = port_str.parse::<u16>().ok()?;
-            (host_part, Some(port))
-        } else {
-            return None;
-        }
-    } else if let Some((h, p)) = rest.rsplit_once(':') {
-        if h.is_empty() || h.contains(':') {
-            return None;
-        }
-        let port = p.parse::<u16>().ok()?;
-        (h, Some(port))
-    } else {
-        (rest, None)
-    };
-
-    if host.is_empty() {
-        return None;
-    }
+    let (host, port) = parse_host_authority(rest)?;
 
     Some(ParsedOrigin {
         scheme,
@@ -178,7 +144,7 @@ pub fn validate_ws_origin(
     if let Some(host_hdr) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
         && let Some((req_host, req_port)) = parse_host_authority(host_hdr)
         && parsed.host.eq_ignore_ascii_case(req_host)
-        && parsed.port == req_port
+        && effective_port(parsed.scheme, parsed.port) == effective_port(parsed.scheme, req_port)
     {
         return Ok(());
     }
@@ -562,5 +528,89 @@ mod tests {
             validate_ws_origin(&dup_origin_hdr, &allowed),
             Err(StatusCode::FORBIDDEN)
         );
+    }
+
+    #[test]
+    fn validate_ws_origin_normalizes_default_ports_against_host_header() {
+        let allowed: Vec<String> = Vec::new();
+
+        let cases = [
+            ("https://editor.example", "editor.example:443", Ok(())),
+            ("https://editor.example:443", "editor.example", Ok(())),
+            ("http://editor.example", "editor.example:80", Ok(())),
+            ("http://editor.example:80", "editor.example", Ok(())),
+            (
+                "https://[2001:db8::1]:443",
+                "[2001:db8::1]",
+                Ok(()),
+            ),
+            (
+                "http://[2001:db8::1]",
+                "[2001:db8::1]:80",
+                Ok(()),
+            ),
+            (
+                "https://editor.example:80",
+                "editor.example",
+                Err(StatusCode::FORBIDDEN),
+            ),
+            (
+                "http://editor.example:443",
+                "editor.example",
+                Err(StatusCode::FORBIDDEN),
+            ),
+            (
+                "https://editor.example",
+                "editor.example:8443",
+                Err(StatusCode::FORBIDDEN),
+            ),
+            (
+                "http://editor.example:8086",
+                "editor.example",
+                Err(StatusCode::FORBIDDEN),
+            ),
+        ];
+
+        for (origin, host, expected) in cases {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(
+                header::ORIGIN,
+                HeaderValue::from_str(origin).unwrap_or_else(|e| panic!("origin {origin}: {e}")),
+            );
+            hdrs.insert(
+                header::HOST,
+                HeaderValue::from_str(host).unwrap_or_else(|e| panic!("host {host}: {e}")),
+            );
+            assert_eq!(
+                validate_ws_origin(&hdrs, &allowed),
+                expected,
+                "origin={origin} host={host}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_origin_handles_schemes_ipv6_ports_and_invalid_forms() {
+        assert_eq!(
+            parse_origin("HTTPS://Editor.Example:443/"),
+            Some(ParsedOrigin {
+                scheme: "https",
+                host: "Editor.Example",
+                port: Some(443),
+            })
+        );
+        assert_eq!(
+            parse_origin("http://[::1]:5173"),
+            Some(ParsedOrigin {
+                scheme: "http",
+                host: "[::1]",
+                port: Some(5173),
+            })
+        );
+        assert_eq!(parse_origin("ws://example.com"), None);
+        assert_eq!(parse_origin("http:// example.com"), None);
+        assert_eq!(parse_origin("http://example.com /"), None);
+        assert_eq!(parse_origin("http://example.com/path"), None);
+        assert_eq!(parse_origin("http://user@example.com"), None);
     }
 }
