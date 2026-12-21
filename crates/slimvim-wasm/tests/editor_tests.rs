@@ -174,3 +174,182 @@ fn editor_engine_emits_wal_snapshot_tx_undo_clear_enforces_readonly_and_replays(
     assert_eq!(clear_op.kind, "clear");
     assert_eq!(clear_op.uri, "file:///tmp/wal_doc.rs");
 }
+
+fn key_intent_json(key: KeyCode) -> String {
+    serde_json::to_string(&EditIntent::KeyChord(KeyChord {
+        key,
+        modifiers: KeyModifiers::default(),
+    }))
+    .unwrap()
+}
+
+fn insert_intent_json(text: &str) -> String {
+    serde_json::to_string(&EditIntent::Text(TextIntent::Insert {
+        text: text.to_owned(),
+    }))
+    .unwrap()
+}
+
+#[test]
+fn editor_engine_scrolls_horizontally_when_typing_and_moving_with_gutter() {
+    let font = load_primary_font();
+    let mut engine = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(170, 200);
+    engine
+        .open_document("file:///tmp/hscroll.txt", "", None, None)
+        .unwrap();
+
+    let total_cols = engine.cols();
+    let gutter_cols = engine.gutter_cols();
+    assert_eq!(engine.cursor_visual_col(), Some(gutter_cols));
+    assert!(gutter_cols > 0, "expected active gutter at width 170px");
+    let text_cols = total_cols - gutter_cols;
+    assert_eq!(engine.active_viewport().unwrap().width_cols, text_cols);
+    assert_eq!(engine.active_viewport().unwrap().scroll_col, 0);
+    assert!(text_cols >= 8, "unexpectedly narrow text_cols: {text_cols}");
+
+    // Type (text_cols - 1) chars: cursor reaches rightmost text column without scrolling yet
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let prefix: String = alphabet.chars().take(text_cols - 1).collect();
+    for ch in prefix.chars() {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        assert!(engine.apply_edit_intent_json(&insert_intent_json(s)).unwrap());
+    }
+    assert_eq!(engine.cursor_visual_col(), Some(total_cols - 1));
+    assert_eq!(engine.active_viewport().unwrap().scroll_col, 0);
+    assert_eq!(engine.row_text(0), prefix);
+
+    // Typing one more char places cursor at display col == text_cols, which must scroll right by 1
+    let boundary_ch = alphabet.chars().nth(text_cols - 1).unwrap();
+    assert!(
+        engine
+            .apply_edit_intent_json(&insert_intent_json(&boundary_ch.to_string()))
+            .unwrap()
+    );
+    assert_eq!(engine.active_viewport().unwrap().scroll_col, 1);
+    assert_eq!(
+        engine.cursor_visual_col(),
+        Some(total_cols - 1),
+        "cursor should remain visible at rightmost column when hitting text_cols"
+    );
+    assert!(
+        !engine.row_text(0).starts_with('A'),
+        "viewport should have scrolled horizontally past 'A': {:?}",
+        engine.row_text(0)
+    );
+
+    // Type 4 more chars and confirm horizontal scroll keeps tracking
+    for i in 0..4 {
+        let ch = alphabet.chars().nth(text_cols + i).unwrap();
+        assert!(
+            engine
+                .apply_edit_intent_json(&insert_intent_json(&ch.to_string()))
+                .unwrap()
+        );
+        assert_eq!(engine.cursor_visual_col(), Some(total_cols - 1));
+    }
+
+    // Home scrolls all the way back left
+    assert!(engine.apply_edit_intent_json(&key_intent_json(KeyCode::Home)).unwrap());
+    assert_eq!(engine.active_viewport().unwrap().scroll_col, 0);
+    assert_eq!(engine.cursor_visual_col(), Some(gutter_cols));
+    assert!(
+        engine.row_text(0).starts_with(&prefix),
+        "Home should scroll back to start of line: {:?}",
+        engine.row_text(0)
+    );
+
+    // End scrolls right to keep end-of-line cursor visible
+    assert!(engine.apply_edit_intent_json(&key_intent_json(KeyCode::End)).unwrap());
+    assert_eq!(engine.cursor_visual_col(), Some(total_cols - 1));
+
+    // Stepping Left past the left edge of the scrolled window scrolls back left column-by-column
+    for _ in 0..(text_cols + 4) {
+        engine.apply_edit_intent_json(&key_intent_json(KeyCode::Left)).unwrap();
+        let col = engine
+            .cursor_visual_col()
+            .expect("cursor must stay visible while moving Left");
+        assert!(col >= gutter_cols && col < total_cols);
+    }
+    assert_eq!(engine.cursor_visual_col(), Some(gutter_cols));
+    assert!(engine.row_text(0).starts_with(&prefix));
+}
+
+#[test]
+fn editor_engine_horizontal_scroll_handles_tabs_utf8_gutter_growth_and_resize() {
+    let font = load_primary_font();
+    let mut engine = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(170, 200);
+
+    // 1. Tab expansion: 5 tabs = 20 display cols + "xyz" = 23 display cols (> text_cols)
+    engine
+        .open_document("file:///tmp/tabs.txt", "\t\t\t\t\txyz", None, None)
+        .unwrap();
+    let total_cols = engine.cols();
+    let gutter_cols = engine.cursor_visual_col().unwrap();
+    let text_cols = total_cols - gutter_cols;
+    assert!(text_cols < 23);
+
+    assert!(engine.apply_edit_intent_json(&key_intent_json(KeyCode::End)).unwrap());
+    assert_eq!(
+        engine.cursor_visual_col(),
+        Some(total_cols - 1),
+        "End on tab-indented line must scroll horizontally using expanded tab width"
+    );
+    assert!(
+        engine.row_text(0).ends_with("xyz"),
+        "scrolled tab line should display trailing 'xyz', got {:?}",
+        engine.row_text(0)
+    );
+
+    // 2. Multi-byte UTF-8: 22 'é' chars (44 UTF-8 bytes, 22 display cols)
+    let utf8_line = "é".repeat(22);
+    engine
+        .open_document("file:///tmp/utf8.txt", &utf8_line, None, None)
+        .unwrap();
+    assert!(engine.apply_edit_intent_json(&key_intent_json(KeyCode::End)).unwrap());
+    assert_eq!(engine.cursor_visual_col(), Some(total_cols - 1));
+    assert_eq!(engine.active_viewport().unwrap().scroll_col, 23 - text_cols);
+    // Must not over-scroll by byte count (44); visible slice has (text_cols - 1) 'é' chars
+    assert_eq!(engine.row_text(0).chars().count(), text_cols - 1);
+
+    // 3. Gutter digit growth (9 -> 10 lines): cursor at right edge stays visible after adding line 10
+    let mut nine_lines = (1..=9)
+        .map(|i| format!("line{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    nine_lines.push_str(&"z".repeat(25));
+    engine
+        .open_document("file:///tmp/lines.txt", &nine_lines, None, None)
+        .unwrap();
+    // Move to last line and End
+    for _ in 0..8 {
+        engine.apply_edit_intent_json(&key_intent_json(KeyCode::Down)).unwrap();
+    }
+    engine.apply_edit_intent_json(&key_intent_json(KeyCode::End)).unwrap();
+    assert_eq!(engine.cursor_visual_col(), Some(total_cols - 1));
+    // Insert a newline at the end to grow buffer from 9 lines to 10 lines (gutter_cols 3 -> 4),
+    // then go back Up and End.
+    engine.apply_edit_intent_json(&key_intent_json(KeyCode::Enter)).unwrap();
+    engine.apply_edit_intent_json(&key_intent_json(KeyCode::Up)).unwrap();
+    engine.apply_edit_intent_json(&key_intent_json(KeyCode::End)).unwrap();
+    assert_eq!(engine.gutter_cols(), gutter_cols + 1);
+    assert_eq!(engine.active_viewport().unwrap().width_cols, text_cols - 1);
+    assert_eq!(
+        engine.cursor_visual_col(),
+        Some(total_cols - 1),
+        "cursor must stay visible after gutter widens from 1 to 2 digits"
+    );
+
+    // 4. Shrinking window width keeps cursor visible
+    engine.resize(120, 200);
+    let narrow_cols = engine.cols();
+    assert!(narrow_cols < total_cols);
+    assert!(
+        engine
+            .cursor_visual_col()
+            .is_some_and(|c| c < narrow_cols),
+        "cursor should remain visible after shrinking viewport width"
+    );
+}

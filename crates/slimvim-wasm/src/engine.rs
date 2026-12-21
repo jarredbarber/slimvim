@@ -11,7 +11,9 @@ use slimvim_core::{
 use slimvim_protocol::{BaseRevision, ThemeTokens, Uri, UriError};
 use slimvim_render::RenderError;
 use slimvim_render::atlas::GlyphAtlas;
-use slimvim_render::frame::{GLYPH_STRIDE_FLOATS, QUAD_STRIDE_FLOATS, RenderFrame};
+use slimvim_render::frame::{
+    GLYPH_STRIDE_FLOATS, QUAD_STRIDE_FLOATS, RenderFrame, cursor_line_and_display_col,
+};
 use slimvim_render::primitives::PRIMITIVE_STRIDE_FLOATS;
 use std::collections::VecDeque;
 use thiserror::Error;
@@ -89,6 +91,9 @@ impl EditorEngine {
         let changed = self.atlas.set_metrics(font_size_css, line_height, dpr);
         if changed {
             self.sync_active_viewport_dimensions();
+            if let Some(view_id) = self.workspace.active_view_id() {
+                self.ensure_cursor_visible(view_id);
+            }
             self.rebuild_frame();
         }
         changed
@@ -101,6 +106,9 @@ impl EditorEngine {
             self.width_px = w;
             self.height_px = h;
             self.sync_active_viewport_dimensions();
+            if let Some(view_id) = self.workspace.active_view_id() {
+                self.ensure_cursor_visible(view_id);
+            }
             self.rebuild_frame();
         }
     }
@@ -201,6 +209,9 @@ impl EditorEngine {
         self.pending_wal_ops.clear();
         self.last_wal_frame.clear();
         self.sync_active_viewport_dimensions();
+        if let Some(view_id) = self.workspace.active_view_id() {
+            self.ensure_cursor_visible(view_id);
+        }
         self.rebuild_frame();
         Ok(report)
     }
@@ -299,6 +310,7 @@ impl EditorEngine {
         };
 
         if tx_outcome.changed {
+            self.sync_active_viewport_dimensions();
             self.ensure_cursor_visible(view_id);
             self.record_post_wal_state(buffer_id, pre_state, tx_outcome.wal_tx)?;
             self.rebuild_frame();
@@ -364,6 +376,16 @@ impl EditorEngine {
     #[must_use]
     pub fn rows(&self) -> usize {
         self.frame.rows
+    }
+
+    #[must_use]
+    pub fn gutter_cols(&self) -> usize {
+        self.frame.gutter_cols
+    }
+
+    #[must_use]
+    pub fn active_viewport(&self) -> Option<slimvim_core::Viewport> {
+        self.workspace.active_view().map(|v| v.viewport)
     }
 
     #[must_use]
@@ -714,7 +736,7 @@ impl EditorEngine {
             }
             CursorMove::Home => rope.char_to_byte(line_start_char),
             CursorMove::End => {
-                let len = line_content_char_len(buf, line_idx);
+                let len = buf.line_content_char_len(line_idx).unwrap_or(0);
                 rope.char_to_byte(line_start_char.saturating_add(len))
             }
             CursorMove::Up => {
@@ -722,7 +744,8 @@ impl EditorEngine {
                     head
                 } else {
                     let prev_line = line_idx - 1;
-                    let target_col = col_chars.min(line_content_char_len(buf, prev_line));
+                    let target_col =
+                        col_chars.min(buf.line_content_char_len(prev_line).unwrap_or(0));
                     rope.char_to_byte(rope.line_to_char(prev_line).saturating_add(target_col))
                 }
             }
@@ -731,19 +754,20 @@ impl EditorEngine {
                     head
                 } else {
                     let next_line = line_idx + 1;
-                    let target_col = col_chars.min(line_content_char_len(buf, next_line));
+                    let target_col =
+                        col_chars.min(buf.line_content_char_len(next_line).unwrap_or(0));
                     rope.char_to_byte(rope.line_to_char(next_line).saturating_add(target_col))
                 }
             }
             CursorMove::PageUp => {
                 let prev_line = line_idx.saturating_sub(page_rows);
-                let target_col = col_chars.min(line_content_char_len(buf, prev_line));
+                let target_col = col_chars.min(buf.line_content_char_len(prev_line).unwrap_or(0));
                 rope.char_to_byte(rope.line_to_char(prev_line).saturating_add(target_col))
             }
             CursorMove::PageDown => {
                 let max_line = rope.len_lines().saturating_sub(1);
                 let next_line = line_idx.saturating_add(page_rows).min(max_line);
-                let target_col = col_chars.min(line_content_char_len(buf, next_line));
+                let target_col = col_chars.min(buf.line_content_char_len(next_line).unwrap_or(0));
                 rope.char_to_byte(rope.line_to_char(next_line).saturating_add(target_col))
             }
         };
@@ -838,21 +862,25 @@ impl EditorEngine {
     }
 
     fn sync_active_viewport_dimensions(&mut self) {
-        let cw = self.atlas.cell_width.max(1.0);
-        let ch = self.atlas.cell_height.max(1.0);
-        let total_cols = ((self.width_px as f32) / cw).floor().max(1.0) as usize;
-        let total_rows = ((self.height_px as f32) / ch).floor().max(1.0) as usize;
-        let text_rows = if total_rows >= 2 {
-            total_rows.saturating_sub(1)
-        } else {
-            total_rows
-        };
+        let (total_cols, total_rows) = RenderFrame::grid_dimensions(
+            self.width_px,
+            self.height_px,
+            self.atlas.cell_width,
+            self.atlas.cell_height,
+        );
+        let text_rows = RenderFrame::text_rows_for_total_rows(total_rows);
 
-        if let Some(view_id) = self.workspace.active_view_id()
-            && let Some(view) = self.workspace.view_mut(view_id)
-        {
-            view.viewport.width_cols = total_cols;
-            view.viewport.height_rows = text_rows;
+        if let Some(view_id) = self.workspace.active_view_id() {
+            let line_count = self
+                .workspace
+                .view(view_id)
+                .and_then(|view| self.workspace.buffer(view.buffer_id))
+                .map_or(1, Buffer::len_lines);
+            let text_cols = RenderFrame::text_cols_for_line_count(total_cols, line_count);
+            if let Some(view) = self.workspace.view_mut(view_id) {
+                view.viewport.width_cols = text_cols;
+                view.viewport.height_rows = text_rows;
+            }
         }
     }
 
@@ -865,9 +893,11 @@ impl EditorEngine {
             return;
         };
         let head = view.selections().primary().head.min(buf.len_bytes());
-        let (cursor_line, _) = buf.utf8_byte_to_line_col_utf8(head);
+        let (cursor_line, cursor_col) = cursor_line_and_display_col(buf, head);
         let height = view.viewport.height_rows.max(1);
+        let width = view.viewport.width_cols.max(1);
         let mut scroll_line = view.viewport.scroll_line;
+        let mut scroll_col = view.viewport.scroll_col;
 
         if cursor_line < scroll_line {
             scroll_line = cursor_line;
@@ -875,8 +905,17 @@ impl EditorEngine {
             scroll_line = cursor_line.saturating_add(1).saturating_sub(height);
         }
 
+        if view.viewport.soft_wrap {
+            scroll_col = 0;
+        } else if cursor_col < scroll_col {
+            scroll_col = cursor_col;
+        } else if cursor_col >= scroll_col.saturating_add(width) {
+            scroll_col = cursor_col.saturating_add(1).saturating_sub(width);
+        }
+
         if let Some(view_mut) = self.workspace.view_mut(view_id) {
             view_mut.viewport.scroll_line = scroll_line;
+            view_mut.viewport.scroll_col = scroll_col;
         }
     }
 }
@@ -948,17 +987,4 @@ enum CursorMove {
     End,
     PageUp,
     PageDown,
-}
-
-fn line_content_char_len(buf: &Buffer, line_idx: usize) -> usize {
-    let line = buf.rope().line(line_idx);
-    let mut len = line.len_chars();
-    let mut chars = line.chars_at(len);
-    if chars.prev() == Some('\n') {
-        len = len.saturating_sub(1);
-        if chars.prev() == Some('\r') {
-            len = len.saturating_sub(1);
-        }
-    }
-    len
 }
