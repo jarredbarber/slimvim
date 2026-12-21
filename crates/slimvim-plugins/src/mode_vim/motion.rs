@@ -33,6 +33,17 @@ pub enum Motion {
     WordForward,
     WordBackward,
     WordEnd,
+    WordEndBackward,
+    BigWordForward,
+    BigWordBackward,
+    BigWordEnd,
+    BigWordEndBackward,
+    MatchingBracket,
+    ParagraphBackward,
+    ParagraphForward,
+    ViewportTop,
+    ViewportMiddle,
+    ViewportBottom,
     LineStart,
     LineFirstNonBlank,
     LineEnd,
@@ -42,6 +53,7 @@ pub enum Motion {
     HalfPageUp,
     FindCharForward { ch: char, till: bool },
     FindCharBackward { ch: char, till: bool },
+    RepeatFindChar { ch: char, backward: bool, till: bool },
 }
 
 /// Computed result of applying a `Motion` from a cursor position.
@@ -65,6 +77,14 @@ pub fn line_bounds(rope: &Rope, line_idx: usize) -> (usize, usize, usize) {
     let content_end = start.saturating_add(rope_line_content_byte_len(slice));
     let full_end = start.saturating_add(slice.len_bytes());
     (start, content_end, full_end)
+}
+
+#[must_use]
+pub fn is_blank_line(rope: &Rope, line_idx: usize) -> bool {
+    let (start, content_end, _) = line_bounds(rope, line_idx);
+    let start_char = rope.byte_to_char(start);
+    let end_char = rope.byte_to_char(content_end);
+    (start_char..end_char).all(|idx| rope.get_char(idx).is_some_and(char::is_whitespace))
 }
 
 #[must_use]
@@ -369,15 +389,43 @@ pub fn resolve_motion(
                 op_range: Some((s, e, true)),
             }
         }
-        Motion::WordForward => resolve_word_forward(rope, head, viewport, count, for_change),
-        Motion::WordBackward => resolve_word_backward(rope, head, viewport, count),
-        Motion::WordEnd => resolve_word_end(rope, head, viewport, count),
+        Motion::WordForward => resolve_word_forward(rope, head, viewport, count, for_change, false),
+        Motion::WordBackward => resolve_word_backward(rope, head, viewport, count, false),
+        Motion::WordEnd => resolve_word_end(rope, head, viewport, count, false),
+        Motion::WordEndBackward => resolve_word_end_backward(rope, head, viewport, count, false),
+        Motion::BigWordForward => {
+            resolve_word_forward(rope, head, viewport, count, for_change, true)
+        }
+        Motion::BigWordBackward => resolve_word_backward(rope, head, viewport, count, true),
+        Motion::BigWordEnd => resolve_word_end(rope, head, viewport, count, true),
+        Motion::BigWordEndBackward => resolve_word_end_backward(rope, head, viewport, count, true),
+        Motion::MatchingBracket => resolve_matching_bracket(rope, head, cur_line, viewport),
+        Motion::ParagraphBackward => resolve_paragraph_backward(rope, head, viewport, count),
+        Motion::ParagraphForward => resolve_paragraph_forward(rope, head, viewport, count),
+        Motion::ViewportTop | Motion::ViewportMiddle | Motion::ViewportBottom => {
+            resolve_viewport_motion(rope, cur_line, viewport, motion, count)
+        }
         Motion::FindCharForward { ch, till } => {
-            resolve_find_forward(rope, head, cur_line, ch, till, count)
+            resolve_find_forward(rope, head, cur_line, ch, till, count, false)
         }
         Motion::FindCharBackward { ch, till } => {
-            resolve_find_backward(rope, head, cur_line, ch, till, count)
+            resolve_find_backward(rope, head, cur_line, ch, till, count, false)
         }
+        Motion::RepeatFindChar { ch, backward, till } => {
+            if backward {
+                resolve_find_backward(rope, head, cur_line, ch, till, count, till)
+            } else {
+                resolve_find_forward(rope, head, cur_line, ch, till, count, till)
+            }
+        }
+    }
+}
+
+fn same_word_unit(a: char, b: char, big_word: bool) -> bool {
+    if big_word {
+        !a.is_whitespace() && !b.is_whitespace()
+    } else {
+        classify_char(a) == classify_char(b)
     }
 }
 
@@ -387,13 +435,14 @@ fn resolve_word_forward(
     viewport: Viewport,
     count: usize,
     for_change: bool,
+    big_word: bool,
 ) -> MotionOutcome {
     if for_change {
         let head_char_idx = rope.byte_to_char(head);
         if let Some(ch) = rope.get_char(head_char_idx)
             && !ch.is_whitespace()
         {
-            return resolve_change_word_forward(rope, head, viewport, count);
+            return resolve_change_word_forward(rope, head, viewport, count, big_word);
         }
     }
 
@@ -429,12 +478,11 @@ fn resolve_word_forward(
                 char_idx = char_idx.saturating_add(1);
             }
         } else {
-            let cls = classify_char(c0);
             while char_idx < total_chars {
                 let Some(c) = rope.get_char(char_idx) else {
                     break;
                 };
-                if classify_char(c) != cls {
+                if !same_word_unit(c, c0, big_word) {
                     break;
                 }
                 char_idx = char_idx.saturating_add(1);
@@ -501,6 +549,7 @@ fn resolve_change_word_forward(
     head: usize,
     viewport: Viewport,
     count: usize,
+    big_word: bool,
 ) -> MotionOutcome {
     let total_chars = rope.len_chars();
     let mut char_idx = rope.byte_to_char(head);
@@ -521,12 +570,11 @@ fn resolve_change_word_forward(
             break;
         }
         if let Some(c0) = rope.get_char(char_idx) {
-            let cls = classify_char(c0);
             while char_idx < total_chars {
                 let Some(c) = rope.get_char(char_idx) else {
                     break;
                 };
-                if c.is_whitespace() || classify_char(c) != cls {
+                if c.is_whitespace() || !same_word_unit(c, c0, big_word) {
                     break;
                 }
                 char_idx = char_idx.saturating_add(1);
@@ -577,6 +625,7 @@ fn resolve_word_backward(
     head: usize,
     viewport: Viewport,
     count: usize,
+    big_word: bool,
 ) -> MotionOutcome {
     let mut char_idx = rope.byte_to_char(head);
     for _ in 0..count {
@@ -610,13 +659,12 @@ fn resolve_word_backward(
         if let Some(c0) = rope.get_char(char_idx)
             && !c0.is_whitespace()
         {
-            let cls = classify_char(c0);
             while char_idx > 0 {
                 let prev = char_idx.saturating_sub(1);
                 let Some(pc) = rope.get_char(prev) else {
                     break;
                 };
-                if pc == '\n' || classify_char(pc) != cls {
+                if pc == '\n' || !same_word_unit(pc, c0, big_word) {
                     break;
                 }
                 char_idx = prev;
@@ -641,6 +689,7 @@ fn resolve_word_end(
     head: usize,
     viewport: Viewport,
     count: usize,
+    big_word: bool,
 ) -> MotionOutcome {
     let total_chars = rope.len_chars();
     let mut char_idx = rope.byte_to_char(head);
@@ -663,13 +712,12 @@ fn resolve_word_end(
             break;
         }
         if let Some(c0) = rope.get_char(char_idx) {
-            let cls = classify_char(c0);
             while char_idx.saturating_add(1) < total_chars {
                 let next = char_idx.saturating_add(1);
                 let Some(nc) = rope.get_char(next) else {
                     break;
                 };
-                if nc.is_whitespace() || classify_char(nc) != cls {
+                if nc.is_whitespace() || !same_word_unit(nc, c0, big_word) {
                     break;
                 }
                 char_idx = next;
@@ -692,6 +740,284 @@ fn resolve_word_end(
     }
 }
 
+fn resolve_word_end_backward(
+    rope: &Rope,
+    head: usize,
+    viewport: Viewport,
+    count: usize,
+    big_word: bool,
+) -> MotionOutcome {
+    let mut char_idx = rope.byte_to_char(head);
+    for _ in 0..count {
+        if char_idx == 0 {
+            break;
+        }
+        if let Some(c0) = rope.get_char(char_idx)
+            && !c0.is_whitespace()
+        {
+            while char_idx > 0 {
+                let prev = char_idx.saturating_sub(1);
+                let Some(pc) = rope.get_char(prev) else {
+                    break;
+                };
+                if pc.is_whitespace() || !same_word_unit(pc, c0, big_word) {
+                    break;
+                }
+                char_idx = prev;
+            }
+        }
+        if char_idx == 0 {
+            break;
+        }
+        char_idx = char_idx.saturating_sub(1);
+        while char_idx > 0 {
+            let Some(c) = rope.get_char(char_idx) else {
+                break;
+            };
+            if !c.is_whitespace() {
+                break;
+            }
+            char_idx = char_idx.saturating_sub(1);
+        }
+    }
+
+    let cursor = clamp_normal_cursor(rope, rope.char_to_byte(char_idx));
+    let line = rope.byte_to_line(cursor);
+    let col = char_col_on_line(rope, line, cursor);
+    let (_, head_content_end, _) = line_bounds(rope, rope.byte_to_line(head));
+    let op_end = if head < head_content_end {
+        head.saturating_add(char_len_at_byte(rope, head))
+    } else {
+        head
+    };
+    let op_range = (cursor < head).then_some((cursor, op_end, false));
+    MotionOutcome {
+        cursor,
+        goal_column: Some(col),
+        viewport: ensure_cursor_visible(rope, viewport, cursor),
+        op_range,
+    }
+}
+
+const fn bracket_pair_for(ch: char) -> Option<(char, char, bool)> {
+    match ch {
+        '(' => Some(('(', ')', true)),
+        ')' => Some(('(', ')', false)),
+        '[' => Some(('[', ']', true)),
+        ']' => Some(('[', ']', false)),
+        '{' => Some(('{', '}', true)),
+        '}' => Some(('{', '}', false)),
+        '<' => Some(('<', '>', true)),
+        '>' => Some(('<', '>', false)),
+        _ => None,
+    }
+}
+
+fn resolve_matching_bracket(
+    rope: &Rope,
+    head: usize,
+    cur_line: usize,
+    viewport: Viewport,
+) -> MotionOutcome {
+    let head_char = rope.byte_to_char(head);
+    let (_, content_end, _) = line_bounds(rope, cur_line);
+    let line_end_char = rope.byte_to_char(content_end);
+
+    let mut found_start = None;
+    for idx in head_char..line_end_char {
+        if let Some(ch) = rope.get_char(idx)
+            && let Some(spec) = bracket_pair_for(ch)
+        {
+            found_start = Some((idx, spec));
+            break;
+        }
+    }
+
+    let Some((start_idx, (open, close, forward))) = found_start else {
+        return MotionOutcome {
+            cursor: head,
+            goal_column: None,
+            viewport: None,
+            op_range: None,
+        };
+    };
+
+    let total_chars = rope.len_chars();
+    let mut depth = 0usize;
+    let match_idx = if forward {
+        let mut res = None;
+        for idx in start_idx.saturating_add(1)..total_chars {
+            match rope.get_char(idx) {
+                Some(c) if c == open => depth = depth.saturating_add(1),
+                Some(c) if c == close => {
+                    if depth == 0 {
+                        res = Some(idx);
+                        break;
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        res
+    } else {
+        let mut res = None;
+        for idx in (0..start_idx).rev() {
+            match rope.get_char(idx) {
+                Some(c) if c == close => depth = depth.saturating_add(1),
+                Some(c) if c == open => {
+                    if depth == 0 {
+                        res = Some(idx);
+                        break;
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        res
+    };
+
+    let Some(target_idx) = match_idx else {
+        return MotionOutcome {
+            cursor: head,
+            goal_column: None,
+            viewport: None,
+            op_range: None,
+        };
+    };
+
+    let cursor = clamp_normal_cursor(rope, rope.char_to_byte(target_idx));
+    let target_line = rope.byte_to_line(cursor);
+    let col = char_col_on_line(rope, target_line, cursor);
+    let lo = head.min(cursor);
+    let hi = head.max(cursor);
+    let (_, hi_content_end, _) = line_bounds(rope, rope.byte_to_line(hi));
+    let op_end = if hi < hi_content_end {
+        hi.saturating_add(char_len_at_byte(rope, hi))
+    } else {
+        hi
+    };
+    let op_range = (op_end > lo).then_some((lo, op_end, false));
+
+    MotionOutcome {
+        cursor,
+        goal_column: Some(col),
+        viewport: ensure_cursor_visible(rope, viewport, cursor),
+        op_range,
+    }
+}
+
+fn resolve_paragraph_forward(
+    rope: &Rope,
+    head: usize,
+    viewport: Viewport,
+    count: usize,
+) -> MotionOutcome {
+    let total_lines = rope.len_lines().max(1);
+    let mut line = rope.byte_to_line(head);
+    let mut hit_eof = false;
+
+    for _ in 0..count {
+        while line < total_lines && is_blank_line(rope, line) {
+            line = line.saturating_add(1);
+        }
+        while line < total_lines && !is_blank_line(rope, line) {
+            line = line.saturating_add(1);
+        }
+        if line >= total_lines {
+            hit_eof = true;
+            break;
+        }
+    }
+
+    if !hit_eof && line < total_lines {
+        let (target, _, _) = line_bounds(rope, line);
+        let col = char_col_on_line(rope, line, target);
+        let op_range = (target > head).then_some((head, target, false));
+        MotionOutcome {
+            cursor: target,
+            goal_column: Some(col),
+            viewport: ensure_cursor_visible(rope, viewport, target),
+            op_range,
+        }
+    } else {
+        let cursor = clamp_normal_cursor(rope, rope.len_bytes());
+        let cursor_line = rope.byte_to_line(cursor);
+        let col = char_col_on_line(rope, cursor_line, cursor);
+        let op_end = rope.len_bytes();
+        let op_range = (op_end > head).then_some((head, op_end, false));
+        MotionOutcome {
+            cursor,
+            goal_column: Some(col),
+            viewport: ensure_cursor_visible(rope, viewport, cursor),
+            op_range,
+        }
+    }
+}
+
+fn resolve_paragraph_backward(
+    rope: &Rope,
+    head: usize,
+    viewport: Viewport,
+    count: usize,
+) -> MotionOutcome {
+    let mut line = rope.byte_to_line(head);
+
+    for _ in 0..count {
+        if line == 0 {
+            break;
+        }
+        while line > 0 && is_blank_line(rope, line) {
+            line = line.saturating_sub(1);
+        }
+        while line > 0 && !is_blank_line(rope, line) {
+            line = line.saturating_sub(1);
+        }
+    }
+
+    let (cursor, _, _) = line_bounds(rope, line);
+    let col = char_col_on_line(rope, line, cursor);
+    let op_range = (cursor < head).then_some((cursor, head, false));
+    MotionOutcome {
+        cursor,
+        goal_column: Some(col),
+        viewport: ensure_cursor_visible(rope, viewport, cursor),
+        op_range,
+    }
+}
+
+fn resolve_viewport_motion(
+    rope: &Rope,
+    cur_line: usize,
+    viewport: Viewport,
+    motion: Motion,
+    count: usize,
+) -> MotionOutcome {
+    let total_lines = rope.len_lines().max(1);
+    let max_line = total_lines.saturating_sub(1);
+    let top = viewport.scroll_line.min(max_line);
+    let height = viewport.height_rows.max(1);
+    let visible_end = top.saturating_add(height.saturating_sub(1)).min(max_line);
+
+    let target_line = match motion {
+        Motion::ViewportTop => top.saturating_add(count.saturating_sub(1)).min(visible_end),
+        Motion::ViewportMiddle => top.saturating_add(visible_end.saturating_sub(top) / 2),
+        Motion::ViewportBottom => visible_end.saturating_sub(count.saturating_sub(1)).max(top),
+        _ => cur_line,
+    };
+
+    let cursor = first_non_blank_byte(rope, target_line, false);
+    let col = char_col_on_line(rope, target_line, cursor);
+    let (s, e, _) = linewise_span(rope, cur_line, target_line);
+    MotionOutcome {
+        cursor,
+        goal_column: Some(col),
+        viewport: ensure_cursor_visible(rope, viewport, cursor),
+        op_range: Some((s, e, true)),
+    }
+}
+
 fn resolve_find_forward(
     rope: &Rope,
     head: usize,
@@ -699,10 +1025,14 @@ fn resolve_find_forward(
     target: char,
     till: bool,
     count: usize,
+    skip_adjacent_till: bool,
 ) -> MotionOutcome {
     let (_, content_end, _) = line_bounds(rope, cur_line);
-    let start_char = rope.byte_to_char(next_char_byte(rope, head));
+    let mut start_char = rope.byte_to_char(next_char_byte(rope, head));
     let end_char = rope.byte_to_char(content_end);
+    if skip_adjacent_till && start_char < end_char && rope.get_char(start_char) == Some(target) {
+        start_char = start_char.saturating_add(1);
+    }
 
     let mut remaining = count;
     let mut found_char_idx = None;
@@ -750,10 +1080,17 @@ fn resolve_find_backward(
     target: char,
     till: bool,
     count: usize,
+    skip_adjacent_till: bool,
 ) -> MotionOutcome {
     let (line_start, _, _) = line_bounds(rope, cur_line);
     let start_char = rope.byte_to_char(line_start);
-    let head_char = rope.byte_to_char(head);
+    let mut head_char = rope.byte_to_char(head);
+    if skip_adjacent_till
+        && head_char > start_char
+        && rope.get_char(head_char.saturating_sub(1)) == Some(target)
+    {
+        head_char = head_char.saturating_sub(1);
+    }
 
     let mut remaining = count;
     let mut found_char_idx = None;

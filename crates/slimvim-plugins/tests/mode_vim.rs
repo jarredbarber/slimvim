@@ -1208,3 +1208,379 @@ fn tab_pages_ex_commands_and_gt_g_t_navigation() {
     type_str(&mut host, ":tabclose\n", 180);
     assert_eq!(host.workspace().tabs().len(), 1);
 }
+
+#[test]
+fn extended_word_motions_and_operators_utf8() {
+    let text = "foo.bar-🦀  baz!qux\n\n  é.π end";
+    let uri = Uri::mem("test/big_words.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, text);
+
+    // `W` skips punctuation as part of WORD -> lands on `'b'` of `baz!qux`
+    type_str(&mut host, "W", 10);
+    assert_eq!(active_sel(&host).head, "foo.bar-🦀  ".len());
+
+    // `E` moves to end of current WORD (`'x'` of `baz!qux`)
+    type_str(&mut host, "E", 20);
+    assert_eq!(active_sel(&host).head, "foo.bar-🦀  baz!qu".len());
+
+    // `2W` from start stops on empty line; `3W` crosses empty line and lands on `'é'`
+    type_str(&mut host, "gg02W", 30);
+    assert_eq!(active_sel(&host).head, "foo.bar-🦀  baz!qux\n".len());
+    type_str(&mut host, "W", 35);
+    assert_eq!(active_sel(&host).head, "foo.bar-🦀  baz!qux\n\n  ".len());
+
+    // `B` moves back to `'b'` of `baz!qux` (stopping on empty line first, like `b`)
+    type_str(&mut host, "B", 40);
+    assert_eq!(active_sel(&host).head, "foo.bar-🦀  baz!qux\n".len());
+    type_str(&mut host, "B", 50);
+    assert_eq!(active_sel(&host).head, "foo.bar-🦀  ".len());
+
+    // `ge` and `gE` from `'e'` of `end`
+    type_str(&mut host, "G$b", 60); // on `'e'` of `end`
+    type_str(&mut host, "ge", 70); // backward word-end -> `'π'`
+    assert_eq!(active_sel(&host).head, "foo.bar-🦀  baz!qux\n\n  é.".len());
+    type_str(&mut host, "gE", 80); // backward WORD-end across blank line -> `'x'` of `baz!qux`
+    assert_eq!(active_sel(&host).head, "foo.bar-🦀  baz!qu".len());
+
+    // `ge` inside a word moves to previous word end (`.` -> `é` -> `'x'`)
+    type_str(&mut host, "G$", 90); // on `'d'` of `end`
+    type_str(&mut host, "ge", 100); // `'π'`
+    assert_eq!(active_sel(&host).head, "foo.bar-🦀  baz!qux\n\n  é.".len());
+    type_str(&mut host, "ge", 110); // `'.'`
+    assert_eq!(active_sel(&host).head, "foo.bar-🦀  baz!qux\n\n  é".len());
+    type_str(&mut host, "ge", 120); // `'é'`
+    assert_eq!(active_sel(&host).head, "foo.bar-🦀  baz!qux\n\n  ".len());
+
+    // Operators `dW`, `cW`, `dE`, `dge`, `dgE` and Visual `vW`
+    let mut h2 = setup_host_with_text(
+        Uri::mem("test/big_ops.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "a.b c.d e.f",
+    );
+    type_str(&mut h2, "cWONE\x1b", 10);
+    assert_eq!(active_text(&h2), "ONE c.d e.f");
+    type_str(&mut h2, "0dW", 30);
+    assert_eq!(active_text(&h2), "c.d e.f");
+    type_str(&mut h2, "Wdge", 50); // from `'e'` of `e.f`, `dge` deletes `'d'`..=`'e'`
+    assert_eq!(active_text(&h2), "c..f");
+    type_str(&mut h2, "0vEd", 70);
+    assert_eq!(active_text(&h2), "");
+
+    let mut h3 = setup_host_with_text(
+        Uri::mem("test/big_ge.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "foo.bar baz",
+    );
+    type_str(&mut h3, "WdgE", 10); // from `'b'` of `baz`, `dgE` deletes `'r'` of `foo.bar` through `'b'`
+    assert_eq!(active_text(&h3), "foo.baaz");
+}
+
+#[test]
+fn matching_bracket_percent_motion_operators_and_visual_utf8() {
+    let text = "fn f(x: Vec<Option<🦀>>) {\n  let a = [1, (2 + 3)];\n}";
+    let uri = Uri::mem("test/percent.rs").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, text);
+
+    // Cursor at col 0 (`'f'`), `%` scans forward on line to `'('` and jumps to matching `')'` before ` {`
+    type_str(&mut host, "%", 10);
+    let outer_close_paren = "fn f(x: Vec<Option<🦀>>".len();
+    assert_eq!(active_sel(&host).head, outer_close_paren);
+
+    // `%` again jumps back to opening `'('`
+    type_str(&mut host, "%", 20);
+    assert_eq!(active_sel(&host).head, "fn f".len());
+
+    // Jump to `<` of `Vec<...>`, `%` jumps to outer `>`
+    type_str(&mut host, "f<%", 30);
+    assert_eq!(active_sel(&host).head, "fn f(x: Vec<Option<🦀>".len());
+
+    // Jump to `{` at end of line 0, `%` jumps to `}` on line 2
+    type_str(&mut host, "f{%", 40);
+    assert_eq!(active_sel(&host).head, text.len() - 1);
+
+    // `%` on line with no brackets is a no-op
+    let mut no_br = setup_host_with_text(
+        Uri::mem("test/nobr.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "no brackets here",
+    );
+    type_str(&mut no_br, "d%", 10);
+    assert_eq!(active_text(&no_br), "no brackets here");
+
+    // `d%`, `c%`, `y%`, and Visual `v%d`
+    let mut h2 = setup_host_with_text(
+        Uri::mem("test/percent_ops.rs").unwrap_or_else(|e| panic!("uri: {e}")),
+        "pre(🦀[1])post",
+    );
+    type_str(&mut h2, "f)d%", 10); // backward from `')'` deletes `(🦀[1])`
+    assert_eq!(active_text(&h2), "prepost");
+
+    let mut h3 = setup_host_with_text(
+        Uri::mem("test/percent_ops2.rs").unwrap_or_else(|e| panic!("uri: {e}")),
+        "pre(🦀)post",
+    );
+    type_str(&mut h3, "c%X\x1b", 10); // from col 0, scans forward to `(` and replaces `pre(🦀)` with `X`
+    assert_eq!(active_text(&h3), "Xpost");
+
+    let mut h4 = setup_host_with_text(
+        Uri::mem("test/percent_vis.rs").unwrap_or_else(|e| panic!("uri: {e}")),
+        "a[b[c]]d",
+    );
+    type_str(&mut h4, "f[v%d", 10);
+    assert_eq!(active_text(&h4), "ad");
+}
+
+#[test]
+fn paragraph_motions_braces_counts_operators_and_visual() {
+    let text = "p1_a\np1_b\n\np2_a 🦀\n\n\np3_a\np3_b";
+    let uri = Uri::mem("test/para.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, text);
+
+    // `}` jumps to blank line 2
+    type_str(&mut host, "}", 10);
+    assert_eq!(active_sel(&host).head, "p1_a\np1_b\n".len());
+
+    // `}` again skips blank line 2 + p2_a and lands on blank line 4
+    type_str(&mut host, "}", 20);
+    assert_eq!(active_sel(&host).head, "p1_a\np1_b\n\np2_a 🦀\n".len());
+
+    // `}` again skips blank lines 4..5 + p3_a + p3_b and lands at last char of buffer
+    type_str(&mut host, "}", 30);
+    assert_eq!(active_sel(&host).head, text.len() - 1);
+
+    // `2{` from end jumps back 2 paragraphs to blank line 2
+    type_str(&mut host, "2{", 40);
+    assert_eq!(active_sel(&host).head, "p1_a\np1_b\n".len());
+
+    // `{` from blank line 2 jumps to start of buffer (0)
+    type_str(&mut host, "{", 50);
+    assert_eq!(active_sel(&host).head, 0);
+
+    // Operators `d}` and `d{` and Visual `v}`
+    type_str(&mut host, "d}", 60);
+    assert_eq!(active_text(&host), "\np2_a 🦀\n\n\np3_a\np3_b");
+
+    type_str(&mut host, "G0d{", 70);
+    assert_eq!(active_text(&host), "\np2_a 🦀\n\np3_b");
+
+    let mut h2 = setup_host_with_text(
+        Uri::mem("test/para_vis.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "aa\nbb\n\ncc",
+    );
+    type_str(&mut h2, "V}d", 10);
+    assert_eq!(active_text(&h2), "cc");
+}
+
+#[test]
+fn repeat_char_find_semicolon_and_comma_with_counts_operators_and_visual() {
+    let text = "a_b_🦀_c_d";
+    let uri = Uri::mem("test/find_repeat.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, text);
+
+    // `;` with no prior search is a safe no-op
+    type_str(&mut host, ";,", 10);
+    assert_eq!(active_sel(&host).head, 0);
+
+    // `f_` -> first `_` (byte 1), `;` -> second `_` (byte 3), `;` -> third `_` (byte 8 after `🦀`), `,` -> back to byte 3
+    type_str(&mut host, "f_", 20);
+    assert_eq!(active_sel(&host).head, 1);
+    type_str(&mut host, ";", 30);
+    assert_eq!(active_sel(&host).head, 3);
+    type_str(&mut host, ";", 40);
+    assert_eq!(active_sel(&host).head, "a_b_🦀".len());
+    type_str(&mut host, ",", 50);
+    assert_eq!(active_sel(&host).head, 3);
+
+    // `t_` from 0 stays on `'a'`, `;` advances past adjacent `'_'` to `'b'` (byte 2), `2;` skips to `'c'` (byte 9)
+    type_str(&mut host, "0t_", 60);
+    assert_eq!(active_sel(&host).head, 0);
+    type_str(&mut host, ";", 70);
+    assert_eq!(active_sel(&host).head, 2);
+    type_str(&mut host, ";", 80);
+    assert_eq!(active_sel(&host).head, 4); // `'🦀'` before third `'_'`
+    type_str(&mut host, "0t_2;", 90);
+    assert_eq!(active_sel(&host).head, 4);
+
+    // `d;` and `2,` with operators
+    let mut h2 = setup_host_with_text(
+        Uri::mem("test/find_ops.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "1-2-3-4-5",
+    );
+    type_str(&mut h2, "f-d;", 10); // finds first `-` (1), `d;` deletes `-2-`
+    assert_eq!(active_text(&h2), "13-4-5");
+    type_str(&mut h2, "$2,", 30); // `,` reverses `f-` to backward: 2nd `-` from end is byte 2 (`-` after 3)
+    assert_eq!(active_sel(&h2).head, 2);
+    type_str(&mut h2, "$d,", 40); // from `'5'`, `d,` deletes `"-5"`? Wait: backward `F-` is exclusive of `'5'`, deletes `"-"` leaving `"13-45"`
+    assert_eq!(active_text(&h2), "13-45");
+
+    // Visual `v;`
+    let mut h3 = setup_host_with_text(
+        Uri::mem("test/find_vis.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "x:y:z",
+    );
+    type_str(&mut h3, "f:0v;d", 10);
+    assert_eq!(active_text(&h3), "y:z");
+}
+
+#[test]
+fn viewport_scroll_zz_zt_zb_and_relative_motions_h_m_l() {
+    let uri = Uri::mem("test/viewport.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut text = String::new();
+    for i in 0..80 {
+        if i > 0 {
+            text.push('\n');
+        }
+        text.push_str(&format!("  line_{i:02}"));
+    }
+    let mut host = setup_host_with_text(uri, &text);
+    // Default Viewport height_rows = 24
+    // Move to line 40 (1-based `41G`)
+    type_str(&mut host, "41G", 10);
+    let vp_scroll = |h: &HostBootstrap| {
+        h.workspace()
+            .active_view()
+            .map(|v| v.viewport.scroll_line)
+            .unwrap_or(999)
+    };
+    let cur_line = |h: &HostBootstrap| {
+        h.workspace()
+            .active_view()
+            .and_then(|v| {
+                h.workspace()
+                    .buffer(v.buffer_id)
+                    .map(|b| b.rope().byte_to_line(active_sel(h).head))
+            })
+            .unwrap_or(999)
+    };
+    assert_eq!(cur_line(&host), 40);
+
+    // `zt` puts line 40 at top (`scroll_line = 40`)
+    type_str(&mut host, "zt", 20);
+    assert_eq!(vp_scroll(&host), 40);
+    assert_eq!(cur_line(&host), 40);
+
+    // `zz` centers line 40 (`scroll_line = 40 - 24/2 = 28`)
+    type_str(&mut host, "zz", 30);
+    assert_eq!(vp_scroll(&host), 28);
+    assert_eq!(cur_line(&host), 40);
+
+    // `zb` puts line 40 at bottom (`scroll_line = 40 - (24 - 1) = 17`)
+    type_str(&mut host, "zb", 40);
+    assert_eq!(vp_scroll(&host), 17);
+    assert_eq!(cur_line(&host), 40);
+
+    // With scroll_line = 17 and height_rows = 24, visible lines are 17..=40:
+    // `H` -> line 17 (first non-blank), `3H` -> line 19, `M` -> line 28 (17 + 23/2), `L` -> line 40, `3L` -> line 38
+    type_str(&mut host, "H", 50);
+    assert_eq!(cur_line(&host), 17);
+    assert_eq!(
+        active_sel(&host).head,
+        host.workspace()
+            .active_view()
+            .and_then(|v| host.workspace().buffer(v.buffer_id).map(|b| b.rope().line_to_byte(17) + 2))
+            .unwrap_or(0)
+    );
+    type_str(&mut host, "3H", 60);
+    assert_eq!(cur_line(&host), 19);
+    type_str(&mut host, "M", 70);
+    assert_eq!(cur_line(&host), 28);
+    type_str(&mut host, "L", 80);
+    assert_eq!(cur_line(&host), 40);
+    type_str(&mut host, "3L", 90);
+    assert_eq!(cur_line(&host), 38);
+
+    // `dH` deletes linewise from line 38 up through line 17 (22 lines)
+    type_str(&mut host, "dH", 100);
+    let remaining_lines = host
+        .workspace()
+        .active_view()
+        .and_then(|v| host.workspace().buffer(v.buffer_id).map(|b| b.rope().len_lines()))
+        .unwrap_or(0);
+    assert_eq!(remaining_lines, 80 - 22);
+
+    // `vL` selects down to bottom of viewport
+    type_str(&mut host, "ggztvL", 110);
+    assert_eq!(host.active_mode(), "visual");
+    assert_eq!(cur_line(&host), 23);
+}
+
+#[test]
+fn extended_text_objects_bigword_backtick_angles_sentence_paragraph_tag_utf8() {
+    // 1. `iW` / `aW`
+    let mut h_w = setup_host_with_text(
+        Uri::mem("test/obj_bigword.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "foo.bar-🦀 baz",
+    );
+    type_str(&mut h_w, "ciWNEW\x1b", 10);
+    assert_eq!(active_text(&h_w), "NEW baz");
+    type_str(&mut h_w, "daW", 30);
+    assert_eq!(active_text(&h_w), "baz");
+
+    // 2. `i\`` / `a\``
+    let mut h_bt = setup_host_with_text(
+        Uri::mem("test/obj_bt.md").unwrap_or_else(|e| panic!("uri: {e}")),
+        "run `cargo test 🦀` now",
+    );
+    type_str(&mut h_bt, "fcci`fmt\x1b", 10);
+    assert_eq!(active_text(&h_bt), "run `fmt` now");
+    type_str(&mut h_bt, "da`", 30);
+    assert_eq!(active_text(&h_bt), "run  now");
+
+    // 3. `i<` / `a<` / `i>` / `a>` (nested + count + Visual)
+    let mut h_ang = setup_host_with_text(
+        Uri::mem("test/obj_ang.rs").unwrap_or_else(|e| panic!("uri: {e}")),
+        "type T = Vec<Option<🦀>>;",
+    );
+    type_str(&mut h_ang, "f🦀2di<", 10);
+    assert_eq!(active_text(&h_ang), "type T = Vec<>;");
+    type_str(&mut h_ang, "u", 20);
+    type_str(&mut h_ang, "f🦀da>", 30); // inside `<🦀>` -> `Option`
+    assert_eq!(active_text(&h_ang), "type T = Vec<Option>;");
+
+    // 4. `is` / `as` (sentences, multi-line, !/?, quotes, UTF-8)
+    let mut h_sent = setup_host_with_text(
+        Uri::mem("test/obj_sent.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "First sentence! \"Second?\" Third\nline 🦀. Last.",
+    );
+    type_str(&mut h_sent, "das", 10);
+    assert_eq!(active_text(&h_sent), "\"Second?\" Third\nline 🦀. Last.");
+    type_str(&mut h_sent, "dis", 20);
+    assert_eq!(active_text(&h_sent), " Third\nline 🦀. Last.");
+    type_str(&mut h_sent, "jfLdas", 30); // last sentence with no trailing ws deletes leading space too
+    assert_eq!(active_text(&h_sent), " Third\nline 🦀.");
+    type_str(&mut h_sent, "gg0cisREPLACED\x1b", 40);
+    assert_eq!(active_text(&h_sent), " REPLACED");
+
+    // 5. `ip` / `ap` (paragraphs, linewise operators, Visual, UTF-8)
+    let mut h_para = setup_host_with_text(
+        Uri::mem("test/obj_para.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "p1_a\np1_b 🦀\n\np2_a\n\np3_a",
+    );
+    type_str(&mut h_para, "dip", 10);
+    assert_eq!(active_text(&h_para), "\np2_a\n\np3_a");
+    type_str(&mut h_para, "u", 20);
+    type_str(&mut h_para, "dap", 30);
+    assert_eq!(active_text(&h_para), "p2_a\n\np3_a");
+    type_str(&mut h_para, "Gdap", 40); // last paragraph without trailing blank line deletes preceding blank line
+    assert_eq!(active_text(&h_para), "p2_a");
+
+    let mut h_para_vis = setup_host_with_text(
+        Uri::mem("test/obj_para_vis.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "aa\nbb\n\ncc",
+    );
+    type_str(&mut h_para_vis, "vipd", 10);
+    assert_eq!(active_text(&h_para_vis), "\ncc");
+
+    // 6. `it` / `at` (balanced HTML/XML tags, nested, attributes, self-closing, UTF-8)
+    let mut h_tag = setup_host_with_text(
+        Uri::mem("test/obj_tag.html").unwrap_or_else(|e| panic!("uri: {e}")),
+        "<div class=\"a>b\"><p>hi <br/>🦀</p></div>",
+    );
+    type_str(&mut h_tag, "fhdit", 10);
+    assert_eq!(active_text(&h_tag), "<div class=\"a>b\"><p></p></div>");
+    type_str(&mut h_tag, "u", 20);
+    type_str(&mut h_tag, "fhd2it", 30);
+    assert_eq!(active_text(&h_tag), "<div class=\"a>b\"></div>");
+    type_str(&mut h_tag, "u", 40);
+    type_str(&mut h_tag, "fhdat", 50);
+    assert_eq!(active_text(&h_tag), "<div class=\"a>b\"></div>");
+    type_str(&mut h_tag, "vatd", 60);
+    assert_eq!(active_text(&h_tag), "");
+}
