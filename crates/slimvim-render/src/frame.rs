@@ -1,6 +1,11 @@
 use rustybuzz::UnicodeBuffer;
-use slimvim_core::{Buffer, Selection, ViewState, VisualRow, Workspace};
+use slimvim_core::{
+    Buffer, Decoration, DecorationKind, Selection, SplitDirection, SplitNode, ViewId, ViewState,
+    VisualProjection, VisualRow, Workspace,
+};
+use slimvim_plugins::{OverlayKind, OverlaySpec, ResolvedTheme};
 use slimvim_protocol::{RgbaColor, ThemeTokens};
+use slimvim_syntax::HighlightSpan;
 
 use crate::atlas::{GlyphAtlas, GlyphKey};
 use crate::primitives::{
@@ -17,44 +22,23 @@ pub const GLYPH_STRIDE_FLOATS: usize = 12;
 
 const TAB_WIDTH: usize = 4;
 
+/// Layer classification consumed by `WebGL2View` and native `wgpu` compositors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResolvedTheme {
-    pub bg: RgbaColor,
-    pub fg: RgbaColor,
-    pub selection: RgbaColor,
-    pub cursor: RgbaColor,
-    pub gutter_fg: RgbaColor,
-    pub gutter_bg: RgbaColor,
-    pub line_highlight: RgbaColor,
-    pub status_bg: RgbaColor,
-    pub status_fg: RgbaColor,
+#[repr(u8)]
+pub enum LayerKind {
+    Pane = 1,
+    Status = 2,
+    Overlay = 3,
 }
 
-impl ResolvedTheme {
-    #[must_use]
-    pub fn from_tokens(tokens: &ThemeTokens) -> Self {
-        let bg = RgbaColor::parse_hex(&tokens.background).unwrap_or(RgbaColor::rgb(0x16, 0x18, 0x1d));
-        let fg = RgbaColor::parse_hex(&tokens.foreground).unwrap_or(RgbaColor::rgb(0xe4, 0xe7, 0xef));
-        Self {
-            bg,
-            fg,
-            selection: RgbaColor::parse_hex(&tokens.selection)
-                .unwrap_or(RgbaColor::rgb(0x2d, 0x3b, 0x59)),
-            cursor: RgbaColor::parse_hex(&tokens.cursor)
-                .unwrap_or(RgbaColor::rgb(0xf6, 0xc1, 0x77)),
-            gutter_fg: RgbaColor::parse_hex(&tokens.gutter_fg)
-                .unwrap_or(RgbaColor::rgb(0x6e, 0x76, 0x81)),
-            gutter_bg: RgbaColor::parse_hex(&tokens.gutter_bg).unwrap_or(bg),
-            line_highlight: RgbaColor::parse_hex(&tokens.line_highlight)
-                .unwrap_or(RgbaColor::rgb(0x1f, 0x23, 0x2b)),
-            status_bg: RgbaColor::parse_hex(&tokens.status_bg)
-                .unwrap_or(RgbaColor::rgb(0x1f, 0x23, 0x2b)),
-            status_fg: RgbaColor::parse_hex(&tokens.status_fg)
-                .unwrap_or(RgbaColor::rgb(0xc7, 0xcd, 0xd9)),
-        }
-    }
+/// Contiguous instance slice inside `RenderFrame`'s packed GPU buffers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InstanceRange {
+    pub start: usize,
+    pub count: usize,
 }
 
+/// Scissor / layout rectangle in top-left physical canvas pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RenderClipRect {
     pub x: f32,
@@ -63,13 +47,192 @@ pub struct RenderClipRect {
     pub h: f32,
 }
 
+/// One scissored rendering layer (`Pane`, `Status`, or `Overlay`) with its buffer slices.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderLayer {
+    pub kind: LayerKind,
+    pub view_id: Option<u64>,
+    pub is_active: bool,
+    pub clip_rect: RenderClipRect,
+    pub bg: InstanceRange,
+    pub glyph: InstanceRange,
+    pub primitive: InstanceRange,
+    pub overlay: InstanceRange,
+}
+
+/// Pixel bounds assigned to a leaf `ViewId` by `compute_split_layout`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneRect {
+    pub view_id: ViewId,
+    pub rect: RenderClipRect,
+}
+
+/// Result of recursively solving a `Workspace` split tree into pane and divider quads.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SplitLayout {
+    pub panes: Vec<PaneRect>,
+    pub dividers: Vec<RenderClipRect>,
+}
+
+/// Pointer/wheel hit-test target resolved via `VisualProjection::visual_to_logical`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HitTarget {
+    pub view_id: ViewId,
+    pub logical_line: usize,
+    pub byte_col: usize,
+    pub char_col: usize,
+    pub visual_row: usize,
+    pub in_gutter: bool,
+}
+
+/// Dynamic editor UI state passed into `RenderFrame::rebuild_with_context`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameContext<'a> {
+    pub active_mode: &'a str,
+    pub pending_operator: Option<&'a str>,
+    pub status_message: Option<&'a str>,
+    pub active_overlay: Option<&'a OverlaySpec>,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PaneGeometry {
+    view_id: ViewId,
+    rect: RenderClipRect,
+    gutter_cols: usize,
+    text_cols: usize,
+    text_rows: usize,
+    scroll_col: usize,
+    projection: VisualProjection,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResolvedHighlightSpan {
+    start_byte: usize,
+    end_byte: usize,
+    color: RgbaColor,
+    order: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CursorShape {
+    Block,
+    Beam,
+    Underline,
+}
+
+/// Recursively solve a `SplitNode` tree into leaf `PaneRect`s and divider quads.
+#[must_use]
+pub fn compute_split_layout(
+    root: Option<&SplitNode>,
+    bounds: RenderClipRect,
+    divider_px: f32,
+) -> SplitLayout {
+    let mut layout = SplitLayout::default();
+    if let Some(node) = root {
+        solve_split_node(node, bounds, divider_px.max(0.0), &mut layout);
+    }
+    layout
+}
+
+fn solve_split_node(
+    node: &SplitNode,
+    bounds: RenderClipRect,
+    divider_px: f32,
+    out: &mut SplitLayout,
+) {
+    match node {
+        SplitNode::Leaf { view_id } => {
+            out.panes.push(PaneRect {
+                view_id: *view_id,
+                rect: bounds,
+            });
+        }
+        SplitNode::Split {
+            direction,
+            ratio_milli,
+            first,
+            second,
+        } => {
+            let ratio = (f32::from(*ratio_milli) / 1000.0).clamp(0.1, 0.9);
+            match direction {
+                SplitDirection::Vertical => {
+                    let div = if bounds.w > divider_px + 2.0 {
+                        divider_px
+                    } else {
+                        0.0
+                    };
+                    let avail = (bounds.w - div).max(2.0);
+                    let w1 = (avail * ratio).round().clamp(1.0, (avail - 1.0).max(1.0));
+                    let w2 = (avail - w1).max(1.0);
+                    let first_rect = RenderClipRect {
+                        x: bounds.x,
+                        y: bounds.y,
+                        w: w1,
+                        h: bounds.h,
+                    };
+                    let second_rect = RenderClipRect {
+                        x: bounds.x + w1 + div,
+                        y: bounds.y,
+                        w: w2,
+                        h: bounds.h,
+                    };
+                    if div > 0.0 {
+                        out.dividers.push(RenderClipRect {
+                            x: bounds.x + w1,
+                            y: bounds.y,
+                            w: div,
+                            h: bounds.h,
+                        });
+                    }
+                    solve_split_node(first, first_rect, divider_px, out);
+                    solve_split_node(second, second_rect, divider_px, out);
+                }
+                SplitDirection::Horizontal => {
+                    let div = if bounds.h > divider_px + 2.0 {
+                        divider_px
+                    } else {
+                        0.0
+                    };
+                    let avail = (bounds.h - div).max(2.0);
+                    let h1 = (avail * ratio).round().clamp(1.0, (avail - 1.0).max(1.0));
+                    let h2 = (avail - h1).max(1.0);
+                    let first_rect = RenderClipRect {
+                        x: bounds.x,
+                        y: bounds.y,
+                        w: bounds.w,
+                        h: h1,
+                    };
+                    let second_rect = RenderClipRect {
+                        x: bounds.x,
+                        y: bounds.y + h1 + div,
+                        w: bounds.w,
+                        h: h2,
+                    };
+                    if div > 0.0 {
+                        out.dividers.push(RenderClipRect {
+                            x: bounds.x,
+                            y: bounds.y + h1,
+                            w: bounds.w,
+                            h: div,
+                        });
+                    }
+                    solve_split_node(first, first_rect, divider_px, out);
+                    solve_split_node(second, second_rect, divider_px, out);
+                }
+            }
+        }
+    }
+}
+
 /// Packed GPU instance buffers and metadata produced for one rendered frame.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct RenderFrame {
     pub bg_instances: Vec<f32>,
     pub glyph_instances: Vec<f32>,
     pub primitive_instances: Vec<f32>,
     pub overlay_instances: Vec<f32>,
+    pub layers: Vec<RenderLayer>,
     pub clip_rect: RenderClipRect,
     pub default_bg_rgba: [f32; 4],
     pub default_fg_rgba: [f32; 4],
@@ -79,6 +242,8 @@ pub struct RenderFrame {
     pub row_texts: Vec<String>,
     pub cursor_visual_row: Option<usize>,
     pub cursor_visual_col: Option<usize>,
+    status_line_text: String,
+    pane_geometries: Vec<PaneGeometry>,
 }
 
 impl RenderFrame {
@@ -125,8 +290,74 @@ impl RenderFrame {
         total_cols.saturating_sub(gutter_cols).max(1)
     }
 
-    /// Rebuild flat GPU instance buffers for the active `Workspace` view using
-    /// `ThemeTokens` and `GlyphAtlas`. Retries up to 3 times if rasterization grows the atlas.
+    /// Returns the formatted status line from the most recent `rebuild*` call.
+    #[must_use]
+    pub fn status_text(&self) -> &str {
+        &self.status_line_text
+    }
+
+    /// Returns the pixel rectangle of `view_id` in the most recent frame.
+    #[must_use]
+    pub fn pane_rect(&self, view_id: ViewId) -> Option<RenderClipRect> {
+        self.pane_geometries
+            .iter()
+            .find(|p| p.view_id == view_id)
+            .map(|p| p.rect)
+    }
+
+    /// Returns `(text_cols, text_rows)` of `view_id` in the most recent frame.
+    #[must_use]
+    pub fn pane_text_dims(&self, view_id: ViewId) -> Option<(usize, usize)> {
+        self.pane_geometries
+            .iter()
+            .find(|p| p.view_id == view_id)
+            .map(|p| (p.text_cols, p.text_rows))
+    }
+
+    /// Returns all `(view_id, text_cols, text_rows)` computed for splits in the most recent frame.
+    #[must_use]
+    pub fn all_pane_text_dims(&self) -> Vec<(ViewId, usize, usize)> {
+        self.pane_geometries
+            .iter()
+            .map(|p| (p.view_id, p.text_cols, p.text_rows))
+            .collect()
+    }
+
+    /// Hit-test physical canvas pixel `(x_px, y_px)` against the rendered split panes.
+    #[must_use]
+    pub fn hit_test(
+        &self,
+        workspace: &Workspace,
+        x_px: f32,
+        y_px: f32,
+        cell_width: f32,
+        cell_height: f32,
+    ) -> Option<HitTarget> {
+        let pane = self.pane_geometries.iter().find(|p| {
+            x_px >= p.rect.x
+                && x_px < p.rect.x + p.rect.w
+                && y_px >= p.rect.y
+                && y_px < p.rect.y + p.rect.h
+        })?;
+        hit_test_pane(workspace, pane, x_px, y_px, cell_width, cell_height)
+    }
+
+    /// Hit-test physical canvas pixel `(x_px, y_px)` clamped to a specific `ViewId` pane (for pointer drags).
+    #[must_use]
+    pub fn hit_test_view(
+        &self,
+        workspace: &Workspace,
+        view_id: ViewId,
+        x_px: f32,
+        y_px: f32,
+        cell_width: f32,
+        cell_height: f32,
+    ) -> Option<HitTarget> {
+        let pane = self.pane_geometries.iter().find(|p| p.view_id == view_id)?;
+        hit_test_pane(workspace, pane, x_px, y_px, cell_width, cell_height)
+    }
+
+    /// Rebuild flat GPU instance buffers for `workspace` using `ThemeTokens` and default context.
     pub fn rebuild(
         &mut self,
         workspace: &Workspace,
@@ -135,9 +366,29 @@ impl RenderFrame {
         width_px: u32,
         height_px: u32,
     ) {
-        let resolved = ResolvedTheme::from_tokens(theme);
-        self.default_bg_rgba = resolved.bg.to_f32_array();
-        self.default_fg_rgba = resolved.fg.to_f32_array();
+        let resolved = ResolvedTheme::from_tokens(theme).unwrap_or_default();
+        self.rebuild_with_context(
+            workspace,
+            &resolved,
+            &FrameContext::default(),
+            atlas,
+            width_px,
+            height_px,
+        );
+    }
+
+    /// Rebuild layered GPU instance buffers for all split panes, status bar, and active overlay.
+    pub fn rebuild_with_context(
+        &mut self,
+        workspace: &Workspace,
+        theme: &ResolvedTheme,
+        ctx: &FrameContext<'_>,
+        atlas: &mut GlyphAtlas,
+        width_px: u32,
+        height_px: u32,
+    ) {
+        self.default_bg_rgba = theme.background.to_f32_array();
+        self.default_fg_rgba = theme.foreground.to_f32_array();
 
         let (total_cols, total_rows) =
             Self::grid_dimensions(width_px, height_px, atlas.cell_width, atlas.cell_height);
@@ -156,22 +407,39 @@ impl RenderFrame {
             self.glyph_instances.clear();
             self.primitive_instances.clear();
             self.overlay_instances.clear();
+            self.layers.clear();
             self.row_texts.clear();
+            self.pane_geometries.clear();
+            self.status_line_text.clear();
             self.cursor_visual_row = None;
             self.cursor_visual_col = None;
             self.gutter_cols = 0;
 
-            if self.rebuild_pass(workspace, resolved, atlas, total_cols, total_rows, start_gen) {
+            if self.rebuild_pass(
+                workspace,
+                theme,
+                ctx,
+                atlas,
+                width_px,
+                height_px,
+                total_cols,
+                total_rows,
+                start_gen,
+            ) {
                 return;
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rebuild_pass(
         &mut self,
         workspace: &Workspace,
-        theme: ResolvedTheme,
+        theme: &ResolvedTheme,
+        ctx: &FrameContext<'_>,
         atlas: &mut GlyphAtlas,
+        width_px: u32,
+        height_px: u32,
         total_cols: usize,
         total_rows: usize,
         start_gen: u64,
@@ -191,79 +459,386 @@ impl RenderFrame {
         let mut row_cells: Vec<RenderCell> = Vec::with_capacity(total_cols);
 
         let text_rows = Self::text_rows_for_total_rows(total_rows);
-
-        let Some(active_view) = workspace.active_view() else {
-            return true;
+        let text_area_h = if total_rows >= 2 {
+            (text_rows as f32 * ch).min(height_px as f32).max(ch)
+        } else {
+            height_px as f32
         };
-        let Some(buffer) = workspace.buffer(active_view.buffer_id) else {
-            return true;
-        };
-
-        let line_count = buffer.len_lines().max(1);
-        let line_digits = digits_count(line_count);
-        let gutter_cols = Self::gutter_cols_for_line_count(total_cols, line_count);
-        self.gutter_cols = gutter_cols;
-        let text_cols = total_cols.saturating_sub(gutter_cols).max(1);
-
-        let mut proj_view = active_view.clone();
-        proj_view.viewport.width_cols = text_cols;
-        proj_view.viewport.height_rows = text_rows;
-        let projection = proj_view.project_viewport(buffer);
-
-        let primary_sel = active_view.selections().primary();
-        let cursor_byte = primary_sel.head.min(buffer.len_bytes());
-        let (cursor_line, _) = buffer.utf8_byte_to_line_col_utf8(cursor_byte);
-
-        // Paint gutter background band across text rows
-        if gutter_cols > 0 && theme.gutter_bg != theme.bg {
-            let c = theme.gutter_bg.to_f32_array();
-            self.bg_instances.extend_from_slice(&[
-                0.0,
-                0.0,
-                gutter_cols as f32 * cw,
-                text_rows as f32 * ch,
-                c[0],
-                c[1],
-                c[2],
-                c[3],
-            ]);
-        }
+        let divider_px = (atlas.font_size_px * 0.14).round().clamp(1.0, 3.0);
 
         let primary_arc = atlas.primary_bytes();
         let fallback_arc = atlas.fallback_bytes();
         let faces = ShapeFaces::from_bytes(&primary_arc, fallback_arc.as_deref());
 
+        let split_area = RenderClipRect {
+            x: 0.0,
+            y: 0.0,
+            w: width_px as f32,
+            h: text_area_h,
+        };
+        let mut split_layout =
+            compute_split_layout(workspace.root_split(), split_area, divider_px);
+        if split_layout.panes.is_empty()
+            && let Some(active_view) = workspace.active_view()
+        {
+            split_layout.panes.push(PaneRect {
+                view_id: active_view.id,
+                rect: split_area,
+            });
+        }
+
+        let multi_pane = split_layout.panes.len() > 1;
+        let active_view_id = workspace.active_view_id();
+
+        for pane in &split_layout.panes {
+            let Some(view) = workspace.view(pane.view_id) else {
+                continue;
+            };
+            let Some(buffer) = workspace.buffer(view.buffer_id) else {
+                continue;
+            };
+            let is_active = active_view_id == Some(pane.view_id);
+
+            let bg_start = self.bg_instances.len() / QUAD_STRIDE_FLOATS;
+            let glyph_start = self.glyph_instances.len() / GLYPH_STRIDE_FLOATS;
+            let prim_start = self.primitive_instances.len() / crate::primitives::PRIMITIVE_STRIDE_FLOATS;
+            let ov_start = self.overlay_instances.len() / QUAD_STRIDE_FLOATS;
+
+            if !self.render_pane(
+                pane,
+                view,
+                buffer,
+                is_active,
+                multi_pane,
+                theme,
+                ctx,
+                atlas,
+                &faces,
+                &prim_metrics,
+                &mut row_cells,
+                &mut scratch_buf,
+                &mut placements,
+                start_gen,
+            ) {
+                return false;
+            }
+
+            self.layers.push(RenderLayer {
+                kind: LayerKind::Pane,
+                view_id: Some(pane.view_id.0),
+                is_active,
+                clip_rect: pane.rect,
+                bg: InstanceRange {
+                    start: bg_start,
+                    count: (self.bg_instances.len() / QUAD_STRIDE_FLOATS).saturating_sub(bg_start),
+                },
+                glyph: InstanceRange {
+                    start: glyph_start,
+                    count: (self.glyph_instances.len() / GLYPH_STRIDE_FLOATS)
+                        .saturating_sub(glyph_start),
+                },
+                primitive: InstanceRange {
+                    start: prim_start,
+                    count: (self.primitive_instances.len()
+                        / crate::primitives::PRIMITIVE_STRIDE_FLOATS)
+                        .saturating_sub(prim_start),
+                },
+                overlay: InstanceRange {
+                    start: ov_start,
+                    count: (self.overlay_instances.len() / QUAD_STRIDE_FLOATS)
+                        .saturating_sub(ov_start),
+                },
+            });
+        }
+
+        // Status & divider chrome layer
+        {
+            let bg_start = self.bg_instances.len() / QUAD_STRIDE_FLOATS;
+            let glyph_start = self.glyph_instances.len() / GLYPH_STRIDE_FLOATS;
+            let prim_start =
+                self.primitive_instances.len() / crate::primitives::PRIMITIVE_STRIDE_FLOATS;
+            let ov_start = self.overlay_instances.len() / QUAD_STRIDE_FLOATS;
+
+            let div_color = RgbaColor::new(theme.gutter_fg.r, theme.gutter_fg.g, theme.gutter_fg.b, 110)
+                .to_f32_array();
+            for div in &split_layout.dividers {
+                push_quad(&mut self.bg_instances, div.x, div.y, div.w, div.h, div_color);
+            }
+
+            if total_rows >= 2 {
+                let status_y = text_rows as f32 * ch;
+                let sbg = theme.status_bg.to_f32_array();
+                push_quad(
+                    &mut self.bg_instances,
+                    0.0,
+                    status_y,
+                    width_px as f32,
+                    ch,
+                    sbg,
+                );
+
+                let status_text = format_status_line(workspace, ctx, total_cols);
+                self.status_line_text = status_text.clone();
+                row_cells.clear();
+                for (col_idx, ch_item) in status_text.chars().take(total_cols).enumerate() {
+                    let fg = if col_idx < 10 && !ctx.active_mode.is_empty() {
+                        theme.cursor
+                    } else {
+                        theme.status_fg
+                    };
+                    row_cells.push(RenderCell {
+                        text: ch_item.to_string(),
+                        fg,
+                        bg: theme.status_bg,
+                        sp: fg,
+                        bold: false,
+                        italic: false,
+                        underline: UnderlineStyle::None,
+                        strikethrough: false,
+                    });
+                }
+                if !self.emit_cells_row(
+                    &row_cells,
+                    0.0,
+                    status_y,
+                    cw,
+                    ch,
+                    baseline,
+                    0,
+                    theme.status_bg,
+                    theme.status_bg,
+                    &prim_metrics,
+                    None,
+                    atlas,
+                    &faces,
+                    &mut scratch_buf,
+                    &mut placements,
+                    start_gen,
+                ) {
+                    return false;
+                }
+            }
+
+            self.layers.push(RenderLayer {
+                kind: LayerKind::Status,
+                view_id: None,
+                is_active: false,
+                clip_rect: self.clip_rect,
+                bg: InstanceRange {
+                    start: bg_start,
+                    count: (self.bg_instances.len() / QUAD_STRIDE_FLOATS).saturating_sub(bg_start),
+                },
+                glyph: InstanceRange {
+                    start: glyph_start,
+                    count: (self.glyph_instances.len() / GLYPH_STRIDE_FLOATS)
+                        .saturating_sub(glyph_start),
+                },
+                primitive: InstanceRange {
+                    start: prim_start,
+                    count: (self.primitive_instances.len()
+                        / crate::primitives::PRIMITIVE_STRIDE_FLOATS)
+                        .saturating_sub(prim_start),
+                },
+                overlay: InstanceRange {
+                    start: ov_start,
+                    count: (self.overlay_instances.len() / QUAD_STRIDE_FLOATS)
+                        .saturating_sub(ov_start),
+                },
+            });
+        }
+
+        // Overlay layer (CommandLine / Picker / Modal / Popup)
+        if let Some(overlay) = ctx.active_overlay {
+            let bg_start = self.bg_instances.len() / QUAD_STRIDE_FLOATS;
+            let glyph_start = self.glyph_instances.len() / GLYPH_STRIDE_FLOATS;
+            let prim_start =
+                self.primitive_instances.len() / crate::primitives::PRIMITIVE_STRIDE_FLOATS;
+            let ov_start = self.overlay_instances.len() / QUAD_STRIDE_FLOATS;
+
+            let Some(ov_clip) = self.render_overlay(
+                overlay,
+                theme,
+                atlas,
+                &faces,
+                &prim_metrics,
+                width_px,
+                height_px,
+                total_cols,
+                total_rows,
+                text_rows,
+                &mut row_cells,
+                &mut scratch_buf,
+                &mut placements,
+                start_gen,
+            ) else {
+                return false;
+            };
+
+            self.layers.push(RenderLayer {
+                kind: LayerKind::Overlay,
+                view_id: None,
+                is_active: true,
+                clip_rect: ov_clip,
+                bg: InstanceRange {
+                    start: bg_start,
+                    count: (self.bg_instances.len() / QUAD_STRIDE_FLOATS).saturating_sub(bg_start),
+                },
+                glyph: InstanceRange {
+                    start: glyph_start,
+                    count: (self.glyph_instances.len() / GLYPH_STRIDE_FLOATS)
+                        .saturating_sub(glyph_start),
+                },
+                primitive: InstanceRange {
+                    start: prim_start,
+                    count: (self.primitive_instances.len()
+                        / crate::primitives::PRIMITIVE_STRIDE_FLOATS)
+                        .saturating_sub(prim_start),
+                },
+                overlay: InstanceRange {
+                    start: ov_start,
+                    count: (self.overlay_instances.len() / QUAD_STRIDE_FLOATS)
+                        .saturating_sub(ov_start),
+                },
+            });
+        }
+
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_pane(
+        &mut self,
+        pane: &PaneRect,
+        view: &ViewState,
+        buffer: &Buffer,
+        is_active: bool,
+        multi_pane: bool,
+        theme: &ResolvedTheme,
+        ctx: &FrameContext<'_>,
+        atlas: &mut GlyphAtlas,
+        faces: &ShapeFaces<'_>,
+        prim_metrics: &PrimitiveMetrics,
+        row_cells: &mut Vec<RenderCell>,
+        scratch_buf: &mut Option<UnicodeBuffer>,
+        placements: &mut Vec<ShapedPlacement>,
+        start_gen: u64,
+    ) -> bool {
+        let cw = atlas.cell_width;
+        let ch = atlas.cell_height;
+        let baseline = atlas.baseline;
+
+        let pane_cols = (pane.rect.w / cw).floor().max(1.0) as usize;
+        let pane_rows = (pane.rect.h / ch).floor().max(1.0) as usize;
+        let line_count = buffer.len_lines().max(1);
+        let line_digits = digits_count(line_count);
+        let gutter_cols = Self::gutter_cols_for_line_count(pane_cols, line_count);
+        let text_cols = pane_cols.saturating_sub(gutter_cols).max(1);
+
+        let mut proj_view = view.clone();
+        proj_view.viewport.width_cols = text_cols;
+        proj_view.viewport.height_rows = pane_rows;
+        let projection = proj_view.project_viewport(buffer);
+
+        self.pane_geometries.push(PaneGeometry {
+            view_id: pane.view_id,
+            rect: pane.rect,
+            gutter_cols,
+            text_cols,
+            text_rows: pane_rows,
+            scroll_col: view.viewport.scroll_col,
+            projection: projection.clone(),
+        });
+
+        let primary_sel = view.selections().primary();
+        let primary_cursor_byte = primary_sel.head.min(buffer.len_bytes());
+        let (cursor_line, _) = buffer.utf8_byte_to_line_col_utf8(primary_cursor_byte);
+
+        if is_active {
+            self.gutter_cols = gutter_cols;
+        }
+
+        // Paint gutter background band across pane height
+        if gutter_cols > 0 && theme.gutter_bg != theme.background {
+            push_quad(
+                &mut self.bg_instances,
+                pane.rect.x,
+                pane.rect.y,
+                gutter_cols as f32 * cw,
+                pane.rect.h,
+                theme.gutter_bg.to_f32_array(),
+            );
+        }
+
+        // Subtle left accent bar on focused pane when splits exist
+        if multi_pane && is_active {
+            let accent_w = (cw * 0.2).clamp(2.0, 3.0);
+            push_quad(
+                &mut self.bg_instances,
+                pane.rect.x,
+                pane.rect.y,
+                accent_w,
+                pane.rect.h,
+                theme.cursor.to_f32_array(),
+            );
+        }
+
+        // Viewport-bounded Tree-sitter syntax highlights
+        let syntax_spans = resolve_viewport_syntax(buffer, &projection, theme);
+
+        // Pre-compute visual target rows for every selection cursor via VisualProjection::logical_to_visual
+        let mut cursor_targets: Vec<(usize, usize, bool)> =
+            Vec::with_capacity(view.selections().selections().len());
+        let primary_idx = view.selections().primary_index();
+        for (idx, sel) in view.selections().selections().iter().enumerate() {
+            let byte = sel.head.min(buffer.len_bytes());
+            let (line, col_byte) = buffer.utf8_byte_to_line_col_utf8(byte);
+            if let Some((vis_row, _)) = projection.logical_to_visual(buffer, line, col_byte) {
+                cursor_targets.push((vis_row, byte, idx == primary_idx));
+            }
+        }
+
+        let cursor_shape = if !is_active {
+            CursorShape::Block
+        } else if ctx.active_mode == "insert" {
+            CursorShape::Beam
+        } else if ctx.active_mode == "normal" && ctx.pending_operator.is_some() {
+            CursorShape::Underline
+        } else if ctx.active_mode.is_empty() {
+            // Default tracer/modeless mode preserves thin beam cursor
+            CursorShape::Beam
+        } else {
+            CursorShape::Block
+        };
+
         for (v_idx, vrow) in projection.rows.iter().enumerate() {
-            if v_idx >= text_rows {
+            if v_idx >= pane_rows {
                 break;
             }
-            let y = v_idx as f32 * ch;
+            let y = pane.rect.y + v_idx as f32 * ch;
             row_cells.clear();
 
-            let is_cursor_line = vrow.virtual_line.is_none() && vrow.logical_line == cursor_line;
+            let is_cursor_line =
+                is_active && vrow.virtual_line.is_none() && vrow.logical_line == cursor_line;
             let row_default_bg = if is_cursor_line {
                 theme.line_highlight
             } else {
-                theme.bg
+                theme.background
             };
 
-            if is_cursor_line && row_default_bg != theme.bg {
-                let c = row_default_bg.to_f32_array();
-                self.bg_instances.extend_from_slice(&[
-                    gutter_cols as f32 * cw,
+            if is_cursor_line && row_default_bg != theme.background {
+                push_quad(
+                    &mut self.bg_instances,
+                    pane.rect.x + gutter_cols as f32 * cw,
                     y,
                     text_cols as f32 * cw,
                     ch,
-                    c[0],
-                    c[1],
-                    c[2],
-                    c[3],
-                ]);
+                    row_default_bg.to_f32_array(),
+                );
             }
 
             if gutter_cols > 0 {
                 push_gutter_cells(
-                    &mut row_cells,
+                    row_cells,
                     vrow,
                     gutter_cols,
                     line_digits,
@@ -273,32 +848,65 @@ impl RenderFrame {
             }
 
             let mut visible_text = String::new();
-            let cursor_col = build_row_text_cells(
+            let mut matched_cursors: Vec<(usize, bool)> = Vec::new();
+            let primary_col_on_row = build_row_text_cells(
                 buffer,
                 vrow,
-                active_view,
+                view,
                 gutter_cols,
                 text_cols,
-                cursor_byte,
+                &cursor_targets,
+                &syntax_spans,
+                buffer.decorations(),
                 theme,
                 row_default_bg,
-                &mut row_cells,
+                row_cells,
                 &mut visible_text,
+                &mut matched_cursors,
             );
-            self.row_texts.push(visible_text);
+            if is_active {
+                self.row_texts.push(visible_text);
+            }
 
-            if let Some(c_col) = cursor_col {
+            if is_active && let Some(c_col) = primary_col_on_row {
                 self.cursor_visual_row = Some(v_idx);
                 self.cursor_visual_col = Some(c_col);
-                let cx = c_col as f32 * cw;
-                let bar_w = (cw * 0.18).max(2.0);
-                let cc = theme.cursor.to_f32_array();
-                self.overlay_instances
-                    .extend_from_slice(&[cx, y, bar_w, ch, cc[0], cc[1], cc[2], cc[3]]);
+            }
+
+            for &(c_col, is_primary) in &matched_cursors {
+                let cx = pane.rect.x + c_col as f32 * cw;
+                let cursor_color = if is_active && is_primary {
+                    theme.cursor
+                } else if is_active {
+                    RgbaColor::new(
+                        theme.cursor.r,
+                        theme.cursor.g,
+                        theme.cursor.b,
+                        theme.cursor.a / 2,
+                    )
+                } else {
+                    RgbaColor::new(theme.gutter_fg.r, theme.gutter_fg.g, theme.gutter_fg.b, 180)
+                };
+                emit_cursor_quads(
+                    &mut self.bg_instances,
+                    &mut self.overlay_instances,
+                    cx,
+                    y,
+                    cw,
+                    ch,
+                    if is_active {
+                        cursor_shape
+                    } else {
+                        CursorShape::Block
+                    },
+                    cursor_color,
+                    is_active,
+                );
             }
 
             if !self.emit_cells_row(
-                &row_cells,
+                row_cells,
+                pane.rect.x,
                 y,
                 cw,
                 ch,
@@ -306,62 +914,12 @@ impl RenderFrame {
                 gutter_cols,
                 theme.gutter_bg,
                 row_default_bg,
-                &prim_metrics,
-                cursor_col,
+                prim_metrics,
+                primary_col_on_row,
                 atlas,
-                &faces,
-                &mut scratch_buf,
-                &mut placements,
-                start_gen,
-            ) {
-                return false;
-            }
-        }
-
-        // Status bar row at bottom of viewport
-        if total_rows >= 2 {
-            let status_y = text_rows as f32 * ch;
-            let sbg = theme.status_bg.to_f32_array();
-            self.bg_instances.extend_from_slice(&[
-                0.0,
-                status_y,
-                total_cols as f32 * cw,
-                ch,
-                sbg[0],
-                sbg[1],
-                sbg[2],
-                sbg[3],
-            ]);
-
-            let status_text = format_status_line(buffer, cursor_byte, total_cols);
-            row_cells.clear();
-            for ch_item in status_text.chars().take(total_cols) {
-                row_cells.push(RenderCell {
-                    text: ch_item.to_string(),
-                    fg: theme.status_fg,
-                    bg: theme.status_bg,
-                    sp: theme.status_fg,
-                    bold: false,
-                    italic: false,
-                    underline: UnderlineStyle::None,
-                    strikethrough: false,
-                });
-            }
-            if !self.emit_cells_row(
-                &row_cells,
-                status_y,
-                cw,
-                ch,
-                baseline,
-                0,
-                theme.status_bg,
-                theme.status_bg,
-                &prim_metrics,
-                None,
-                atlas,
-                &faces,
-                &mut scratch_buf,
-                &mut placements,
+                faces,
+                scratch_buf,
+                placements,
                 start_gen,
             ) {
                 return false;
@@ -372,9 +930,419 @@ impl RenderFrame {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_overlay(
+        &mut self,
+        overlay: &OverlaySpec,
+        theme: &ResolvedTheme,
+        atlas: &mut GlyphAtlas,
+        faces: &ShapeFaces<'_>,
+        prim_metrics: &PrimitiveMetrics,
+        width_px: u32,
+        height_px: u32,
+        total_cols: usize,
+        total_rows: usize,
+        text_rows: usize,
+        row_cells: &mut Vec<RenderCell>,
+        scratch_buf: &mut Option<UnicodeBuffer>,
+        placements: &mut Vec<ShapedPlacement>,
+        start_gen: u64,
+    ) -> Option<RenderClipRect> {
+        let cw = atlas.cell_width;
+        let ch = atlas.cell_height;
+        let baseline = atlas.baseline;
+
+        if overlay.kind == OverlayKind::CommandLine {
+            let y = if total_rows >= 3 {
+                text_rows.saturating_sub(1) as f32 * ch
+            } else if total_rows >= 2 {
+                text_rows as f32 * ch
+            } else {
+                0.0
+            };
+            let w = width_px as f32;
+            let clip = RenderClipRect { x: 0.0, y, w, h: ch };
+            push_quad(
+                &mut self.bg_instances,
+                0.0,
+                y,
+                w,
+                ch,
+                theme.status_bg.to_f32_array(),
+            );
+            push_quad(
+                &mut self.bg_instances,
+                0.0,
+                y,
+                w,
+                1.0,
+                theme.cursor.to_f32_array(),
+            );
+
+            let full_line = format!("{}{}", overlay.prompt, overlay.input);
+            let char_len = full_line.chars().count();
+            let skip = char_len.saturating_sub(total_cols.saturating_sub(1));
+            row_cells.clear();
+            for (i, ch_item) in full_line.chars().skip(skip).take(total_cols).enumerate() {
+                let is_prompt = skip == 0 && i < overlay.prompt.chars().count();
+                let fg = if is_prompt {
+                    theme.cursor
+                } else {
+                    theme.status_fg
+                };
+                row_cells.push(RenderCell {
+                    text: ch_item.to_string(),
+                    fg,
+                    bg: theme.status_bg,
+                    sp: fg,
+                    bold: is_prompt,
+                    italic: false,
+                    underline: UnderlineStyle::None,
+                    strikethrough: false,
+                });
+            }
+            let cursor_col = char_len.saturating_sub(skip).min(total_cols.saturating_sub(1));
+            let beam_w = (cw * 0.18).max(2.0);
+            push_quad(
+                &mut self.overlay_instances,
+                cursor_col as f32 * cw,
+                y,
+                beam_w,
+                ch,
+                theme.cursor.to_f32_array(),
+            );
+
+            if !self.emit_cells_row(
+                row_cells,
+                0.0,
+                y,
+                cw,
+                ch,
+                baseline,
+                0,
+                theme.status_bg,
+                theme.status_bg,
+                prim_metrics,
+                None,
+                atlas,
+                faces,
+                scratch_buf,
+                placements,
+                start_gen,
+            ) {
+                return None;
+            }
+            return Some(clip);
+        }
+
+        // Picker / Modal / Popup centered floating box
+        let max_cols = total_cols.saturating_sub(2).max(12);
+        let box_cols = (total_cols * 7 / 10).clamp(24.min(max_cols), max_cols);
+        let max_items = total_rows.saturating_sub(5).clamp(1, 10);
+        let visible_items = overlay.items.len().clamp(1, max_items);
+        let box_rows = 2 + visible_items;
+        let box_w = (box_cols as f32 * cw).min(width_px as f32);
+        let box_h = (box_rows as f32 * ch).min(height_px as f32);
+        let box_x = ((width_px as f32 - box_w) * 0.5).max(0.0).floor();
+        let box_y = ((height_px as f32 - box_h) * 0.35).max(0.0).floor();
+        let clip = RenderClipRect {
+            x: box_x,
+            y: box_y,
+            w: box_w,
+            h: box_h,
+        };
+
+        let panel_bg = theme.status_bg;
+        let border_rgba = RgbaColor::new(theme.gutter_fg.r, theme.gutter_fg.g, theme.gutter_fg.b, 220)
+            .to_f32_array();
+        push_quad(
+            &mut self.bg_instances,
+            box_x,
+            box_y,
+            box_w,
+            box_h,
+            panel_bg.to_f32_array(),
+        );
+        // 1px border around modal
+        push_quad(&mut self.bg_instances, box_x, box_y, box_w, 1.0, border_rgba);
+        push_quad(
+            &mut self.bg_instances,
+            box_x,
+            box_y + box_h - 1.0,
+            box_w,
+            1.0,
+            border_rgba,
+        );
+        push_quad(&mut self.bg_instances, box_x, box_y, 1.0, box_h, border_rgba);
+        push_quad(
+            &mut self.bg_instances,
+            box_x + box_w - 1.0,
+            box_y,
+            1.0,
+            box_h,
+            border_rgba,
+        );
+
+        // Row 0: Title
+        row_cells.clear();
+        for ch_item in format!(" {}", overlay.title).chars().take(box_cols) {
+            row_cells.push(RenderCell {
+                text: ch_item.to_string(),
+                fg: theme.cursor,
+                bg: panel_bg,
+                sp: theme.cursor,
+                bold: true,
+                italic: false,
+                underline: UnderlineStyle::None,
+                strikethrough: false,
+            });
+        }
+        if !self.emit_cells_row(
+            row_cells,
+            box_x,
+            box_y,
+            cw,
+            ch,
+            baseline,
+            0,
+            panel_bg,
+            panel_bg,
+            prim_metrics,
+            None,
+            atlas,
+            faces,
+            scratch_buf,
+            placements,
+            start_gen,
+        ) {
+            return None;
+        }
+
+        // Row 1: Prompt + Input + Cursor
+        let prompt_y = box_y + ch;
+        let prompt_line = format!(" {}{}", overlay.prompt, overlay.input);
+        let prompt_len = prompt_line.chars().count();
+        let skip = prompt_len.saturating_sub(box_cols.saturating_sub(1));
+        row_cells.clear();
+        for (i, ch_item) in prompt_line.chars().skip(skip).take(box_cols).enumerate() {
+            let is_prompt = skip == 0 && i <= overlay.prompt.chars().count();
+            let fg = if is_prompt {
+                theme.cursor
+            } else {
+                theme.foreground
+            };
+            row_cells.push(RenderCell {
+                text: ch_item.to_string(),
+                fg,
+                bg: panel_bg,
+                sp: fg,
+                bold: false,
+                italic: false,
+                underline: UnderlineStyle::None,
+                strikethrough: false,
+            });
+        }
+        let input_cursor_col = prompt_len.saturating_sub(skip).min(box_cols.saturating_sub(1));
+        push_quad(
+            &mut self.overlay_instances,
+            box_x + input_cursor_col as f32 * cw,
+            prompt_y,
+            (cw * 0.18).max(2.0),
+            ch,
+            theme.cursor.to_f32_array(),
+        );
+        if !self.emit_cells_row(
+            row_cells,
+            box_x,
+            prompt_y,
+            cw,
+            ch,
+            baseline,
+            0,
+            panel_bg,
+            panel_bg,
+            prim_metrics,
+            None,
+            atlas,
+            faces,
+            scratch_buf,
+            placements,
+            start_gen,
+        ) {
+            return None;
+        }
+
+        // Candidate items window
+        if overlay.items.is_empty() {
+            let item_y = box_y + 2.0 * ch;
+            row_cells.clear();
+            for ch_item in " (no matches)".chars().take(box_cols) {
+                row_cells.push(RenderCell {
+                    text: ch_item.to_string(),
+                    fg: theme.gutter_fg,
+                    bg: panel_bg,
+                    sp: theme.gutter_fg,
+                    bold: false,
+                    italic: true,
+                    underline: UnderlineStyle::None,
+                    strikethrough: false,
+                });
+            }
+            if !self.emit_cells_row(
+                row_cells,
+                box_x,
+                item_y,
+                cw,
+                ch,
+                baseline,
+                0,
+                panel_bg,
+                panel_bg,
+                prim_metrics,
+                None,
+                atlas,
+                faces,
+                scratch_buf,
+                placements,
+                start_gen,
+            ) {
+                return None;
+            }
+        } else {
+            let selected = overlay
+                .selected_index
+                .min(overlay.items.len().saturating_sub(1));
+            let window_start = if selected >= max_items {
+                selected + 1 - max_items
+            } else {
+                0
+            };
+            let query_chars: Vec<char> = overlay
+                .input
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .flat_map(char::to_lowercase)
+                .collect();
+
+            for (row_offset, item) in overlay
+                .items
+                .iter()
+                .skip(window_start)
+                .take(max_items)
+                .enumerate()
+            {
+                let item_idx = window_start + row_offset;
+                let is_sel = item_idx == selected;
+                let item_y = box_y + (2 + row_offset) as f32 * ch;
+                let row_bg = if is_sel { theme.selection } else { panel_bg };
+                if is_sel {
+                    push_quad(
+                        &mut self.bg_instances,
+                        box_x + 1.0,
+                        item_y,
+                        (box_w - 2.0).max(0.0),
+                        ch,
+                        row_bg.to_f32_array(),
+                    );
+                }
+
+                let prefix = if is_sel { "> " } else { "  " };
+                let match_positions = fuzzy_highlight_positions(&item.label, &query_chars);
+                row_cells.clear();
+                for ch_item in prefix.chars() {
+                    row_cells.push(RenderCell {
+                        text: ch_item.to_string(),
+                        fg: if is_sel { theme.cursor } else { theme.gutter_fg },
+                        bg: row_bg,
+                        sp: theme.cursor,
+                        bold: is_sel,
+                        italic: false,
+                        underline: UnderlineStyle::None,
+                        strikethrough: false,
+                    });
+                }
+
+                let detail_str = item.detail.as_deref().unwrap_or("");
+                let detail_chars = if detail_str.is_empty() {
+                    0
+                } else {
+                    detail_str.chars().count().saturating_add(1)
+                };
+                let label_budget = box_cols
+                    .saturating_sub(2)
+                    .saturating_sub(if box_cols > detail_chars + 10 {
+                        detail_chars
+                    } else {
+                        0
+                    });
+
+                for (ci, ch_item) in item.label.chars().take(label_budget).enumerate() {
+                    let highlighted = match_positions.contains(&ci);
+                    let fg = if highlighted {
+                        theme.cursor
+                    } else {
+                        theme.foreground
+                    };
+                    row_cells.push(RenderCell {
+                        text: ch_item.to_string(),
+                        fg,
+                        bg: row_bg,
+                        sp: fg,
+                        bold: highlighted,
+                        italic: false,
+                        underline: UnderlineStyle::None,
+                        strikethrough: false,
+                    });
+                }
+
+                if !detail_str.is_empty() && box_cols > detail_chars + 10 {
+                    while row_cells.len() < box_cols.saturating_sub(detail_chars) {
+                        row_cells.push(RenderCell::blank(theme.gutter_fg, row_bg));
+                    }
+                    for ch_item in detail_str.chars().take(detail_chars) {
+                        row_cells.push(RenderCell {
+                            text: ch_item.to_string(),
+                            fg: theme.gutter_fg,
+                            bg: row_bg,
+                            sp: theme.gutter_fg,
+                            bold: false,
+                            italic: false,
+                            underline: UnderlineStyle::None,
+                            strikethrough: false,
+                        });
+                    }
+                }
+
+                if !self.emit_cells_row(
+                    row_cells,
+                    box_x,
+                    item_y,
+                    cw,
+                    ch,
+                    baseline,
+                    0,
+                    row_bg,
+                    row_bg,
+                    prim_metrics,
+                    None,
+                    atlas,
+                    faces,
+                    scratch_buf,
+                    placements,
+                    start_gen,
+                ) {
+                    return None;
+                }
+            }
+        }
+
+        Some(clip)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_cells_row(
         &mut self,
         row_cells: &[RenderCell],
+        origin_x: f32,
         y: f32,
         cw: f32,
         ch: f32,
@@ -394,7 +1362,7 @@ impl RenderFrame {
         let mut strike_span: Option<(RgbaColor, usize, usize)> = None;
 
         for (col, cell) in row_cells.iter().enumerate() {
-            let x = col as f32 * cw;
+            let x = origin_x + col as f32 * cw;
             let col_default_bg = if col < gutter_cols {
                 gutter_bg
             } else {
@@ -429,6 +1397,7 @@ impl RenderFrame {
                     flush_underline_span(
                         &mut self.primitive_instances,
                         prev,
+                        origin_x,
                         y,
                         cw,
                         prim_metrics,
@@ -451,6 +1420,7 @@ impl RenderFrame {
                     flush_strikethrough_span(
                         &mut self.primitive_instances,
                         prev,
+                        origin_x,
                         y,
                         cw,
                         prim_metrics,
@@ -464,8 +1434,22 @@ impl RenderFrame {
             }
         }
 
-        flush_underline_span(&mut self.primitive_instances, ul_span, y, cw, prim_metrics);
-        flush_strikethrough_span(&mut self.primitive_instances, strike_span, y, cw, prim_metrics);
+        flush_underline_span(
+            &mut self.primitive_instances,
+            ul_span,
+            origin_x,
+            y,
+            cw,
+            prim_metrics,
+        );
+        flush_strikethrough_span(
+            &mut self.primitive_instances,
+            strike_span,
+            origin_x,
+            y,
+            cw,
+            prim_metrics,
+        );
 
         placements.clear();
         shape_row_cells(
@@ -489,7 +1473,7 @@ impl RenderFrame {
                 return false;
             }
             if glyph.width > 0 && glyph.height > 0 {
-                let gx = p.x_px + glyph.left as f32;
+                let gx = origin_x + p.x_px + glyph.left as f32;
                 let gy = y + baseline - glyph.top as f32 - p.y_offset_px;
                 let gw = glyph.width as f32;
                 let gh = glyph.height as f32;
@@ -504,15 +1488,290 @@ impl RenderFrame {
     }
 }
 
+fn push_quad(out: &mut Vec<f32>, x: f32, y: f32, w: f32, h: f32, rgba: [f32; 4]) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    out.extend_from_slice(&[x, y, w, h, rgba[0], rgba[1], rgba[2], rgba[3]]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cursor_quads(
+    bg_out: &mut Vec<f32>,
+    ov_out: &mut Vec<f32>,
+    cx: f32,
+    y: f32,
+    cw: f32,
+    ch: f32,
+    shape: CursorShape,
+    color: RgbaColor,
+    is_active: bool,
+) {
+    let cc = color.to_f32_array();
+    match shape {
+        CursorShape::Beam => {
+            let bar_w = (cw * 0.18).max(2.0);
+            push_quad(ov_out, cx, y, bar_w, ch, cc);
+        }
+        CursorShape::Underline => {
+            let bar_h = (ch * 0.18).max(2.0);
+            push_quad(ov_out, cx, y + ch - bar_h, cw, bar_h, cc);
+        }
+        CursorShape::Block => {
+            let t = (cw * 0.14).clamp(1.0, 2.0);
+            if is_active {
+                let tint = [cc[0], cc[1], cc[2], cc[3] * 0.24];
+                push_quad(bg_out, cx, y, cw, ch, tint);
+            }
+            // Emit top edge first so overlay_instances[0..8] always carries exact cursor RGBA
+            push_quad(ov_out, cx, y, cw, t, cc);
+            push_quad(ov_out, cx, y + ch - t, cw, t, cc);
+            push_quad(ov_out, cx, y + t, t, (ch - 2.0 * t).max(0.0), cc);
+            push_quad(ov_out, cx + cw - t, y + t, t, (ch - 2.0 * t).max(0.0), cc);
+        }
+    }
+}
+
+fn hit_test_pane(
+    workspace: &Workspace,
+    pane: &PaneGeometry,
+    x_px: f32,
+    y_px: f32,
+    cell_width: f32,
+    cell_height: f32,
+) -> Option<HitTarget> {
+    let view = workspace.view(pane.view_id)?;
+    let buffer = workspace.buffer(view.buffer_id)?;
+    let cw = cell_width.max(1.0);
+    let ch = cell_height.max(1.0);
+
+    let local_x = (x_px - pane.rect.x).clamp(0.0, (pane.rect.w - 1.0).max(0.0));
+    let local_y = (y_px - pane.rect.y).clamp(0.0, (pane.rect.h - 1.0).max(0.0));
+
+    let col_in_pane = (local_x / cw).floor() as usize;
+    let in_gutter = col_in_pane < pane.gutter_cols;
+    let vis_text_col = col_in_pane.saturating_sub(pane.gutter_cols);
+
+    if pane.projection.rows.is_empty() {
+        return Some(HitTarget {
+            view_id: pane.view_id,
+            logical_line: 0,
+            byte_col: 0,
+            char_col: 0,
+            visual_row: 0,
+            in_gutter,
+        });
+    }
+
+    let max_vrow = pane.projection.rows.len().saturating_sub(1);
+    let visual_row = ((local_y / ch).floor() as usize).min(max_vrow);
+    let vrow = pane.projection.rows.get(visual_row)?;
+
+    let target_display_col = if view.viewport.soft_wrap {
+        vis_text_col
+    } else {
+        vis_text_col.saturating_add(pane.scroll_col)
+    };
+
+    let char_col = display_col_to_row_char_col(buffer, vrow, target_display_col);
+    let (logical_line, byte_col) = pane
+        .projection
+        .visual_to_logical(buffer, visual_row, char_col)?;
+
+    Some(HitTarget {
+        view_id: pane.view_id,
+        logical_line,
+        byte_col,
+        char_col,
+        visual_row,
+        in_gutter,
+    })
+}
+
+fn display_col_to_row_char_col(
+    buffer: &Buffer,
+    vrow: &VisualRow,
+    target_display_col: usize,
+) -> usize {
+    if vrow.virtual_line.is_some() {
+        return 0;
+    }
+    let rope = buffer.rope();
+    let end = vrow.byte_end.min(rope.len_bytes());
+    let start = vrow.byte_start.min(end);
+    let Some(slice) = rope.get_byte_slice(start..end) else {
+        return 0;
+    };
+    let mut disp = 0usize;
+    let mut char_idx = 0usize;
+    for ch in slice.chars() {
+        let next_disp = advance_display_col(disp, ch);
+        if target_display_col < next_disp {
+            return char_idx;
+        }
+        disp = next_disp;
+        char_idx = char_idx.saturating_add(1);
+    }
+    char_idx
+}
+
+fn resolve_viewport_syntax(
+    buffer: &Buffer,
+    projection: &VisualProjection,
+    theme: &ResolvedTheme,
+) -> Vec<ResolvedHighlightSpan> {
+    let mut min_line = usize::MAX;
+    let mut max_line = 0usize;
+    let mut any_real_row = false;
+
+    for row in &projection.rows {
+        if row.virtual_line.is_none() {
+            min_line = min_line.min(row.logical_line);
+            max_line = max_line.max(row.logical_line);
+            any_real_row = true;
+        }
+    }
+    if !any_real_row {
+        return Vec::new();
+    }
+
+    let raw_spans: Vec<HighlightSpan> = buffer
+        .highlight_viewport(min_line, max_line.saturating_add(1))
+        .unwrap_or_default();
+
+    let mut resolved = Vec::new();
+    for (order, span) in raw_spans.into_iter().enumerate() {
+        if span.end_byte > span.start_byte
+            && let Some(color) = theme.try_syntax_color(&span.capture_name)
+        {
+            resolved.push(ResolvedHighlightSpan {
+                start_byte: span.start_byte,
+                end_byte: span.end_byte,
+                color,
+                order,
+            });
+        }
+    }
+    resolved
+}
+
+fn syntax_color_at_byte(
+    byte_offset: usize,
+    spans: &[ResolvedHighlightSpan],
+    default_fg: RgbaColor,
+) -> RgbaColor {
+    let mut best: Option<(usize, usize, RgbaColor)> = None;
+    for span in spans {
+        if byte_offset >= span.start_byte && byte_offset < span.end_byte {
+            let len = span.end_byte - span.start_byte;
+            let replace = match best {
+                None => true,
+                Some((best_len, best_order, _)) => {
+                    len < best_len || (len == best_len && span.order > best_order)
+                }
+            };
+            if replace {
+                best = Some((len, span.order, span.color));
+            }
+        }
+    }
+    best.map_or(default_fg, |(_, _, color)| color)
+}
+
+fn decoration_style_at_byte(
+    byte_offset: usize,
+    decorations: &[Decoration],
+    theme: &ResolvedTheme,
+) -> (Option<RgbaColor>, UnderlineStyle, RgbaColor) {
+    let mut bg: Option<RgbaColor> = None;
+    let mut underline = UnderlineStyle::None;
+    let mut sp = theme.foreground;
+
+    for deco in decorations {
+        if byte_offset < deco.start_byte || byte_offset >= deco.end_byte {
+            continue;
+        }
+        match deco.kind {
+            DecorationKind::Diagnostic => {
+                let sev = deco.style_token.as_deref().unwrap_or("error");
+                let color = theme.diagnostic_color(sev);
+                let style = match sev.to_ascii_lowercase().as_str() {
+                    "hint" => UnderlineStyle::Dotted,
+                    "info" => UnderlineStyle::Dashed,
+                    "warning" | "warn" => UnderlineStyle::Curl,
+                    _ => UnderlineStyle::Curl,
+                };
+                // Error takes visual precedence over weaker diagnostic underlines
+                if underline == UnderlineStyle::None || sev.eq_ignore_ascii_case("error") {
+                    underline = style;
+                    sp = color;
+                }
+            }
+            DecorationKind::Search => {
+                let color = deco
+                    .style_token
+                    .as_deref()
+                    .and_then(|t| theme.try_style_token(t))
+                    .unwrap_or_else(|| {
+                        RgbaColor::new(
+                            theme.cursor.r / 2,
+                            theme.cursor.g / 2,
+                            theme.cursor.b / 3,
+                            255,
+                        )
+                    });
+                bg = Some(color);
+            }
+            DecorationKind::Highlight | DecorationKind::Bookmark | DecorationKind::Custom(_) => {
+                if let Some(tok) = deco.style_token.as_deref() {
+                    if let Some(ul_sev) = tok.strip_prefix("underline.") {
+                        underline = UnderlineStyle::Single;
+                        sp = theme.style_token(ul_sev);
+                    } else if let Some(color) = theme.try_style_token(tok) {
+                        bg = Some(color);
+                    }
+                } else {
+                    bg = Some(theme.line_highlight);
+                }
+            }
+        }
+    }
+
+    (bg, underline, sp)
+}
+
+fn fuzzy_highlight_positions(label: &str, query_lower: &[char]) -> Vec<usize> {
+    if query_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut positions = Vec::with_capacity(query_lower.len());
+    let mut qi = 0usize;
+    for (ci, ch) in label.chars().enumerate() {
+        let Some(&target) = query_lower.get(qi) else {
+            break;
+        };
+        if ch.to_lowercase().any(|lc| lc == target) {
+            positions.push(ci);
+            qi += 1;
+        }
+    }
+    if qi == query_lower.len() {
+        positions
+    } else {
+        Vec::new()
+    }
+}
+
 fn flush_underline_span(
     out: &mut Vec<f32>,
     span: Option<(UnderlineStyle, RgbaColor, usize, usize)>,
+    origin_x: f32,
     y: f32,
     cw: f32,
     prim_metrics: &PrimitiveMetrics,
 ) {
     if let Some((cur_style, cur_sp, start_col, end_col)) = span {
-        let sx = start_col as f32 * cw;
+        let sx = origin_x + start_col as f32 * cw;
         let sw = (end_col - start_col) as f32 * cw;
         emit_underline(
             cur_style,
@@ -528,12 +1787,13 @@ fn flush_underline_span(
 fn flush_strikethrough_span(
     out: &mut Vec<f32>,
     span: Option<(RgbaColor, usize, usize)>,
+    origin_x: f32,
     y: f32,
     cw: f32,
     prim_metrics: &PrimitiveMetrics,
 ) {
     if let Some((cur_fg, start_col, end_col)) = span {
-        let sx = start_col as f32 * cw;
+        let sx = origin_x + start_col as f32 * cw;
         let sw = (end_col - start_col) as f32 * cw;
         emit_strikethrough([sx, y, sw], prim_metrics, cur_fg.to_f32_array(), out);
     }
@@ -548,7 +1808,8 @@ fn push_gutter_cells(
     bg: RgbaColor,
 ) {
     let label = if vrow.virtual_line.is_none() && vrow.wrap_index == 0 {
-        format!("{:>width$} ", vrow.logical_line + 1, width = line_digits + 1)
+        let marker = if vrow.is_folded_summary { '+' } else { ' ' };
+        format!("{:>width$}{marker}", vrow.logical_line + 1, width = line_digits + 1)
     } else {
         " ".repeat(gutter_cols)
     };
@@ -576,20 +1837,28 @@ fn build_row_text_cells(
     view: &ViewState,
     gutter_cols: usize,
     text_cols: usize,
-    cursor_byte: usize,
-    theme: ResolvedTheme,
+    cursor_targets: &[(usize, usize, bool)],
+    syntax_spans: &[ResolvedHighlightSpan],
+    decorations: &[Decoration],
+    theme: &ResolvedTheme,
     row_default_bg: RgbaColor,
     out_cells: &mut Vec<RenderCell>,
     visible_text: &mut String,
+    out_cursors: &mut Vec<(usize, bool)>,
 ) -> Option<usize> {
     if let Some(vline) = &vrow.virtual_line {
+        let fg = vline
+            .style_token
+            .as_deref()
+            .and_then(|tok| theme.try_style_token(tok))
+            .unwrap_or(theme.gutter_fg);
         for ch in vline.text.chars().take(text_cols) {
             visible_text.push(ch);
             out_cells.push(RenderCell {
                 text: ch.to_string(),
-                fg: theme.gutter_fg,
+                fg,
                 bg: row_default_bg,
-                sp: theme.gutter_fg,
+                sp: fg,
                 bold: false,
                 italic: true,
                 underline: UnderlineStyle::None,
@@ -602,28 +1871,41 @@ fn build_row_text_cells(
     let rope = buffer.rope();
     let line_end = vrow.byte_end.min(rope.len_bytes());
     let line_start = vrow.byte_start.min(line_end);
-    let scroll_col = view.viewport.scroll_col;
+    let scroll_col = if view.viewport.soft_wrap {
+        0
+    } else {
+        view.viewport.scroll_col
+    };
     let selections = view.selections().selections();
 
     let mut logical_col = 0usize;
     let mut byte_offset = line_start;
-    let mut cursor_col: Option<usize> = None;
+    let mut primary_cursor_col: Option<usize> = None;
 
     if let Some(slice) = rope.get_byte_slice(line_start..line_end) {
         for ch in slice.chars() {
-            if byte_offset == cursor_byte
-                && cursor_col.is_none()
-                && logical_col >= scroll_col
-                && logical_col - scroll_col < text_cols
-            {
-                cursor_col = Some(gutter_cols.saturating_add(logical_col - scroll_col));
+            for &(target_vrow, target_byte, is_primary) in cursor_targets {
+                if target_vrow == vrow.visual_row
+                    && byte_offset == target_byte
+                    && logical_col >= scroll_col
+                    && logical_col - scroll_col < text_cols
+                {
+                    let c_col = gutter_cols.saturating_add(logical_col - scroll_col);
+                    out_cursors.push((c_col, is_primary));
+                    if is_primary && primary_cursor_col.is_none() {
+                        primary_cursor_col = Some(c_col);
+                    }
+                }
             }
 
             let is_selected = byte_in_selections(byte_offset, selections);
+            let fg = syntax_color_at_byte(byte_offset, syntax_spans, theme.foreground);
+            let (deco_bg, underline, sp) =
+                decoration_style_at_byte(byte_offset, decorations, theme);
             let cell_bg = if is_selected {
                 theme.selection
             } else {
-                row_default_bg
+                deco_bg.unwrap_or(row_default_bg)
             };
 
             if ch == '\t' {
@@ -635,7 +1917,16 @@ fn build_row_text_cells(
                             break;
                         }
                         visible_text.push(' ');
-                        out_cells.push(RenderCell::blank(theme.fg, cell_bg));
+                        out_cells.push(RenderCell {
+                            text: " ".to_owned(),
+                            fg,
+                            bg: cell_bg,
+                            sp,
+                            bold: false,
+                            italic: false,
+                            underline,
+                            strikethrough: false,
+                        });
                     }
                     logical_col = logical_col.saturating_add(1);
                 }
@@ -648,12 +1939,12 @@ fn build_row_text_cells(
                     visible_text.push(ch);
                     out_cells.push(RenderCell {
                         text: ch.to_string(),
-                        fg: theme.fg,
+                        fg,
                         bg: cell_bg,
-                        sp: theme.fg,
+                        sp,
                         bold: false,
                         italic: false,
-                        underline: UnderlineStyle::None,
+                        underline,
                         strikethrough: false,
                     });
                 }
@@ -664,14 +1955,46 @@ fn build_row_text_cells(
         }
     }
 
-    if cursor_col.is_none() && cursor_byte == line_end {
-        let vis_idx = logical_col.saturating_sub(scroll_col);
-        if logical_col >= scroll_col && vis_idx < text_cols {
-            cursor_col = Some(gutter_cols.saturating_add(vis_idx));
+    if vrow.is_folded_summary && vrow.folded_line_count > 0 {
+        let fold_badge = format!(" … [{} folded]", vrow.folded_line_count);
+        for ch in fold_badge.chars() {
+            if logical_col >= scroll_col {
+                let vis_idx = logical_col - scroll_col;
+                if vis_idx >= text_cols {
+                    break;
+                }
+                visible_text.push(ch);
+                out_cells.push(RenderCell {
+                    text: ch.to_string(),
+                    fg: theme.gutter_fg,
+                    bg: row_default_bg,
+                    sp: theme.gutter_fg,
+                    bold: false,
+                    italic: true,
+                    underline: UnderlineStyle::None,
+                    strikethrough: false,
+                });
+            }
+            logical_col = logical_col.saturating_add(1);
         }
     }
 
-    cursor_col
+    for &(target_vrow, target_byte, is_primary) in cursor_targets {
+        if target_vrow == vrow.visual_row && target_byte == line_end {
+            let vis_idx = logical_col.saturating_sub(scroll_col);
+            if logical_col >= scroll_col && vis_idx < text_cols {
+                let c_col = gutter_cols.saturating_add(vis_idx);
+                if !out_cursors.iter().any(|&(col, prim)| col == c_col && prim == is_primary) {
+                    out_cursors.push((c_col, is_primary));
+                }
+                if is_primary && primary_cursor_col.is_none() {
+                    primary_cursor_col = Some(c_col);
+                }
+            }
+        }
+    }
+
+    primary_cursor_col
 }
 
 fn byte_in_selections(byte_offset: usize, selections: &[Selection]) -> bool {
@@ -719,16 +2042,64 @@ fn digits_count(n: usize) -> usize {
     digits.max(1)
 }
 
-fn format_status_line(buffer: &Buffer, cursor_byte: usize, total_cols: usize) -> String {
+fn format_status_line(
+    workspace: &Workspace,
+    ctx: &FrameContext<'_>,
+    total_cols: usize,
+) -> String {
+    let Some(view) = workspace.active_view() else {
+        return " ".repeat(total_cols);
+    };
+    let Some(buffer) = workspace.buffer(view.buffer_id) else {
+        return " ".repeat(total_cols);
+    };
+    let cursor_byte = view.selections().primary().head.min(buffer.len_bytes());
     let (line, col) = buffer.utf8_byte_to_line_col_utf8(cursor_byte);
+
+    let uri_str = buffer.uri().as_str();
+    let mode_label = match ctx.active_mode {
+        "" => String::new(),
+        "visual_line" => " V-LINE  ".to_owned(),
+        other => format!(" {} ", other.to_ascii_uppercase()),
+    };
+    let ro_badge = if ctx.read_only { "[RO] " } else { "" };
     let dirty_flag = if buffer.is_dirty() { " [+]" } else { "" };
-    let left = format!(" {}{}", buffer.uri().as_str(), dirty_flag);
-    let right = format!("Ln {}, Col {} ", line + 1, col + 1);
-    let left_len = left.chars().count();
+    let wrap_badge = if view.viewport.soft_wrap { " [WRAP]" } else { "" };
+    let msg_part = ctx
+        .status_message
+        .filter(|m| !m.is_empty())
+        .map_or(String::new(), |m| format!("  {m}"));
+
+    let pending_part = ctx
+        .pending_operator
+        .filter(|p| !p.is_empty())
+        .map_or(String::new(), |p| format!("{p}  "));
+    let right = format!("{pending_part}Ln {}, Col {} ", line + 1, col + 1);
     let right_len = right.chars().count();
+
+    let mut left = format!("{mode_label}{ro_badge}{uri_str}{dirty_flag}{wrap_badge}{msg_part}");
+    if left.chars().count().saturating_add(right_len).saturating_add(1) > total_cols
+        && let Some(slash_idx) = uri_str.rfind('/')
+    {
+        let tail = uri_str.get(slash_idx..).unwrap_or(uri_str);
+        let short_uri = format!("…{tail}");
+        left = format!("{mode_label}{ro_badge}{short_uri}{dirty_flag}{wrap_badge}{msg_part}");
+    }
+
+    let left_len = left.chars().count();
     if left_len.saturating_add(right_len).saturating_add(1) <= total_cols {
         let pad = total_cols.saturating_sub(left_len + right_len);
         format!("{left}{}{right}", " ".repeat(pad))
+    } else if total_cols > right_len.saturating_add(4) {
+        let max_left = total_cols.saturating_sub(right_len.saturating_add(1));
+        let truncated: String = if max_left >= 2 {
+            let mut s: String = left.chars().take(max_left - 1).collect();
+            s.push('…');
+            s
+        } else {
+            left.chars().take(max_left).collect()
+        };
+        format!("{truncated} {right}")
     } else {
         left.chars().take(total_cols).collect()
     }

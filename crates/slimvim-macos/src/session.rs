@@ -184,21 +184,7 @@ impl EditorSession {
 
     #[must_use]
     pub fn clone_render_frame(&self) -> RenderFrame {
-        RenderFrame {
-            bg_instances: self.frame.bg_instances.clone(),
-            glyph_instances: self.frame.glyph_instances.clone(),
-            primitive_instances: self.frame.primitive_instances.clone(),
-            overlay_instances: self.frame.overlay_instances.clone(),
-            clip_rect: self.frame.clip_rect,
-            default_bg_rgba: self.frame.default_bg_rgba,
-            default_fg_rgba: self.frame.default_fg_rgba,
-            cols: self.frame.cols,
-            rows: self.frame.rows,
-            gutter_cols: self.frame.gutter_cols,
-            row_texts: self.frame.row_texts.clone(),
-            cursor_visual_row: self.frame.cursor_visual_row,
-            cursor_visual_col: self.frame.cursor_visual_col,
-        }
+        self.frame.clone()
     }
 
     #[must_use]

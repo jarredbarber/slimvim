@@ -2,6 +2,8 @@
 
 pub mod engine;
 
+use serde::Serialize;
+use slimvim_core::ViewId;
 use slimvim_protocol::BaseRevision;
 use wasm_bindgen::prelude::*;
 
@@ -156,9 +158,139 @@ impl SlimVimEditor {
             .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
+    pub fn set_config_json(&mut self, config_json: &str) -> Result<(), JsValue> {
+        self.inner
+            .set_config_json(config_json)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn set_workspace_root(&mut self, root_uri: &str) -> Result<(), JsValue> {
+        self.inner
+            .set_workspace_root(root_uri)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn set_decorations_json(
+        &mut self,
+        uri: &str,
+        decorations_json: &str,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .set_decorations_json(uri, decorations_json)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
     pub fn apply_edit_intent(&mut self, intent_json: &str) -> Result<bool, JsValue> {
         self.inner
             .apply_edit_intent_json(intent_json)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn apply_key_chord(&mut self, chord_json: &str, now_ms: f64) -> Result<bool, JsValue> {
+        self.inner
+            .apply_key_chord_json(chord_json, now_ms)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn apply_text_intent(&mut self, intent_json: &str, now_ms: f64) -> Result<bool, JsValue> {
+        self.inner
+            .apply_text_intent_json(intent_json, now_ms)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn dispatch_command(
+        &mut self,
+        name: &str,
+        args_json: Option<String>,
+        now_ms: f64,
+    ) -> Result<bool, JsValue> {
+        let args: Vec<String> = match args_json {
+            Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
+                .map_err(|err| JsValue::from_str(&format!("invalid args JSON: {err}")))?,
+            _ => Vec::new(),
+        };
+        self.inner
+            .dispatch_command(name, &args, now_ms)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn tick_timeouts(&mut self, now_ms: f64) -> Result<bool, JsValue> {
+        self.inner
+            .tick_timeouts(now_ms)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn tick_idle_syntax(&mut self, max_steps: Option<u32>) -> Result<bool, JsValue> {
+        self.inner
+            .tick_idle_syntax(max_steps.map(|v| v as usize))
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn pointer_down(
+        &mut self,
+        x_px: f32,
+        y_px: f32,
+        button: u8,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    ) -> bool {
+        self.inner.pointer_down(x_px, y_px, button, shift, ctrl, alt)
+    }
+
+    pub fn pointer_move(&mut self, x_px: f32, y_px: f32) -> bool {
+        self.inner.pointer_move(x_px, y_px)
+    }
+
+    pub fn pointer_up(&mut self, x_px: f32, y_px: f32) -> bool {
+        self.inner.pointer_up(x_px, y_px)
+    }
+
+    pub fn wheel_scroll(
+        &mut self,
+        x_px: f32,
+        y_px: f32,
+        delta_rows: i32,
+        delta_cols: i32,
+    ) -> bool {
+        self.inner.wheel_scroll(x_px, y_px, delta_rows, delta_cols)
+    }
+
+    pub fn hit_test_json(&self, x_px: f32, y_px: f32) -> Option<String> {
+        #[derive(Serialize)]
+        struct HitDto {
+            view_id: u64,
+            logical_line: usize,
+            byte_col: usize,
+            char_col: usize,
+            visual_row: usize,
+            in_gutter: bool,
+        }
+        let hit = self.inner.hit_test(x_px, y_px)?;
+        serde_json::to_string(&HitDto {
+            view_id: hit.view_id.0,
+            logical_line: hit.logical_line,
+            byte_col: hit.byte_col,
+            char_col: hit.char_col,
+            visual_row: hit.visual_row,
+            in_gutter: hit.in_gutter,
+        })
+        .ok()
+    }
+
+    pub fn copy_selection_text(&self) -> Option<String> {
+        self.inner.copy_selection_text()
+    }
+
+    pub fn paste_clipboard_text(&mut self, text: &str, now_ms: f64) -> Result<bool, JsValue> {
+        self.inner
+            .paste_clipboard_text(text, now_ms)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn toggle_soft_wrap(&mut self) -> Result<bool, JsValue> {
+        self.inner
+            .toggle_soft_wrap()
             .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
@@ -171,6 +303,114 @@ impl SlimVimEditor {
 
     pub fn rebuild_frame(&mut self) {
         self.inner.rebuild_frame();
+    }
+
+    pub fn active_mode(&self) -> String {
+        self.inner.active_mode().to_owned()
+    }
+
+    pub fn active_view_id(&self) -> Option<u64> {
+        self.inner.active_view_id().map(|v| v.0)
+    }
+
+    pub fn view_count(&self) -> usize {
+        self.inner.view_count()
+    }
+
+    pub fn view_scroll_line(&self, view_id: u64) -> Option<usize> {
+        self.inner.view_scroll_line(ViewId(view_id))
+    }
+
+    pub fn view_cursor_byte(&self, view_id: u64) -> Option<usize> {
+        self.inner.view_cursor_byte(ViewId(view_id))
+    }
+
+    pub fn status_message(&self) -> Option<String> {
+        self.inner.status_message().map(ToOwned::to_owned)
+    }
+
+    pub fn status_line_text(&self) -> String {
+        self.inner.status_line_text().to_owned()
+    }
+
+    pub fn gutter_cols(&self) -> usize {
+        self.inner.gutter_cols()
+    }
+
+    pub fn layer_count(&self) -> usize {
+        self.inner.layers().len()
+    }
+
+    pub fn layer_kind(&self, idx: usize) -> u8 {
+        self.inner
+            .layers()
+            .get(idx)
+            .map_or(0, |l| l.kind as u8)
+    }
+
+    pub fn layer_is_active(&self, idx: usize) -> bool {
+        self.inner
+            .layers()
+            .get(idx)
+            .is_some_and(|l| l.is_active)
+    }
+
+    pub fn layer_view_id(&self, idx: usize) -> Option<u64> {
+        self.inner.layers().get(idx).and_then(|l| l.view_id)
+    }
+
+    pub fn layer_clip_x(&self, idx: usize) -> f32 {
+        self.inner.layers().get(idx).map_or(0.0, |l| l.clip_rect.x)
+    }
+
+    pub fn layer_clip_y(&self, idx: usize) -> f32 {
+        self.inner.layers().get(idx).map_or(0.0, |l| l.clip_rect.y)
+    }
+
+    pub fn layer_clip_w(&self, idx: usize) -> f32 {
+        self.inner.layers().get(idx).map_or(0.0, |l| l.clip_rect.w)
+    }
+
+    pub fn layer_clip_h(&self, idx: usize) -> f32 {
+        self.inner.layers().get(idx).map_or(0.0, |l| l.clip_rect.h)
+    }
+
+    pub fn layer_bg_start(&self, idx: usize) -> usize {
+        self.inner.layers().get(idx).map_or(0, |l| l.bg.start)
+    }
+
+    pub fn layer_bg_count(&self, idx: usize) -> usize {
+        self.inner.layers().get(idx).map_or(0, |l| l.bg.count)
+    }
+
+    pub fn layer_glyph_start(&self, idx: usize) -> usize {
+        self.inner.layers().get(idx).map_or(0, |l| l.glyph.start)
+    }
+
+    pub fn layer_glyph_count(&self, idx: usize) -> usize {
+        self.inner.layers().get(idx).map_or(0, |l| l.glyph.count)
+    }
+
+    pub fn layer_primitive_start(&self, idx: usize) -> usize {
+        self.inner
+            .layers()
+            .get(idx)
+            .map_or(0, |l| l.primitive.start)
+    }
+
+    pub fn layer_primitive_count(&self, idx: usize) -> usize {
+        self.inner
+            .layers()
+            .get(idx)
+            .map_or(0, |l| l.primitive.count)
+    }
+
+    pub fn layer_overlay_start(&self, idx: usize) -> usize {
+        self.inner.layers().get(idx).map_or(0, |l| l.overlay.start)
+    }
+
+    pub fn layer_overlay_count(&self, idx: usize) -> usize {
+        self.inner.layers().get(idx).map_or(0, |l| l.overlay.count)
     }
 
     pub fn cell_width(&self) -> f32 {
@@ -395,10 +635,6 @@ impl SlimVimEditor {
         self.inner
             .decorations_json()
             .map_err(|err| JsValue::from_str(&err.to_string()))
-    }
-
-    pub fn status_message(&self) -> Option<String> {
-        self.inner.status_message()
     }
 
     pub fn cursor_byte(&self) -> Option<usize> {

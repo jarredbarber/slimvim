@@ -6,6 +6,7 @@ use crate::keymap::{
 };
 use crate::plugin::{Plugin, PluginDispatch, PluginState, TimeoutEvent};
 use crate::theme::{ResolvedTheme, ThemeError};
+use slimvim_core::wal::WalTxKind;
 use slimvim_core::{
     BufferId, BufferRevision, CoreError, EditIntent, EditOrigin, Selection, SelectionSet,
     Transaction, TransactionReceipt, ViewId, Workspace,
@@ -128,11 +129,21 @@ pub enum HostError {
     Keymap(#[from] KeymapError),
 }
 
+/// WAL-compatible transaction record produced during a `HostBootstrap` dispatch.
+#[derive(Debug, Clone)]
+pub struct CommittedWalTx {
+    pub buffer_id: BufferId,
+    pub from_rev: BufferRevision,
+    pub to_rev: BufferRevision,
+    pub kind: WalTxKind,
+}
+
 /// Summary of a single `HostBootstrap` dispatch or lifecycle invocation.
 #[derive(Debug, Clone)]
 pub struct DispatchReport {
     pub dispatch: PluginDispatch,
     pub transactions: Vec<TransactionReceipt>,
+    pub wal_txs: Vec<CommittedWalTx>,
     pub timed_out: Option<TimeoutEvent>,
     pub resolved_commands: Vec<String>,
 }
@@ -142,6 +153,7 @@ impl Default for DispatchReport {
         Self {
             dispatch: PluginDispatch::Pass,
             transactions: Vec::new(),
+            wal_txs: Vec::new(),
             timed_out: None,
             resolved_commands: Vec::new(),
         }
@@ -895,7 +907,23 @@ impl HostBootstrap {
         let prev_focus = self.state.focus_router.current().clone();
 
         for tx in effects.transactions {
+            let wal_kind = WalTxKind::Apply {
+                origin: tx.origin.clone(),
+                changes: tx.changes.clone(),
+                selection_update: tx.selection_update.clone(),
+                viewport_update: tx.viewport_update,
+                record_undo: tx.record_undo,
+                mark_dirty: tx.mark_dirty,
+                base_revision_update: tx.base_revision_update.clone(),
+            };
+            let target_buffer = tx.target_buffer;
             let receipt = self.state.workspace.apply_transaction(tx)?;
+            report.wal_txs.push(CommittedWalTx {
+                buffer_id: target_buffer,
+                from_rev: receipt.from_rev,
+                to_rev: receipt.to_rev,
+                kind: wal_kind,
+            });
             report.transactions.push(receipt.clone());
             self.notify_transaction(&receipt, now_ms, report, next_depth)?;
         }
@@ -985,7 +1013,20 @@ impl HostBootstrap {
                     let target = view_id
                         .or_else(|| self.state.workspace.active_view_id())
                         .ok_or(HostError::NoActiveView)?;
+                    let buffer_id = self
+                        .state
+                        .workspace
+                        .view(target)
+                        .map(|v| v.buffer_id);
                     if let Some(receipt) = self.state.workspace.undo(target)? {
+                        if let Some(buf_id) = buffer_id {
+                            report.wal_txs.push(CommittedWalTx {
+                                buffer_id: buf_id,
+                                from_rev: receipt.from_rev,
+                                to_rev: receipt.to_rev,
+                                kind: WalTxKind::Undo,
+                            });
+                        }
                         report.transactions.push(receipt.clone());
                         self.notify_transaction(&receipt, now_ms, report, next_depth)?;
                     }
@@ -994,7 +1035,20 @@ impl HostBootstrap {
                     let target = view_id
                         .or_else(|| self.state.workspace.active_view_id())
                         .ok_or(HostError::NoActiveView)?;
+                    let buffer_id = self
+                        .state
+                        .workspace
+                        .view(target)
+                        .map(|v| v.buffer_id);
                     if let Some(receipt) = self.state.workspace.redo(target)? {
+                        if let Some(buf_id) = buffer_id {
+                            report.wal_txs.push(CommittedWalTx {
+                                buffer_id: buf_id,
+                                from_rev: receipt.from_rev,
+                                to_rev: receipt.to_rev,
+                                kind: WalTxKind::Redo,
+                            });
+                        }
                         report.transactions.push(receipt.clone());
                         self.notify_transaction(&receipt, now_ms, report, next_depth)?;
                     }

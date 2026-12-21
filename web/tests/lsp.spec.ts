@@ -182,9 +182,11 @@ test('LSP stdio bridge delivers diagnostics, hover, completion overlay, and cros
     expect(initialText.slice(initialDecs[0].start_byte, initialDecs[0].end_byte)).toBe('hel');
 
     // Edit at line 0 and confirm diagnostic decoration remains anchored on 'hel'
-    await page.locator('#editor-canvas').click();
+    await page.locator('#editor-canvas').click({ position: { x: 10, y: 5 } });
+    await page.keyboard.press('i');
     await page.keyboard.type('// hdr', { delay: 5 });
     await page.keyboard.press('Enter');
+    await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__slimvim?.activeText().startsWith('// hdr\n'));
 
     const shiftedDecs = await page.evaluate(() => window.__slimvim!.decorations());
@@ -201,10 +203,9 @@ test('LSP stdio bridge delivers diagnostics, hover, completion overlay, and cros
     await page.keyboard.press('Escape');
     await expect(page.locator('#lsp-overlay')).toBeHidden();
 
-    // Move cursor from line 1 ("fn main() {") down one line to end of 'hel' on line 2 ("    let val = hel;")
+    // Move cursor from line 1 ("fn main() {") down one line to ';' right after 'hel' on line 2 ("    let val = hel;")
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('End');
-    await page.keyboard.press('ArrowLeft');
 
     // Trigger completion via Ctrl+Space and accept via Enter
     await page.keyboard.press('Control+Space');

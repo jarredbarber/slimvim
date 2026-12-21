@@ -8,7 +8,9 @@ rust-version.workspace = true
 [dependencies]
 rustybuzz = "0.20"
 slimvim-core = { path = "../slimvim-core" }
+slimvim-plugins = { path = "../slimvim-plugins" }
 slimvim-protocol = { path = "../slimvim-protocol" }
+slimvim-syntax = { path = "../slimvim-syntax" }
 swash = "0.1"
 thiserror = "2"
 

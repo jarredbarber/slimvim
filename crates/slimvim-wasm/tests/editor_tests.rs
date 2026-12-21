@@ -8,6 +8,7 @@ use slimvim_protocol::{
     BaseRevision, ConflictInfo, ErrorCode, FileMetadata, ProtocolError, SystemRequestEnvelope,
     SystemResponse, SystemResponseEnvelope, Uri, WatchEvent,
 };
+use slimvim_render::frame::LayerKind;
 use slimvim_wasm::engine::EditorEngine;
 
 fn load_primary_font() -> Vec<u8> {
@@ -33,7 +34,10 @@ fn editor_engine_opens_edits_renders_and_marks_saved() {
     assert!(!engine.glyph_slice().is_empty());
     assert!(!engine.overlay_slice().is_empty());
 
-    // Move to end of line and type " world"
+    // Enter Insert mode, move to end of line, and type " world"
+    engine
+        .apply_edit_intent_json(&key_intent_json(KeyCode::Char('i')))
+        .unwrap();
     let end_intent = serde_json::to_string(&EditIntent::KeyChord(KeyChord {
         key: KeyCode::End,
         modifiers: KeyModifiers::default(),
@@ -77,7 +81,10 @@ fn editor_engine_emits_wal_snapshot_tx_undo_clear_enforces_readonly_and_replays(
         .open_document("file:///tmp/wal_doc.rs", "hello", Some(rev0.clone()), Some("rust"))
         .unwrap();
 
-    // Clean cursor navigation must not dirty the buffer or emit WAL records
+    // Enter Insert mode so End moves to line end; clean cursor navigation must not dirty the buffer or emit WAL records
+    engine
+        .apply_edit_intent_json(&key_intent_json(KeyCode::Char('i')))
+        .unwrap();
     let end_intent = serde_json::to_string(&EditIntent::KeyChord(KeyChord {
         key: KeyCode::End,
         modifiers: KeyModifiers::default(),
@@ -143,6 +150,8 @@ fn editor_engine_emits_wal_snapshot_tx_undo_clear_enforces_readonly_and_replays(
     // New edit after replay emits only Tx (not a duplicate Snapshot)
     assert_eq!(restored.pending_wal_op_count(), 1);
     assert_eq!(restored.pop_wal_op().unwrap().kind, "tx");
+    // Ensure Normal mode for read-only navigation test
+    assert_eq!(restored.active_mode(), "normal");
 
     // Read-only mode blocks mutations cleanly, and cursor navigation in a dirty buffer emits zero WAL ops
     restored.set_read_only(true);
@@ -210,6 +219,11 @@ fn editor_engine_scrolls_horizontally_when_typing_and_moving_with_gutter() {
     assert_eq!(engine.active_viewport().unwrap().width_cols, text_cols);
     assert_eq!(engine.active_viewport().unwrap().scroll_col, 0);
     assert!(text_cols >= 8, "unexpectedly narrow text_cols: {text_cols}");
+
+    // Enter Insert mode so character typing places the cursor past the last inserted char
+    engine
+        .apply_edit_intent_json(&key_intent_json(KeyCode::Char('i')))
+        .unwrap();
 
     // Type (text_cols - 1) chars: cursor reaches rightmost text column without scrolling yet
     let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -289,6 +303,7 @@ fn editor_engine_horizontal_scroll_handles_tabs_utf8_gutter_growth_and_resize() 
     engine
         .open_document("file:///tmp/tabs.txt", "\t\t\t\t\txyz", None, None)
         .unwrap();
+    engine.apply_edit_intent_json(&key_intent_json(KeyCode::Char('i'))).unwrap();
     let total_cols = engine.cols();
     let gutter_cols = engine.cursor_visual_col().unwrap();
     let text_cols = total_cols - gutter_cols;
@@ -311,6 +326,7 @@ fn editor_engine_horizontal_scroll_handles_tabs_utf8_gutter_growth_and_resize() 
     engine
         .open_document("file:///tmp/utf8.txt", &utf8_line, None, None)
         .unwrap();
+    engine.apply_edit_intent_json(&key_intent_json(KeyCode::Char('i'))).unwrap();
     assert!(engine.apply_edit_intent_json(&key_intent_json(KeyCode::End)).unwrap());
     assert_eq!(engine.cursor_visual_col(), Some(total_cols - 1));
     assert_eq!(engine.active_viewport().unwrap().scroll_col, 23 - text_cols);
@@ -326,6 +342,7 @@ fn editor_engine_horizontal_scroll_handles_tabs_utf8_gutter_growth_and_resize() 
     engine
         .open_document("file:///tmp/lines.txt", &nine_lines, None, None)
         .unwrap();
+    engine.apply_edit_intent_json(&key_intent_json(KeyCode::Char('i'))).unwrap();
     // Move to last line and End
     for _ in 0..8 {
         engine.apply_edit_intent_json(&key_intent_json(KeyCode::Down)).unwrap();
@@ -737,7 +754,7 @@ fn editor_engine_replay_wal_bytes_reports_corrupt_tail_and_recovers_prefix() {
         .open_document("file:///tmp/corrupt_engine.txt", "abc", Some(rev0.clone()), None)
         .unwrap();
     engine
-        .apply_edit_intent_json(&key_intent_json(KeyCode::End))
+        .apply_edit_intent_json(&key_intent_json(KeyCode::Char('A')))
         .unwrap();
 
     // Edit 1 ("def") -> emits Snapshot + Tx 1
@@ -912,4 +929,189 @@ fn editor_engine_pumps_lsp_requests_and_applies_diagnostics_and_hover_overlay() 
     assert_eq!(decs[0]["label"], "unused x");
     assert_eq!(decs[0]["start_byte"], 16);
     assert_eq!(decs[0]["end_byte"], 17);
+}
+
+#[test]
+fn editor_engine_host_bootstrap_vim_splits_pointer_wheel_syntax_and_overlays() {
+    let font = load_primary_font();
+    let mut engine = EditorEngine::new(&font, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(800, 500);
+    engine
+        .set_workspace_root("file:///workspace")
+        .unwrap();
+
+    let rs_src = (0..30)
+        .map(|i| format!("pub fn fn_{i}() -> i32 {{ {i} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    engine
+        .open_document("file:///workspace/main.rs", &rs_src, None, Some("rust"))
+        .unwrap();
+
+    assert_eq!(engine.active_mode(), "normal");
+    assert_eq!(engine.view_count(), 1);
+
+    // Real Vim typing: `i` -> insert text -> `<Esc>` -> `dd` -> `u` -> `<C-r>`
+    engine
+        .apply_key_chord_json(&key_intent_json(KeyCode::Char('i')), 10.0)
+        .unwrap();
+    assert_eq!(engine.active_mode(), "insert");
+    for ch in "// top\n".chars() {
+        let k = if ch == '\n' {
+            KeyCode::Enter
+        } else {
+            KeyCode::Char(ch)
+        };
+        engine.apply_key_chord_json(&key_intent_json(k), 12.0).unwrap();
+    }
+    engine
+        .apply_key_chord_json(&key_intent_json(KeyCode::Escape), 15.0)
+        .unwrap();
+    assert_eq!(engine.active_mode(), "normal");
+    assert!(engine.active_text().starts_with("// top\n"));
+    assert!(engine.is_dirty());
+
+    // `:vsp` splits vertically, `<C-w> h` switches focus back to left split
+    for ch in ":vsp".chars() {
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char(ch)), 20.0)
+            .unwrap();
+    }
+    assert_eq!(engine.active_mode(), "command");
+    assert!(
+        engine.layers().iter().any(|l| l.kind == LayerKind::Overlay),
+        "expected CommandLine overlay layer"
+    );
+    engine
+        .apply_key_chord_json(&key_intent_json(KeyCode::Enter), 25.0)
+        .unwrap();
+    assert_eq!(engine.view_count(), 2);
+    let right_view = engine.active_view_id().unwrap();
+
+    // Scroll right view with wheel, then click left pane via pointer_down to switch focus
+    let cw = engine.cell_width();
+    let ch = engine.cell_height();
+    assert!(engine.wheel_scroll(650.0, 100.0, 5, 0));
+    assert_eq!(engine.view_scroll_line(right_view), Some(5));
+
+    assert!(engine.pointer_down(100.0, ch * 2.5, 0, false, false, false));
+    let left_view = engine.active_view_id().unwrap();
+    assert_ne!(left_view, right_view);
+    assert_eq!(engine.view_scroll_line(left_view), Some(0));
+    assert!(engine.pointer_up(100.0, ch * 2.5));
+
+    // `<C-w> l` returns focus to right_view
+    let ctrl_w = serde_json::to_string(&EditIntent::KeyChord(KeyChord {
+        key: KeyCode::Char('w'),
+        modifiers: KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::default()
+        },
+    }))
+    .unwrap();
+    engine.apply_key_chord_json(&ctrl_w, 30.0).unwrap();
+    engine
+        .apply_key_chord_json(&key_intent_json(KeyCode::Char('l')), 32.0)
+        .unwrap();
+    assert_eq!(engine.active_view_id(), Some(right_view));
+
+    // Soft-wrap command `:set wrap`
+    for ch in ":set wrap".chars() {
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char(ch)), 40.0)
+            .unwrap();
+    }
+    engine
+        .apply_key_chord_json(&key_intent_json(KeyCode::Enter), 42.0)
+        .unwrap();
+
+    // Picker overlay (`<C-p>`) emits SystemRequest::List and renders Overlay layer
+    let ctrl_p = serde_json::to_string(&EditIntent::KeyChord(KeyChord {
+        key: KeyCode::Char('p'),
+        modifiers: KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::default()
+        },
+    }))
+    .unwrap();
+    engine.apply_key_chord_json(&ctrl_p, 50.0).unwrap();
+    assert!(engine.overlay_json().is_some());
+    let reqs = engine.drain_system_requests();
+    assert_eq!(reqs.len(), 1);
+    let list_req_id = reqs[0].id.clone();
+
+    // Feed SystemResponse::List with two files, filter to "helper.rs", press Enter -> Read -> open
+    let list_resp = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": list_req_id,
+        "kind": "list",
+        "result": {
+            "uri": "file:///workspace",
+            "entries": [
+                { "uri": "file:///workspace/main.rs", "byte_len": 100, "modified_unix_ms": null, "base_revision": null, "is_dir": false, "readonly": false },
+                { "uri": "file:///workspace/helper.rs", "byte_len": 42, "modified_unix_ms": null, "base_revision": null, "is_dir": false, "readonly": false }
+            ]
+        }
+    });
+    engine
+        .handle_system_response_json(&list_resp.to_string())
+        .unwrap();
+    for ch in "help".chars() {
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char(ch)), 56.0)
+            .unwrap();
+    }
+    let ov_json = engine.overlay_json().unwrap();
+    assert!(ov_json.contains("helper.rs"));
+    engine
+        .apply_key_chord_json(&key_intent_json(KeyCode::Enter), 60.0)
+        .unwrap();
+    assert!(engine.overlay_json().is_none());
+    let read_reqs = engine.drain_system_requests();
+    assert_eq!(read_reqs.len(), 1);
+    let read_resp = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": read_reqs[0].id,
+        "kind": "read",
+        "result": {
+            "uri": "file:///workspace/helper.rs",
+            "content": "pub fn help() -> bool { true }\n",
+            "base_revision": { "byte_len": 31, "sha256": "abc123" },
+            "metadata": { "uri": "file:///workspace/helper.rs", "byte_len": 31, "modified_unix_ms": null, "base_revision": null, "is_dir": false, "readonly": false }
+        }
+    });
+    engine
+        .handle_system_response_json(&read_resp.to_string())
+        .unwrap();
+    assert_eq!(engine.active_uri().as_deref(), Some("file:///workspace/helper.rs"));
+    assert!(engine.active_text().contains("pub fn help()"));
+
+    // Anchored diagnostic decoration on helper.rs
+    let decos_json = serde_json::json!([{
+        "id": 7,
+        "namespace": "lsp",
+        "kind": "Diagnostic",
+        "start_byte": 7,
+        "end_byte": 11,
+        "start_bias": "Left",
+        "end_bias": "Right",
+        "label": "unused",
+        "style_token": "error"
+    }]);
+    engine
+        .set_decorations_json("file:///workspace/helper.rs", &decos_json.to_string())
+        .unwrap();
+    assert!(engine.primitive_count() > 0);
+
+    // Idle syntax hook resumes step-limited parse cleanly
+    engine.set_syntax_step_limit(Some(1));
+    let big_rs = (0..120)
+        .map(|i| format!("pub fn big_{i}(x: i32) -> i32 {{ x + {i} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    engine
+        .open_document("file:///workspace/big.rs", &big_rs, None, Some("rust"))
+        .unwrap();
+    let _ = engine.tick_idle_syntax(None);
+    assert!(cw > 0.0 && ch > 0.0);
 }

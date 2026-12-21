@@ -149,6 +149,45 @@ pub struct ThemeTokens {
 
 impl Default for ThemeTokens {
     fn default() -> Self {
+        let mut syntax = BTreeMap::new();
+        for (capture, hex) in [
+            ("attribute", "#c4a7e7"),
+            ("boolean", "#eb6f92"),
+            ("comment", "#6e6a86"),
+            ("constant", "#eb6f92"),
+            ("constructor", "#9ccfd8"),
+            ("embedded", "#e0def4"),
+            ("escape", "#f6c177"),
+            ("function", "#ebbcba"),
+            ("keyword", "#c4a7e7"),
+            ("label", "#9ccfd8"),
+            ("module", "#9ccfd8"),
+            ("namespace", "#9ccfd8"),
+            ("number", "#f6c177"),
+            ("operator", "#908caa"),
+            ("property", "#9ccfd8"),
+            ("punctuation", "#908caa"),
+            ("string", "#f6c177"),
+            ("tag", "#eb6f92"),
+            ("text", "#e4e7ef"),
+            ("text.title", "#c4a7e7"),
+            ("text.uri", "#9ccfd8"),
+            ("type", "#9ccfd8"),
+            ("variable", "#e4e7ef"),
+        ] {
+            syntax.insert(capture.to_owned(), hex.to_owned());
+        }
+
+        let mut diagnostics = BTreeMap::new();
+        for (sev, hex) in [
+            ("error", "#eb6f92"),
+            ("warning", "#f6c177"),
+            ("info", "#9ccfd8"),
+            ("hint", "#31748f"),
+        ] {
+            diagnostics.insert(sev.to_owned(), hex.to_owned());
+        }
+
         Self {
             name: "slimvim-default".to_owned(),
             appearance: ThemeAppearance::Dark,
@@ -161,8 +200,8 @@ impl Default for ThemeTokens {
             line_highlight: "#1f232b".to_owned(),
             status_bg: "#1f232b".to_owned(),
             status_fg: "#c7cdd9".to_owned(),
-            syntax: BTreeMap::new(),
-            diagnostics: BTreeMap::new(),
+            syntax,
+            diagnostics,
         }
     }
 }

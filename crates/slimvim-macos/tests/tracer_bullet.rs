@@ -280,16 +280,14 @@ fn headless_offscreen_wgpu_renders_all_layers_and_detects_edit_delta() -> TestRe
     let mut atlas = GlyphAtlas::new(&fonts.primary, fonts.fallback.as_deref(), 14.0, 1.25, 1.0)?;
     let theme = ThemeTokens::default();
 
-    let blank_frame = RenderFrame {
-        clip_rect: slimvim_render::frame::RenderClipRect {
-            x: 0.0,
-            y: 0.0,
-            w: width as f32,
-            h: height as f32,
-        },
-        default_bg_rgba: RgbaColor::parse_hex(&theme.background)?.to_f32_array(),
-        ..RenderFrame::default()
+    let mut blank_frame = RenderFrame::default();
+    blank_frame.clip_rect = slimvim_render::frame::RenderClipRect {
+        x: 0.0,
+        y: 0.0,
+        w: width as f32,
+        h: height as f32,
     };
+    blank_frame.default_bg_rgba = RgbaColor::parse_hex(&theme.background)?.to_f32_array();
     let blank_pixels = renderer.render_offscreen_rgba(width, height, &blank_frame, &mut atlas)?;
     assert_eq!(blank_pixels.len(), (width * height * 4) as usize);
 
