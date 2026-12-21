@@ -3,8 +3,8 @@ use crate::keymap::{PendingOperator, PendingOperatorSpec};
 use crate::theme::ResolvedTheme;
 use serde::{Deserialize, Serialize};
 use slimvim_core::{
-    Buffer, BufferId, SplitDirection, TabId, Transaction, ViewId, ViewState, VirtualLine,
-    Workspace,
+    Buffer, BufferId, FoldRange, SplitDirection, TabId, Transaction, ViewId, ViewState,
+    VirtualLine, Workspace,
 };
 use slimvim_protocol::{
     BaseRevision, RequestId, SystemRequest, SystemRequestEnvelope, ThemeTokens, Uri,
@@ -55,6 +55,17 @@ pub enum ViewAction {
     SetVirtualLines {
         target_view: Option<ViewId>,
         lines: Vec<VirtualLine>,
+    },
+    AddFold {
+        target_view: Option<ViewId>,
+        fold: FoldRange,
+    },
+    RemoveFold {
+        target_view: Option<ViewId>,
+        start_line: usize,
+    },
+    ClearFolds {
+        target_view: Option<ViewId>,
     },
 }
 

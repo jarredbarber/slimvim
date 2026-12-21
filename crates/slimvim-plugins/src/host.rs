@@ -9,7 +9,7 @@ use crate::theme::{ResolvedTheme, ThemeError};
 use slimvim_core::wal::WalTxKind;
 use slimvim_core::{
     BufferId, BufferRevision, CoreError, EditIntent, EditOrigin, Selection, SelectionSet,
-    Transaction, TransactionReceipt, ViewId, Workspace,
+    Transaction, TransactionReceipt, ViewId, ViewState, Workspace,
 };
 use slimvim_protocol::{
     BaseRevision, ConfigFile, KeymapBinding, SystemRequestEnvelope, SystemResponse,
@@ -1094,18 +1094,23 @@ impl HostBootstrap {
                     self.state.workspace.tab_only()?;
                 }
                 ViewAction::SetVirtualLines { target_view, lines } => {
-                    let target = target_view
-                        .or_else(|| self.state.workspace.active_view_id())
-                        .ok_or(HostError::NoActiveView)?;
-                    let view = self
-                        .state
-                        .workspace
-                        .view_mut(target)
-                        .ok_or(CoreError::ViewNotFound(target))?;
+                    let view = self.resolve_view_mut(target_view)?;
                     view.clear_virtual_lines();
                     for vline in lines {
                         view.add_virtual_line(vline);
                     }
+                }
+                ViewAction::AddFold { target_view, fold } => {
+                    self.resolve_view_mut(target_view)?.add_fold(fold);
+                }
+                ViewAction::RemoveFold {
+                    target_view,
+                    start_line,
+                } => {
+                    self.resolve_view_mut(target_view)?.remove_fold(start_line);
+                }
+                ViewAction::ClearFolds { target_view } => {
+                    self.resolve_view_mut(target_view)?.clear_folds();
                 }
             }
         }
@@ -1183,6 +1188,17 @@ impl HostBootstrap {
         }
 
         Ok(())
+    }
+
+    fn resolve_view_mut(&mut self, target_view: Option<ViewId>) -> Result<&mut ViewState, HostError> {
+        let target = target_view
+            .or_else(|| self.state.workspace.active_view_id())
+            .ok_or(HostError::NoActiveView)?;
+        Ok(self
+            .state
+            .workspace
+            .view_mut(target)
+            .ok_or(CoreError::ViewNotFound(target))?)
     }
 
     fn clear_overlay_if_owned_by(
