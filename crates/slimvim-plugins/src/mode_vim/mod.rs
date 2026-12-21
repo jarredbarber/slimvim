@@ -1,3 +1,4 @@
+pub mod block;
 pub mod diff;
 pub mod edit;
 pub mod ex;
@@ -9,6 +10,12 @@ pub mod search;
 pub mod spell;
 pub mod text_object;
 
+use block::{
+    BlockAnchor, BlockCaseOp, BlockInsertSession, BlockRect, compute_block_case,
+    compute_block_delete, compute_block_indent, compute_block_put, compute_block_replace,
+    extract_block_text, finish_block_insert, project_block_selections, start_block_change_insert,
+    start_block_insert, swap_block_corners, top_left_cursor,
+};
 pub use ex::ExCommand;
 pub use motion::Motion;
 pub use register::{RegisterEntry, RegisterKind, RegisterStore};
@@ -57,6 +64,7 @@ pub enum VimMode {
     Replace,
     Visual,
     VisualLine,
+    VisualBlock,
     Command,
     Search,
 }
@@ -70,6 +78,7 @@ impl VimMode {
             Self::Replace => "replace",
             Self::Visual => "visual",
             Self::VisualLine => "visual_line",
+            Self::VisualBlock => "visual_block",
             Self::Command => "command",
             Self::Search => "search",
         }
@@ -153,6 +162,7 @@ enum PendingPrefix {
     RightBracket,
     LeftBracket,
     ReplaceChar,
+    BlockReplace,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +251,7 @@ impl PendingState {
             (None, Some(PendingPrefix::RightBracket)) => "]".to_owned(),
             (None, Some(PendingPrefix::LeftBracket)) => "[".to_owned(),
             (None, Some(PendingPrefix::ReplaceChar)) => "r".to_owned(),
+            (None, Some(PendingPrefix::BlockReplace)) => "r".to_owned(),
             (None, None) => "count".to_owned(),
         };
         let count_u32 = self
@@ -319,6 +330,9 @@ pub struct ModeVimPlugin {
     quickfix: quickfix::QuickfixState,
     diff: diff::DiffState,
     spell: spell::SpellState,
+    block_anchor: Option<BlockAnchor>,
+    block_dollar: bool,
+    block_insert: Option<BlockInsertSession>,
 }
 
 impl Default for ModeVimPlugin {
@@ -347,6 +361,9 @@ impl ModeVimPlugin {
             quickfix: quickfix::QuickfixState::new(),
             diff: diff::DiffState::new(),
             spell: spell::SpellState::new(),
+            block_anchor: None,
+            block_dollar: false,
+            block_insert: None,
         }
     }
 
@@ -374,6 +391,13 @@ impl ModeVimPlugin {
     }
 
     fn transition_mode(&mut self, next: VimMode, ctx: &mut PluginContext<'_>) {
+        if next != VimMode::VisualBlock {
+            self.block_anchor = None;
+            self.block_dollar = false;
+        }
+        if next != VimMode::Insert {
+            self.block_insert = None;
+        }
         self.mode = next;
         ctx.set_mode(next.as_str());
     }
@@ -527,6 +551,20 @@ impl ModeVimPlugin {
         let target = clamp_normal_cursor(&snap.rope, pos);
         let line = snap.rope.byte_to_line(target);
         let col = char_col_on_line(&snap.rope, line, target);
+        let vp = ensure_cursor_visible(&snap.rope, snap.viewport, target);
+        if self.mode == VimMode::VisualBlock
+            && let Some(anchor) = self.block_anchor
+        {
+            let sel_set = project_block_selections(
+                &snap.rope,
+                anchor,
+                target,
+                Some(col),
+                self.block_dollar,
+            );
+            self.queue_selections_tx(snap.buf_id, snap.view_id, sel_set, vp, ctx);
+            return;
+        }
         let new_sel = match self.mode {
             VimMode::Visual | VimMode::VisualLine => Selection {
                 anchor: snap.selection.anchor,
@@ -539,7 +577,6 @@ impl ModeVimPlugin {
                 goal_column: Some(col),
             },
         };
-        let vp = ensure_cursor_visible(&snap.rope, snap.viewport, target);
         self.queue_cursor_tx(snap.buf_id, snap.view_id, new_sel, vp, ctx);
     }
 
@@ -853,6 +890,13 @@ impl ModeVimPlugin {
         match intent {
             EditIntent::KeyChord(chord) => {
                 if is_escape_chord(chord) {
+                    if !is_replace
+                        && let Some(session) = self.block_insert.take()
+                    {
+                        self.repeat.clear_session();
+                        self.complete_block_insert(&session, &snap, ctx);
+                        return PluginDispatch::Handled;
+                    }
                     self.finish_insert_or_replace_on_escape(&snap, ctx);
                     return PluginDispatch::Handled;
                 }
@@ -1224,7 +1268,10 @@ impl ModeVimPlugin {
 
         if is_escape_chord(chord) {
             self.clear_pending(ctx);
-            if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+            if matches!(
+                self.mode,
+                VimMode::Visual | VimMode::VisualLine | VimMode::VisualBlock
+            ) {
                 let head = clamp_normal_cursor(&snap.rope, snap.selection.head);
                 self.transition_mode(VimMode::Normal, ctx);
                 self.queue_cursor_tx(
@@ -1245,6 +1292,12 @@ impl ModeVimPlugin {
             }
             if prefix == PendingPrefix::ReplaceChar {
                 return self.handle_replace_char_followup(chord, &snap, ctx);
+            }
+            if prefix == PendingPrefix::BlockReplace
+                && (chord.modifiers.ctrl || chord.modifiers.alt || chord.modifiers.meta)
+            {
+                self.clear_pending(ctx);
+                return PluginDispatch::Handled;
             }
             let KeyCode::Char(c) = chord.key else {
                 self.clear_pending(ctx);
@@ -1309,7 +1362,10 @@ impl ModeVimPlugin {
             return PluginDispatch::Pending;
         }
 
-        if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+        if matches!(
+            self.mode,
+            VimMode::Visual | VimMode::VisualLine | VimMode::VisualBlock
+        ) {
             return self.handle_visual_char(c, &snap, ctx);
         }
 
@@ -1400,6 +1456,27 @@ impl ModeVimPlugin {
                         self.apply_adjust_number_visual(increment, count, snap, ctx);
                     }
                     _ => {}
+                }
+                PluginDispatch::Handled
+            }
+            'v' if matches!(
+                self.mode,
+                VimMode::Normal | VimMode::Visual | VimMode::VisualLine | VimMode::VisualBlock
+            ) =>
+            {
+                self.clear_pending(ctx);
+                if self.mode == VimMode::VisualBlock {
+                    let target = clamp_normal_cursor(&snap.rope, snap.selection.head);
+                    self.transition_mode(VimMode::Normal, ctx);
+                    self.queue_cursor_tx(
+                        snap.buf_id,
+                        snap.view_id,
+                        Selection::cursor(target),
+                        None,
+                        ctx,
+                    );
+                } else {
+                    self.enter_visual_block(snap, ctx);
                 }
                 PluginDispatch::Handled
             }
@@ -1626,6 +1703,13 @@ impl ModeVimPlugin {
                     'c' => self.diff.jump_hunk(false, count, self.origin(), ctx),
                     's' => self.spell.jump_misspelling(false, count, self.origin(), ctx),
                     _ => {}
+                }
+                PluginDispatch::Handled
+            }
+            PendingPrefix::BlockReplace => {
+                self.clear_pending(ctx);
+                if self.mode == VimMode::VisualBlock {
+                    self.apply_visual_block_replace(c, snap, ctx);
                 }
                 PluginDispatch::Handled
             }
@@ -2038,6 +2122,8 @@ impl ModeVimPlugin {
                         None,
                         ctx,
                     );
+                } else if self.mode == VimMode::VisualBlock {
+                    self.switch_visual_block_to_linear(VimMode::Visual, snap, ctx);
                 } else {
                     self.transition_mode(VimMode::Visual, ctx);
                 }
@@ -2054,10 +2140,15 @@ impl ModeVimPlugin {
                         None,
                         ctx,
                     );
+                } else if self.mode == VimMode::VisualBlock {
+                    self.switch_visual_block_to_linear(VimMode::VisualLine, snap, ctx);
                 } else {
                     self.transition_mode(VimMode::VisualLine, ctx);
                 }
                 PluginDispatch::Handled
+            }
+            _ if self.mode == VimMode::VisualBlock => {
+                self.handle_visual_block_char(c, count, reg, snap, ctx)
             }
             'd' | 'x' => {
                 self.apply_visual_operator(Operator::Delete, reg, 1, false, snap, ctx);
@@ -2154,7 +2245,7 @@ impl ModeVimPlugin {
     }
 
     fn apply_motion(
-        &self,
+        &mut self,
         motion: Motion,
         count: usize,
         snap: &ActiveSnapshot,
@@ -2170,6 +2261,46 @@ impl ModeVimPlugin {
             count,
             false,
         );
+
+        if self.mode == VimMode::VisualBlock
+            && let Some(anchor) = self.block_anchor
+        {
+            self.block_dollar = match motion {
+                Motion::LineEnd => true,
+                Motion::Down
+                | Motion::Up
+                | Motion::FileStart { .. }
+                | Motion::FileEnd { .. }
+                | Motion::HalfPageDown
+                | Motion::HalfPageUp
+                | Motion::ParagraphBackward
+                | Motion::ParagraphForward
+                | Motion::ViewportTop
+                | Motion::ViewportMiddle
+                | Motion::ViewportBottom => self.block_dollar,
+                _ => false,
+            };
+            let (head, goal_col) =
+                if self.block_dollar && outcome.goal_column != Some(usize::MAX) {
+                    let line = snap.rope.byte_to_line(outcome.cursor);
+                    (
+                        byte_at_line_char_col(&snap.rope, line, usize::MAX, false),
+                        Some(usize::MAX),
+                    )
+                } else {
+                    (outcome.cursor, outcome.goal_column)
+                };
+            let sel_set = project_block_selections(
+                &snap.rope,
+                anchor,
+                head,
+                goal_col,
+                self.block_dollar,
+            );
+            let vp = ensure_cursor_visible(&snap.rope, snap.viewport, head).or(outcome.viewport);
+            self.queue_selections_tx(snap.buf_id, snap.view_id, sel_set, vp, ctx);
+            return;
+        }
 
         let next_sel = match self.mode {
             VimMode::Visual | VimMode::VisualLine => Selection {
@@ -2342,6 +2473,20 @@ impl ModeVimPlugin {
 
         if let Some(cursor) = target_cursor {
             let col = char_col_on_line(rope, target_line, cursor);
+            let vp_opt = (vp != snap.viewport).then_some(vp);
+            if self.mode == VimMode::VisualBlock
+                && let Some(anchor) = self.block_anchor
+            {
+                let sel_set = project_block_selections(
+                    rope,
+                    anchor,
+                    cursor,
+                    Some(col),
+                    self.block_dollar,
+                );
+                self.queue_selections_tx(snap.buf_id, snap.view_id, sel_set, vp_opt, ctx);
+                return;
+            }
             let next_sel = match self.mode {
                 VimMode::Visual | VimMode::VisualLine => Selection {
                     anchor: snap.selection.anchor,
@@ -2354,7 +2499,7 @@ impl ModeVimPlugin {
                     goal_column: Some(col),
                 },
             };
-            self.queue_cursor_tx(snap.buf_id, snap.view_id, next_sel, (vp != snap.viewport).then_some(vp), ctx);
+            self.queue_cursor_tx(snap.buf_id, snap.view_id, next_sel, vp_opt, ctx);
         } else if vp != snap.viewport {
             let tx = Transaction::builder(snap.buf_id)
                 .target_view(snap.view_id)
@@ -2814,6 +2959,20 @@ impl ModeVimPlugin {
                         inserted,
                         Selection::cursor(cursor_after),
                         None,
+                        ctx,
+                    );
+                }
+            }
+            RegisterKind::Blockwise => {
+                if let Some((changes, cursor_after)) =
+                    compute_block_put(rope, head, &entry.text, after, count)
+                {
+                    self.queue_multi_edit_tx(
+                        snap.buf_id,
+                        snap.view_id,
+                        changes,
+                        Selection::cursor(cursor_after),
+                        ensure_cursor_visible(rope, snap.viewport, cursor_after),
                         ctx,
                     );
                 }
@@ -3283,6 +3442,236 @@ impl ModeVimPlugin {
         );
     }
 
+    fn switch_visual_block_to_linear(
+        &mut self,
+        target_mode: VimMode,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let rope = &snap.rope;
+        let sel = snap.selection;
+        let anchor_byte = self.block_anchor.map_or(sel.anchor, |a| {
+            byte_at_line_char_col(rope, a.line, a.col, false)
+        });
+        let head = clamp_normal_cursor(rope, sel.head);
+        self.transition_mode(target_mode, ctx);
+        self.queue_cursor_tx(
+            snap.buf_id,
+            snap.view_id,
+            Selection {
+                anchor: anchor_byte,
+                head,
+                goal_column: sel.goal_column,
+            },
+            None,
+            ctx,
+        );
+    }
+
+    fn enter_visual_block(&mut self, snap: &ActiveSnapshot, ctx: &mut PluginContext<'_>) {
+        let rope = &snap.rope;
+        let head = clamp_normal_cursor(rope, snap.selection.head);
+        let anchor_byte = if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+            clamp_normal_cursor(rope, snap.selection.anchor)
+        } else {
+            head
+        };
+        let anchor_line = rope.byte_to_line(anchor_byte);
+        let anchor_col = char_col_on_line(rope, anchor_line, anchor_byte);
+        let anchor = BlockAnchor {
+            line: anchor_line,
+            col: anchor_col,
+        };
+        self.transition_mode(VimMode::VisualBlock, ctx);
+        self.block_anchor = Some(anchor);
+        self.block_dollar = false;
+        let sel_set = project_block_selections(rope, anchor, head, snap.selection.goal_column, false);
+        self.queue_selections_tx(snap.buf_id, snap.view_id, sel_set, None, ctx);
+    }
+
+    fn handle_visual_block_char(
+        &mut self,
+        c: char,
+        count: usize,
+        reg: Option<char>,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        let rope = &snap.rope;
+        let Some(anchor) = self.block_anchor else {
+            self.transition_mode(VimMode::Normal, ctx);
+            return PluginDispatch::Handled;
+        };
+        let rect = BlockRect::from_anchor_and_head(rope, anchor, snap.selection.head, self.block_dollar);
+
+        match c {
+            'o' | 'O' => {
+                let (new_anchor, new_head, new_goal, new_dollar) = swap_block_corners(
+                    rope,
+                    anchor,
+                    snap.selection.head,
+                    self.block_dollar,
+                    c == 'O',
+                );
+                self.block_anchor = Some(new_anchor);
+                self.block_dollar = new_dollar;
+                let sel_set =
+                    project_block_selections(rope, new_anchor, new_head, new_goal, new_dollar);
+                self.queue_selections_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    sel_set,
+                    ensure_cursor_visible(rope, snap.viewport, new_head),
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            'y' => {
+                let yanked = extract_block_text(rope, rect);
+                self.registers.set_yank(reg, yanked, RegisterKind::Blockwise);
+                let cursor = top_left_cursor(rope, rect);
+                self.transition_mode(VimMode::Normal, ctx);
+                self.queue_cursor_tx(snap.buf_id, snap.view_id, Selection::cursor(cursor), None, ctx);
+                PluginDispatch::Handled
+            }
+            'd' | 'x' => {
+                let (changes, cursor_after, yanked) = compute_block_delete(rope, rect, false);
+                self.registers
+                    .set_delete(reg, yanked, RegisterKind::Blockwise);
+                self.transition_mode(VimMode::Normal, ctx);
+                self.queue_multi_edit_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    changes,
+                    Selection::cursor(cursor_after),
+                    None,
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            'c' | 's' => {
+                let (changes, cursor_after, yanked) = compute_block_delete(rope, rect, true);
+                self.registers
+                    .set_delete(reg, yanked, RegisterKind::Blockwise);
+                let session = start_block_change_insert(rect, cursor_after);
+                self.transition_mode(VimMode::Insert, ctx);
+                self.block_insert = Some(session);
+                self.queue_multi_edit_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    changes,
+                    Selection::cursor(cursor_after),
+                    None,
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            'I' | 'A' => {
+                let (session, insert_pos) = start_block_insert(rope, rect, c == 'A');
+                self.transition_mode(VimMode::Insert, ctx);
+                self.block_insert = Some(session);
+                self.queue_cursor_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    Selection::cursor(insert_pos),
+                    ensure_cursor_visible(rope, snap.viewport, insert_pos),
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            'r' => {
+                self.pending.prefix = Some(PendingPrefix::BlockReplace);
+                self.sync_pending_spec(ctx);
+                PluginDispatch::Pending
+            }
+            '~' | 'u' | 'U' => {
+                let op = match c {
+                    '~' => BlockCaseOp::Toggle,
+                    'u' => BlockCaseOp::Lower,
+                    _ => BlockCaseOp::Upper,
+                };
+                let (changes, cursor_after) = compute_block_case(rope, rect, op);
+                self.transition_mode(VimMode::Normal, ctx);
+                self.queue_multi_edit_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    changes,
+                    Selection::cursor(cursor_after),
+                    None,
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            '>' | '<' => {
+                let (changes, cursor_after) =
+                    compute_block_indent(rope, rect, c == '>', count);
+                self.transition_mode(VimMode::Normal, ctx);
+                self.queue_multi_edit_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    changes,
+                    Selection::cursor(cursor_after),
+                    None,
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            '/' | '?' => {
+                self.cmdline_input.clear();
+                self.search_direction = if c == '/' {
+                    SearchDirection::Forward
+                } else {
+                    SearchDirection::Backward
+                };
+                self.pre_search_mode = self.mode;
+                self.transition_mode(VimMode::Search, ctx);
+                self.open_cmdline_overlay(self.search_direction.prompt(), "Search", ctx);
+                PluginDispatch::Handled
+            }
+            'n' => {
+                if let Some(dir) = self.last_search.as_ref().map(|q| q.direction) {
+                    self.run_search(dir, count, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            'N' => {
+                if let Some(dir) = self.last_search.as_ref().map(|q| q.direction.opposite()) {
+                    self.run_search(dir, count, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            _ => PluginDispatch::Handled,
+        }
+    }
+
+    fn apply_visual_block_replace(
+        &mut self,
+        fill_char: char,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let Some(anchor) = self.block_anchor else {
+            self.transition_mode(VimMode::Normal, ctx);
+            return;
+        };
+        let rect = BlockRect::from_anchor_and_head(
+            &snap.rope,
+            anchor,
+            snap.selection.head,
+            self.block_dollar,
+        );
+        let (changes, cursor_after) = compute_block_replace(&snap.rope, rect, fill_char);
+        self.transition_mode(VimMode::Normal, ctx);
+        self.queue_multi_edit_tx(
+            snap.buf_id,
+            snap.view_id,
+            changes,
+            Selection::cursor(cursor_after),
+            None,
+            ctx,
+        );
+    }
+
     fn queue_planned_edit(
         &self,
         snap: &ActiveSnapshot,
@@ -3330,6 +3719,44 @@ impl ModeVimPlugin {
         ctx.queue_transaction(builder.build());
     }
 
+    fn complete_block_insert(
+        &mut self,
+        session: &BlockInsertSession,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let rope = &snap.rope;
+        let head = clamp_insert_cursor(rope, snap.selection.head);
+        if let Some((changes, cursor_after)) = finish_block_insert(rope, head, session) {
+            self.transition_mode(VimMode::Normal, ctx);
+            self.queue_multi_edit_tx(
+                snap.buf_id,
+                snap.view_id,
+                changes,
+                Selection::cursor(cursor_after),
+                ensure_cursor_visible(rope, snap.viewport, cursor_after),
+                ctx,
+            );
+            return;
+        }
+        let line = rope.byte_to_line(head);
+        let (line_start, _, _) = line_bounds(rope, line);
+        let stepped = if head > line_start {
+            prev_char_byte(rope, head)
+        } else {
+            head
+        };
+        let target = clamp_normal_cursor(rope, stepped);
+        self.transition_mode(VimMode::Normal, ctx);
+        self.queue_cursor_tx(
+            snap.buf_id,
+            snap.view_id,
+            Selection::cursor(target),
+            ensure_cursor_visible(rope, snap.viewport, target),
+            ctx,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn queue_edit_tx(
         &self,
@@ -3347,6 +3774,49 @@ impl ModeVimPlugin {
             .origin(self.origin())
             .replace(start_byte, old_end_byte, inserted_text)
             .set_selections(SelectionSet::single(selection));
+        if let Some(vp) = viewport {
+            builder = builder.viewport(vp);
+        }
+        ctx.queue_transaction(builder.build());
+    }
+
+    fn queue_selections_tx(
+        &self,
+        buf_id: BufferId,
+        view_id: ViewId,
+        selections: SelectionSet,
+        viewport: Option<Viewport>,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let mut builder = Transaction::builder(buf_id)
+            .target_view(view_id)
+            .origin(self.origin())
+            .record_undo(false)
+            .set_selections(selections);
+        if let Some(vp) = viewport {
+            builder = builder.viewport(vp);
+        }
+        ctx.queue_transaction(builder.build());
+    }
+
+    fn queue_multi_edit_tx(
+        &self,
+        buf_id: BufferId,
+        view_id: ViewId,
+        changes: Vec<TextChange>,
+        selection: Selection,
+        viewport: Option<Viewport>,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let mut builder = Transaction::builder(buf_id)
+            .target_view(view_id)
+            .origin(self.origin())
+            .set_selections(SelectionSet::single(selection));
+        if changes.is_empty() {
+            builder = builder.record_undo(false);
+        } else {
+            builder = builder.changes(changes);
+        }
         if let Some(vp) = viewport {
             builder = builder.viewport(vp);
         }
@@ -3386,7 +3856,12 @@ impl ModeVimPlugin {
                     self.cmdline_input.clear();
                 }
                 if let Some(snap) = ActiveSnapshot::capture(ctx) {
-                    if matches!(self.mode, VimMode::Insert | VimMode::Replace) {
+                    if self.mode == VimMode::Insert
+                        && let Some(session) = self.block_insert.take()
+                    {
+                        self.repeat.clear_session();
+                        self.complete_block_insert(&session, &snap, ctx);
+                    } else if matches!(self.mode, VimMode::Insert | VimMode::Replace) {
                         self.finish_insert_or_replace_on_escape(&snap, ctx);
                     } else {
                         let target = clamp_normal_cursor(&snap.rope, snap.selection.head);
@@ -3580,7 +4055,8 @@ impl Plugin for ModeVimPlugin {
                 VimMode::Insert | VimMode::Replace => {
                     self.handle_insert_or_replace_intent(intent, ctx)
                 }
-                VimMode::Normal | VimMode::Visual | VimMode::VisualLine => match intent {
+                VimMode::Normal | VimMode::Visual | VimMode::VisualLine | VimMode::VisualBlock => {
+                    match intent {
                     EditIntent::KeyChord(chord) => self.handle_modal_chord(chord, ctx),
                     EditIntent::Text(
                         ti @ (TextIntent::Undo
@@ -3591,7 +4067,8 @@ impl Plugin for ModeVimPlugin {
                             self.handle_text_intent(&snap, ti, ctx)
                         }),
                     _ => PluginDispatch::Pass,
-                },
+                }
+                }
                 VimMode::Command | VimMode::Search => PluginDispatch::Pass,
             },
             FocusTarget::None => PluginDispatch::Pass,

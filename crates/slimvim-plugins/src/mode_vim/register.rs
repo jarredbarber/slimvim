@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 pub enum RegisterKind {
     Charwise,
     Linewise,
+    Blockwise,
 }
 
 /// Content and shape of a single Vim register slot.
@@ -101,11 +102,15 @@ fn append_register_entry(existing: Option<&RegisterEntry>, next: RegisterEntry) 
     };
     let kind = if prev.kind == RegisterKind::Linewise || next.kind == RegisterKind::Linewise {
         RegisterKind::Linewise
+    } else if prev.kind == RegisterKind::Blockwise && next.kind == RegisterKind::Blockwise {
+        RegisterKind::Blockwise
+    } else if prev.kind == RegisterKind::Blockwise || next.kind == RegisterKind::Blockwise {
+        RegisterKind::Linewise
     } else {
         RegisterKind::Charwise
     };
     let mut text = prev.text.clone();
-    if kind == RegisterKind::Linewise && !text.is_empty() && !text.ends_with('\n') {
+    if kind != RegisterKind::Charwise && !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
     text.push_str(&next.text);

@@ -772,7 +772,11 @@ impl RenderFrame {
         let mut cursor_targets: Vec<(usize, usize, bool)> =
             Vec::with_capacity(view.selections().selections().len());
         let primary_idx = view.selections().primary_index();
+        let is_visual_block = is_active && ctx.active_mode == "visual_block";
         for (idx, sel) in view.selections().selections().iter().enumerate() {
+            if is_visual_block && idx != primary_idx {
+                continue;
+            }
             let byte = sel.head.min(buffer.len_bytes());
             let (line, col_byte) = buffer.utf8_byte_to_line_col_utf8(byte);
             if let Some((vis_row, _)) = projection.logical_to_visual(buffer, line, col_byte) {
@@ -2167,6 +2171,7 @@ fn format_status_line(
     let mode_label = match ctx.active_mode {
         "" => String::new(),
         "visual_line" => " V-LINE  ".to_owned(),
+        "visual_block" => " V-BLOCK ".to_owned(),
         other => format!(" {} ", other.to_ascii_uppercase()),
     };
     let ro_badge = if ctx.read_only { "[RO] " } else { "" };

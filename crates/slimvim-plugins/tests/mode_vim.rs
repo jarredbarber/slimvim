@@ -2587,3 +2587,207 @@ fn editing_staples_edge_cases_ex_set_indent_numbers_and_replace_navigation() {
     assert_eq!(indent_cfg.tabstop, 32);
     assert_eq!(indent_cfg.shiftwidth, 32);
 }
+
+#[test]
+fn visual_block_selection_utf8_ragged_and_corner_switching() {
+    let uri = Uri::mem("test/vblock_sel.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "a🦀bcde\nxy\nf🎉ghij\nklmnop");
+
+    // Enter VisualBlock at line 0, col 1 ('🦀')
+    feed_keys(&mut host, &[chord_char('l'), chord_ctrl('v')], 10);
+    assert_eq!(host.active_mode(), "visual_block");
+
+    // Move down 2 lines and right 1 char -> col 2 ('g' on line 2)
+    // Line 1 ("xy") has length 2 (cols 0..=1), so cols 1..=2 clamps to col 1 ('y').
+    type_str(&mut host, "jjl", 30);
+    let sels = host
+        .workspace()
+        .active_view()
+        .map(|v| v.selections().selections().to_vec())
+        .unwrap_or_default();
+    assert_eq!(sels.len(), 3, "expected 3 selections across lines 0..=2");
+    // Line 0: cols 1..=2 = "🦀b" (bytes 1..6)
+    assert_eq!(sels.first().map(|s| (s.start(), s.end())), Some((1, 6)));
+    // Line 1 ("xy"): col 1..=1 = "y" (bytes 11..12)
+    assert_eq!(sels.get(1).map(|s| (s.start(), s.end())), Some((11, 12)));
+    // Line 2 ("f🎉ghij"): primary selection on line 2 with head at 'g' (col 2, byte 17)
+    let primary = active_sel(&host);
+    assert_eq!(primary.head, "a🦀bcde\nxy\nf🎉".len());
+
+    // `o` swaps diagonal corners: head moves to line 0, col 1 ('🦀' at byte 1)
+    type_str(&mut host, "o", 60);
+    assert_eq!(active_sel(&host).head, 1);
+
+    // `O` swaps horizontal corners on same line: head moves to line 0, col 2 ('b' at byte 5)
+    type_str(&mut host, "O", 70);
+    assert_eq!(active_sel(&host).head, "a🦀".len());
+
+    // `<C-v>` exits VisualBlock back to Normal
+    feed_keys(&mut host, &[chord_ctrl('v')], 80);
+    assert_eq!(host.active_mode(), "normal");
+    assert!(active_sel(&host).is_collapsed());
+
+    // Switching Visual -> VisualBlock -> VisualLine -> VisualBlock
+    type_str(&mut host, "ggvll", 100);
+    assert_eq!(host.active_mode(), "visual");
+    feed_keys(&mut host, &[chord_ctrl('v')], 120);
+    assert_eq!(host.active_mode(), "visual_block");
+    type_str(&mut host, "V", 130);
+    assert_eq!(host.active_mode(), "visual_line");
+    feed_keys(&mut host, &[chord_ctrl('v')], 140);
+    assert_eq!(host.active_mode(), "visual_block");
+    feed_keys(&mut host, &[chord_key(KeyCode::Escape)], 150);
+    assert_eq!(host.active_mode(), "normal");
+
+    // Verify `w`, `b`, `e`, `0`, `^`, `G`, `gg` motions in VisualBlock
+    type_str(&mut host, "gg", 160);
+    feed_keys(&mut host, &[chord_ctrl('v')], 170);
+    type_str(&mut host, "Ge^0wbe", 180);
+    assert_eq!(host.active_mode(), "visual_block");
+    feed_keys(&mut host, &[chord_key(KeyCode::Escape)], 190);
+    assert_eq!(host.active_mode(), "normal");
+}
+
+#[test]
+fn visual_block_yank_put_delete_change_and_undo() {
+    let uri = Uri::mem("test/vblock_ops.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(uri, "1234\n56\n7890");
+
+    // Select cols 1..=2 across all 3 lines with `<C-v> Gl`? Wait: start at (0,1), `G` goes to first non-blank (col 0) unless goal_col keeps col 1!
+    // Use `jjl` from (0,1):
+    type_str(&mut host, "l", 10);
+    feed_keys(&mut host, &[chord_ctrl('v')], 20);
+    type_str(&mut host, "jjl", 30);
+    // Yank block: line0="23", line1="6", line2="89"
+    type_str(&mut host, "\"ay", 50);
+    assert_eq!(host.active_mode(), "normal");
+
+    // Verify RegisterStore directly handles RegisterKind::Blockwise
+    let mut regs = RegisterStore::new();
+    regs.set_yank(Some('a'), "23\n6\n89".to_owned(), RegisterKind::Blockwise);
+    assert_eq!(
+        regs.get(Some('a')).map(|e| (e.kind, e.text.as_str())),
+        Some((RegisterKind::Blockwise, "23\n6\n89"))
+    );
+
+    // `"aP` at (0, 0) puts blockwise before col 0
+    type_str(&mut host, "gg0\"aP", 70);
+    assert_eq!(active_text(&host), "231234\n656\n897890");
+    type_str(&mut host, "u", 90);
+    assert_eq!(active_text(&host), "1234\n56\n7890");
+
+    // `"ap` at (1, 1) ('6') inserts at col 2, extending past line 2 to line 3!
+    type_str(&mut host, "j$\"ap", 110);
+    assert_eq!(active_text(&host), "1234\n5623\n78690\n  89");
+    type_str(&mut host, "u", 130);
+    assert_eq!(active_text(&host), "1234\n56\n7890");
+
+    // Block `d` and `u` (atomic single undo): cols 1..=2 across lines 0..=2
+    type_str(&mut host, "ggl", 150);
+    feed_keys(&mut host, &[chord_ctrl('v')], 160);
+    type_str(&mut host, "jjld", 170);
+    assert_eq!(active_text(&host), "14\n5\n70");
+    type_str(&mut host, "u", 190);
+    assert_eq!(active_text(&host), "1234\n56\n7890");
+
+    // Block `x`
+    type_str(&mut host, "ggl", 200);
+    feed_keys(&mut host, &[chord_ctrl('v')], 210);
+    type_str(&mut host, "jjx", 220);
+    assert_eq!(active_text(&host), "134\n5\n790");
+    type_str(&mut host, "u", 240);
+
+    // Block `c` and `s`
+    type_str(&mut host, "ggl", 250);
+    feed_keys(&mut host, &[chord_ctrl('v')], 260);
+    type_str(&mut host, "jjlcXY\x1b", 270);
+    assert_eq!(host.active_mode(), "normal");
+    assert_eq!(active_text(&host), "1XY4\n5XY\n7XY0");
+
+    type_str(&mut host, "ggl", 300);
+    feed_keys(&mut host, &[chord_ctrl('v')], 310);
+    type_str(&mut host, "jjls!\x1b", 320);
+    assert_eq!(active_text(&host), "1!4\n5!\n7!0");
+}
+
+#[test]
+fn visual_block_insert_append_replace_case_and_indent() {
+    // `I` (insert before left_col, skipping short lines unless col == 0)
+    let mut h_ins = setup_host_with_text(
+        Uri::mem("test/vblock_ins.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "alpha\nb\ngamma",
+    );
+    type_str(&mut h_ins, "ll", 10);
+    feed_keys(&mut h_ins, &[chord_ctrl('v')], 20);
+    type_str(&mut h_ins, "jjI::\x1b", 30);
+    assert_eq!(h_ins.active_mode(), "normal");
+    assert_eq!(active_text(&h_ins), "al::pha\nb\nga::mma");
+
+    // `A` (append after right_col, padding short lines with spaces)
+    let mut h_app = setup_host_with_text(
+        Uri::mem("test/vblock_app.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "abcd\nx\nefgh",
+    );
+    feed_keys(&mut h_app, &[chord_ctrl('v')], 10);
+    type_str(&mut h_app, "jjllA;\x1b", 20);
+    assert_eq!(h_app.active_mode(), "normal");
+    assert_eq!(active_text(&h_app), "abc;d\nx  ;\nefg;h");
+
+    // `A` when top_line itself is short (`"x\nabcd"` from bottom-right up to top-left)
+    let mut h_app_top = setup_host_with_text(
+        Uri::mem("test/vblock_app_top.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "x\nabcd",
+    );
+    type_str(&mut h_app_top, "j$", 10);
+    feed_keys(&mut h_app_top, &[chord_ctrl('v')], 20);
+    type_str(&mut h_app_top, "k0A;\x1b", 30);
+    assert_eq!(active_text(&h_app_top), "x   ;\nabcd;");
+
+    // `$` + `A` appends at EOL of each line without padding
+    let mut h_dollar = setup_host_with_text(
+        Uri::mem("test/vblock_dollar.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "aa\nbbbb\nc",
+    );
+    feed_keys(&mut h_dollar, &[chord_ctrl('v')], 10);
+    type_str(&mut h_dollar, "jj$A!\x1b", 20);
+    assert_eq!(active_text(&h_dollar), "aa!\nbbbb!\nc!");
+
+    // `r{char}` fills block with UTF-8 char
+    let mut h_rep = setup_host_with_text(
+        Uri::mem("test/vblock_rep.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "1234\n5678\n90ab",
+    );
+    type_str(&mut h_rep, "l", 10);
+    feed_keys(&mut h_rep, &[chord_ctrl('v')], 20);
+    type_str(&mut h_rep, "jjlr🦀", 30);
+    assert_eq!(h_rep.active_mode(), "normal");
+    assert_eq!(active_text(&h_rep), "1🦀🦀4\n5🦀🦀8\n9🦀🦀b");
+
+    // `~`, `u`, `U` case transforms on cols 0..=1 across lines 0..=1
+    let mut h_case = setup_host_with_text(
+        Uri::mem("test/vblock_case.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "aBcD\neFgH",
+    );
+    feed_keys(&mut h_case, &[chord_ctrl('v')], 10);
+    type_str(&mut h_case, "jl~", 20);
+    assert_eq!(active_text(&h_case), "AbcD\nEfgH");
+    feed_keys(&mut h_case, &[chord_ctrl('v')], 30);
+    type_str(&mut h_case, "jlU", 40);
+    assert_eq!(active_text(&h_case), "ABcD\nEFgH");
+    feed_keys(&mut h_case, &[chord_ctrl('v')], 50);
+    type_str(&mut h_case, "jlu", 60);
+    assert_eq!(active_text(&h_case), "abcD\nefgH");
+
+    // `>` and `<` indent / outdent block lines
+    let mut h_ind = setup_host_with_text(
+        Uri::mem("test/vblock_ind.txt").unwrap_or_else(|e| panic!("uri: {e}")),
+        "foo\nbar\nbaz",
+    );
+    feed_keys(&mut h_ind, &[chord_ctrl('v')], 10);
+    type_str(&mut h_ind, "j>", 20);
+    assert_eq!(active_text(&h_ind), "    foo\n    bar\nbaz");
+    type_str(&mut h_ind, "gg0", 30);
+    feed_keys(&mut h_ind, &[chord_ctrl('v')], 40);
+    type_str(&mut h_ind, "j<", 50);
+    assert_eq!(active_text(&h_ind), "foo\nbar\nbaz");
+}
