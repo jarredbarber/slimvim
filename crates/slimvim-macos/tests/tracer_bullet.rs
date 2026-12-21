@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use slimvim_core::{EditIntent, KeyChord, KeyCode, KeyModifiers, Selection, TextIntent};
-use slimvim_macos::cli::{LaunchMode, parse_args_from};
+use slimvim_daemon::{AppState, DaemonConfig, WS_ROUTE, build_router};
+use slimvim_macos::cli::{CliError, LaunchMode, parse_args_from};
 use slimvim_macos::clipboard::{
     ClipboardAdapter, ClipboardBackend, MemoryClipboard, SystemClipboard,
 };
@@ -13,12 +14,14 @@ use slimvim_macos::input::{
 };
 use slimvim_macos::renderer::{OffscreenTargetError, WgpuRenderer};
 use slimvim_macos::session::{EditorSession, SaveOutcome};
+use slimvim_plugins::infer_language_id;
 use slimvim_protocol::{ConfigFile, RgbaColor, ThemeTokens, Uri};
 use slimvim_render::atlas::GlyphAtlas;
 use slimvim_render::frame::RenderFrame;
 use slimvim_render::primitives::{PrimitiveMetrics, UnderlineStyle, emit_underline};
-use slimvim_system::{LocalSystem, SystemProvider};
+use slimvim_system::{LocalSystem, SystemClient, SystemProvider};
 use tempfile::tempdir;
+use tokio::net::TcpListener;
 use winit::event::{ElementState, Ime, MouseScrollDelta};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
@@ -606,5 +609,294 @@ fn partial_dirty_band_atlas_upload_renders_newly_rasterized_glyphs() -> TestResu
     let px2 = renderer.render_offscreen_rgba(400, 200, frame2, atlas2)?;
     assert!(!session.atlas().dirty);
     assert!(count_differing_pixels(&px1, &px2) > 40);
+    Ok(())
+}
+
+#[test]
+fn cli_language_inference_and_edge_cases() -> TestResult {
+    // Issue #73: infer_language_id handles .tsx and rejects extensionless/dotfile names.
+    assert_eq!(infer_language_id("src/App.tsx"), Some("tsx"));
+    assert_eq!(infer_language_id("rs"), None);
+    assert_eq!(infer_language_id("/dir.rs/Makefile"), None);
+    assert_eq!(infer_language_id("/dir/.rs"), None);
+
+    let tsx_remote =
+        parse_args_from(["slimvim", "--remote", "ws://127.0.0.1:8086/ws", "/workspace/App.tsx"])?
+            .resolve_launch_target()?;
+    assert_eq!(tsx_remote.language_id.as_deref(), Some("tsx"));
+
+    let tsx_local = parse_args_from(["slimvim", "src/App.tsx"])?.resolve_launch_target()?;
+    assert_eq!(tsx_local.language_id.as_deref(), Some("tsx"));
+
+    for non_lang_path in ["rs", "/dir.rs/Makefile", "/dir/.rs"] {
+        let remote_target = parse_args_from([
+            "slimvim",
+            "--remote",
+            "ws://127.0.0.1:8086/ws",
+            non_lang_path,
+        ])?
+        .resolve_launch_target()?;
+        assert_eq!(
+            remote_target.language_id, None,
+            "remote CLI target for {non_lang_path:?} should not infer a language"
+        );
+
+        let local_target =
+            parse_args_from(["slimvim", non_lang_path])?.resolve_launch_target()?;
+        assert_eq!(
+            local_target.language_id, None,
+            "local CLI target for {non_lang_path:?} should not infer a language"
+        );
+    }
+
+    // Issue #75.2: CliArgs invalid --remote URL, --workspace override, and mem:// URI cases.
+    let invalid_remote =
+        parse_args_from(["slimvim", "--remote", "http://127.0.0.1:8086/ws"])?
+            .resolve_launch_target();
+    assert!(matches!(invalid_remote, Err(CliError::InvalidRemoteUrl(_))));
+
+    let ws_dir = tempdir()?;
+    let ws_canon = std::fs::canonicalize(ws_dir.path())?;
+    let ws_str = ws_dir.path().to_string_lossy().into_owned();
+    let local_ws = parse_args_from(["slimvim", "--workspace", &ws_str, "mem://notes"])?
+        .resolve_launch_target()?;
+    assert_eq!(
+        local_ws.mode,
+        LaunchMode::Local {
+            workspace_root: ws_canon.clone(),
+        }
+    );
+    assert_eq!(local_ws.initial_uri.as_str(), "mem://notes");
+    assert!(local_ws.initial_uri.is_mem());
+    assert_eq!(local_ws.language_id, None);
+
+    let local_ws_rel = parse_args_from(["slimvim", "--workspace", &ws_str, "sub/file.rs"])?
+        .resolve_launch_target()?;
+    assert_eq!(
+        local_ws_rel.mode,
+        LaunchMode::Local {
+            workspace_root: ws_canon,
+        }
+    );
+    assert_eq!(local_ws_rel.language_id.as_deref(), Some("rust"));
+
+    let remote_ws_rel = parse_args_from([
+        "slimvim",
+        "--remote",
+        "wss://example.com/ws",
+        "--workspace",
+        "/srv/project",
+        "src/lib.rs",
+    ])?
+    .resolve_launch_target()?;
+    assert_eq!(
+        remote_ws_rel.initial_uri.as_str(),
+        "file:///srv/project/src/lib.rs"
+    );
+    assert_eq!(remote_ws_rel.language_id.as_deref(), Some("rust"));
+
+    let remote_mem = parse_args_from([
+        "slimvim",
+        "--remote",
+        "ws://127.0.0.1:8086/ws",
+        "mem://scratch/notes.rs",
+    ])?
+    .resolve_launch_target()?;
+    assert_eq!(remote_mem.initial_uri.as_str(), "mem://scratch/notes.rs");
+    assert!(remote_mem.initial_uri.is_mem());
+    assert_eq!(remote_mem.language_id.as_deref(), Some("rust"));
+
+    let invalid_mem = parse_args_from(["slimvim", "mem://"])?.resolve_launch_target();
+    assert!(matches!(invalid_mem, Err(CliError::InvalidUri(_))));
+    Ok(())
+}
+
+struct DaemonGuard {
+    handle: tokio::task::AbortHandle,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+#[test]
+fn remote_system_client_session_loads_and_saves_against_daemon() -> TestResult {
+    let dir = tempdir()?;
+    let canon_root = std::fs::canonicalize(dir.path())?;
+    let file_path = canon_root.join("main.rs");
+    std::fs::write(&file_path, "fn main() {}\n")?;
+    let file_uri = Uri::file(file_path.to_string_lossy().as_ref())?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    let (addr, _daemon_guard) = rt.block_on(async {
+        let cfg = DaemonConfig::new(dir.path().to_path_buf());
+        let state = AppState::new(cfg)?;
+        let router = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Ok::<_, Box<dyn std::error::Error>>((
+            addr,
+            DaemonGuard {
+                handle: handle.abort_handle(),
+            },
+        ))
+    })?;
+
+    let ws_url = format!("ws://{addr}{WS_ROUTE}");
+    let client = Arc::new(rt.block_on(SystemClient::connect(&ws_url))?);
+
+    let fonts = load_fonts(None, None)?;
+    let mut session = EditorSession::new_with_provider(
+        &fonts.primary,
+        fonts.fallback.as_deref(),
+        14.0,
+        1.25,
+        1.0,
+        ClipboardAdapter::new(Box::new(MemoryClipboard::default())),
+        rt.handle().clone(),
+        client,
+        None,
+    )?;
+
+    session.load_initial_from_provider(&file_uri, Some("rust"))?;
+    assert_eq!(active_buffer_text(&session), "fn main() {}\n");
+    assert!(!session.is_dirty());
+
+    session.dispatch_intent(
+        EditIntent::Text(TextIntent::Insert {
+            text: "// ".to_owned(),
+        }),
+        10,
+    )?;
+    assert!(session.is_dirty());
+
+    session.queue_save_active_buffer()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while session.is_dirty() && std::time::Instant::now() < deadline {
+        let _ = session.poll_system(20)?;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    assert!(
+        !session.is_dirty(),
+        "remote SystemClient save should clear dirty flag via WriteCasOk"
+    );
+    assert_eq!(std::fs::read_to_string(&file_path)?, "// fn main() {}\n");
+    let status = some_or_err(session.status_text(), "expected status text after save")?;
+    assert!(
+        status.starts_with("Written "),
+        "unexpected save status: {status}"
+    );
+    Ok(())
+}
+
+#[test]
+fn queue_save_active_buffer_and_poll_system_handle_write_cas_conflict() -> TestResult {
+    let dir = tempdir()?;
+    let canon_root = std::fs::canonicalize(dir.path())?;
+    let file_path = canon_root.join("conflict.txt");
+    std::fs::write(&file_path, "initial\n")?;
+    let uri = Uri::file(file_path.to_string_lossy().as_ref())?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let local = Arc::new(rt.block_on(async { LocalSystem::new(dir.path(), 16 * 1024 * 1024) })?);
+
+    let fonts = load_fonts(None, None)?;
+    let mut session = EditorSession::new_with_provider(
+        &fonts.primary,
+        fonts.fallback.as_deref(),
+        14.0,
+        1.25,
+        1.0,
+        ClipboardAdapter::new(Box::new(MemoryClipboard::default())),
+        rt.handle().clone(),
+        local,
+        Some(dir.path()),
+    )?;
+
+    session.load_initial_from_provider(&uri, None)?;
+    assert!(!session.is_dirty());
+
+    // Modify disk file externally to trigger a CAS conflict on queued save.
+    std::fs::write(&file_path, "external update\n")?;
+    session.dispatch_intent(
+        EditIntent::Text(TextIntent::Insert {
+            text: "local ".to_owned(),
+        }),
+        10,
+    )?;
+    assert!(session.is_dirty());
+
+    session.queue_save_active_buffer()?;
+    assert_eq!(session.status_text(), Some("Saving..."));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut got_response = false;
+    while std::time::Instant::now() < deadline {
+        if session.poll_system(20)? {
+            got_response = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        got_response,
+        "poll_system should receive WriteCasConflict response"
+    );
+    assert!(
+        session.is_dirty(),
+        "dirty flag should remain set after WriteCasConflict"
+    );
+    let status = some_or_err(session.status_text(), "expected conflict status text")?;
+    assert!(
+        status.starts_with("Write conflict on ") && status.contains("conflict.txt"),
+        "unexpected conflict status: {status}"
+    );
+    assert_eq!(std::fs::read_to_string(&file_path)?, "external update\n");
+    Ok(())
+}
+
+#[test]
+fn load_initial_from_provider_missing_file_sets_new_file_status() -> TestResult {
+    let dir = tempdir()?;
+    let canon_root = std::fs::canonicalize(dir.path())?;
+    let missing_path = canon_root.join("brand_new.rs");
+    let uri = Uri::file(missing_path.to_string_lossy().as_ref())?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let local = Arc::new(rt.block_on(async { LocalSystem::new(dir.path(), 16 * 1024 * 1024) })?);
+
+    let fonts = load_fonts(None, None)?;
+    let mut session = EditorSession::new_with_provider(
+        &fonts.primary,
+        fonts.fallback.as_deref(),
+        14.0,
+        1.25,
+        1.0,
+        ClipboardAdapter::new(Box::new(MemoryClipboard::default())),
+        rt.handle().clone(),
+        local,
+        Some(dir.path()),
+    )?;
+
+    session.load_initial_from_provider(&uri, Some("rust"))?;
+    assert_eq!(active_buffer_text(&session), "");
+    assert!(!session.is_dirty());
+    assert_eq!(
+        session.status_text(),
+        Some(format!("New file {}", uri.path()).as_str())
+    );
     Ok(())
 }

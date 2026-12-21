@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use clap::Parser;
+use slimvim_plugins::infer_language_id;
 use slimvim_protocol::{Uri, UriError};
 use thiserror::Error;
 
@@ -91,7 +92,7 @@ impl CliArgs {
                     Uri::file(&abs_like.to_string_lossy())?
                 }
             };
-            let language_id = infer_language_id(initial_uri.path());
+            let language_id = infer_language_id(initial_uri.path()).map(str::to_owned);
             return Ok(LaunchTarget {
                 mode: LaunchMode::Remote {
                     ws_url: ws_url.clone(),
@@ -150,7 +151,7 @@ impl CliArgs {
             }
         };
 
-        let language_id = infer_language_id(initial_uri.path());
+        let language_id = infer_language_id(initial_uri.path()).map(str::to_owned);
         Ok(LaunchTarget {
             mode: LaunchMode::Local { workspace_root },
             initial_uri,
@@ -197,23 +198,4 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
         }
     }
     out
-}
-
-/// Infer a Tree-sitter language identifier from a file path extension.
-#[must_use]
-pub fn infer_language_id(path: &str) -> Option<String> {
-    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
-    let lang = match ext.as_str() {
-        "rs" => "rust",
-        "ts" | "tsx" => "typescript",
-        "js" | "jsx" | "mjs" | "cjs" => "javascript",
-        "py" => "python",
-        "lua" => "lua",
-        "json" => "json",
-        "toml" => "toml",
-        "md" | "markdown" => "markdown",
-        "sh" | "bash" => "bash",
-        _ => return None,
-    };
-    Some(lang.to_owned())
 }
