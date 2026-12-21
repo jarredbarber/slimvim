@@ -8,6 +8,7 @@ pub mod file_service;
 pub mod local;
 pub mod lsp_service;
 pub mod path_guard;
+mod process_guard;
 pub mod provider;
 pub mod search_service;
 pub mod task_guard;

@@ -64,16 +64,8 @@ impl LspFramer {
         format!("Content-Length: {}\r\n\r\n{}", json_body.len(), json_body)
     }
 
-    pub fn push_bytes(&mut self, bytes: &[u8]) {
-        self.buf.extend_from_slice(bytes);
-    }
-
     pub fn push_str(&mut self, chunk: &str) {
         self.buf.extend_from_slice(chunk.as_bytes());
-    }
-
-    pub fn clear(&mut self) {
-        self.buf.clear();
     }
 
     pub fn drain_messages(&mut self, chunk: &str) -> Vec<Result<String, LspFrameError>> {
@@ -98,11 +90,12 @@ impl LspFramer {
             return Ok(None);
         };
 
+        let body_start = header_end.saturating_add(sep_len);
         let header_bytes = self.buf.get(..header_end).unwrap_or(&[]);
         let header_str = match std::str::from_utf8(header_bytes) {
             Ok(s) => s,
             Err(_) => {
-                self.buf.drain(..header_end.saturating_add(sep_len));
+                self.resync_after_header_error(body_start);
                 return Err(LspFrameError::InvalidUtf8);
             }
         };
@@ -110,17 +103,16 @@ impl LspFramer {
         let content_len = match parse_content_length(header_str) {
             Ok(len) => len,
             Err(err) => {
-                self.buf.drain(..header_end.saturating_add(sep_len));
+                self.resync_after_header_error(body_start);
                 return Err(err);
             }
         };
 
         if content_len > MAX_CONTENT_LENGTH_BYTES {
-            self.buf.drain(..header_end.saturating_add(sep_len));
+            self.resync_after_header_error(body_start);
             return Err(LspFrameError::BodyTooLarge(content_len));
         }
 
-        let body_start = header_end.saturating_add(sep_len);
         let total_needed = body_start.saturating_add(content_len);
         if self.buf.len() < total_needed {
             return Ok(None);
@@ -136,6 +128,22 @@ impl LspFramer {
         };
         self.buf.drain(..total_needed);
         Ok(Some(body))
+    }
+
+    fn resync_after_header_error(&mut self, body_start: usize) {
+        let Some(tail) = self.buf.get(body_start..) else {
+            self.buf.clear();
+            return;
+        };
+        const PREFIX: &[u8] = b"content-length:";
+        if let Some(rel) = tail
+            .windows(PREFIX.len())
+            .position(|w| w.eq_ignore_ascii_case(PREFIX))
+        {
+            self.buf.drain(..body_start.saturating_add(rel));
+        } else {
+            self.buf.clear();
+        }
     }
 }
 
@@ -686,6 +694,23 @@ impl LspClientPlugin {
         msg: &serde_json::Value,
         ctx: &mut PluginContext<'_>,
     ) {
+        if let Some(err_val) = msg.get("error")
+            && !err_val.is_null()
+        {
+            let err_msg = err_val
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("initialize request failed");
+            if let Some(stream_id) = self.servers_by_lang.get(lang).map(|s| s.stream_id) {
+                self.cleanup_terminated_stream(stream_id);
+                ctx.send_system_request(SystemRequest::LspStreamCancel(LspStreamCancel {
+                    stream_id,
+                }));
+            }
+            ctx.set_status_message(Some(format!("LSP initialize failed ({lang}): {err_msg}")));
+            return;
+        }
+
         let negotiated = msg
             .pointer("/result/capabilities/positionEncoding")
             .and_then(serde_json::Value::as_str);
@@ -831,8 +856,6 @@ impl LspClientPlugin {
             };
 
             let severity_token = severity_to_token(diag.severity);
-            // Resolve through theme API so token mapping stays consistent with ResolvedTheme.
-            let _ = ctx.theme().diagnostic_color(severity_token);
 
             let dec_id = DecorationId(next_dec_id);
             next_dec_id = next_dec_id.saturating_add(1);
@@ -1098,6 +1121,39 @@ impl LspClientPlugin {
         PluginDispatch::Handled
     }
 
+    fn move_completion_selection(
+        &mut self,
+        dir: CompletionMove,
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        if let Some(comp) = self.active_completion.as_mut()
+            && !comp.items.is_empty()
+        {
+            let len = comp.items.len();
+            comp.selected_index = match dir {
+                CompletionMove::Next => (comp.selected_index + 1) % len,
+                CompletionMove::Prev => comp
+                    .selected_index
+                    .checked_sub(1)
+                    .unwrap_or(len.saturating_sub(1)),
+            };
+            ctx.set_overlay(build_completion_overlay(&comp.items, comp.selected_index));
+        }
+        PluginDispatch::Handled
+    }
+
+    fn cleanup_terminated_stream(&mut self, stream_id: u64) {
+        self.pending_stream_starts.retain(|_, sid| *sid != stream_id);
+        if let Some(lang) = self.lang_by_stream.remove(&stream_id) {
+            self.servers_by_lang.remove(&lang);
+            for doc in self.docs.values_mut() {
+                if doc.language_id == lang {
+                    doc.opened_on_server = false;
+                }
+            }
+        }
+    }
+
     fn trigger_buffer_request(&mut self, kind: LspRequestKind, ctx: &mut PluginContext<'_>) -> PluginDispatch {
         let Some(buffer_id) = ctx.active_buffer().map(Buffer::id) else {
             return PluginDispatch::Pass;
@@ -1172,6 +1228,12 @@ impl LspClientPlugin {
         send_lsp_json(stream_id, &msg, ctx);
         PluginDispatch::Handled
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CompletionMove {
+    Next,
+    Prev,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1260,16 +1322,11 @@ impl Plugin for LspClientPlugin {
             .collect();
 
         for lang in removed_or_changed {
-            if let Some(server) = self.servers_by_lang.remove(&lang) {
-                self.lang_by_stream.remove(&server.stream_id);
+            if let Some(stream_id) = self.servers_by_lang.get(&lang).map(|s| s.stream_id) {
+                self.cleanup_terminated_stream(stream_id);
                 ctx.send_system_request(SystemRequest::LspStreamCancel(LspStreamCancel {
-                    stream_id: server.stream_id,
+                    stream_id,
                 }));
-            }
-            for doc in self.docs.values_mut() {
-                if doc.language_id == lang {
-                    doc.opened_on_server = false;
-                }
             }
         }
 
@@ -1331,6 +1388,20 @@ impl Plugin for LspClientPlugin {
         _uri: &Uri,
         ctx: &mut PluginContext<'_>,
     ) {
+        if self
+            .active_completion
+            .as_ref()
+            .is_some_and(|comp| comp.buffer_id == buffer_id)
+        {
+            self.active_completion = None;
+            if ctx
+                .active_overlay()
+                .is_some_and(|overlay| overlay.id == COMPLETION_OVERLAY_ID)
+            {
+                ctx.clear_overlay();
+            }
+        }
+
         let Some(doc) = self.docs.remove(&buffer_id) else {
             return;
         };
@@ -1418,59 +1489,13 @@ impl Plugin for LspClientPlugin {
                         ctx.clear_overlay();
                         PluginDispatch::Handled
                     }
-                    KeyCode::Down => {
-                        if let Some(comp) = self.active_completion.as_mut()
-                            && !comp.items.is_empty()
-                        {
-                            comp.selected_index = (comp.selected_index + 1) % comp.items.len();
-                            ctx.set_overlay(build_completion_overlay(
-                                &comp.items,
-                                comp.selected_index,
-                            ));
-                        }
-                        PluginDispatch::Handled
-                    }
-                    KeyCode::Up => {
-                        if let Some(comp) = self.active_completion.as_mut()
-                            && !comp.items.is_empty()
-                        {
-                            comp.selected_index = comp
-                                .selected_index
-                                .checked_sub(1)
-                                .unwrap_or(comp.items.len().saturating_sub(1));
-                            ctx.set_overlay(build_completion_overlay(
-                                &comp.items,
-                                comp.selected_index,
-                            ));
-                        }
-                        PluginDispatch::Handled
-                    }
+                    KeyCode::Down => self.move_completion_selection(CompletionMove::Next, ctx),
                     KeyCode::Char('n') if chord.modifiers.ctrl => {
-                        if let Some(comp) = self.active_completion.as_mut()
-                            && !comp.items.is_empty()
-                        {
-                            comp.selected_index = (comp.selected_index + 1) % comp.items.len();
-                            ctx.set_overlay(build_completion_overlay(
-                                &comp.items,
-                                comp.selected_index,
-                            ));
-                        }
-                        PluginDispatch::Handled
+                        self.move_completion_selection(CompletionMove::Next, ctx)
                     }
+                    KeyCode::Up => self.move_completion_selection(CompletionMove::Prev, ctx),
                     KeyCode::Char('p') if chord.modifiers.ctrl => {
-                        if let Some(comp) = self.active_completion.as_mut()
-                            && !comp.items.is_empty()
-                        {
-                            comp.selected_index = comp
-                                .selected_index
-                                .checked_sub(1)
-                                .unwrap_or(comp.items.len().saturating_sub(1));
-                            ctx.set_overlay(build_completion_overlay(
-                                &comp.items,
-                                comp.selected_index,
-                            ));
-                        }
-                        PluginDispatch::Handled
+                        self.move_completion_selection(CompletionMove::Prev, ctx)
                     }
                     KeyCode::Enter | KeyCode::Tab => self.apply_selected_completion(ctx),
                     _ => PluginDispatch::Pass,
@@ -1534,19 +1559,10 @@ impl Plugin for LspClientPlugin {
                 }
             }
             SystemResponse::LspStreamExit(exit) => {
-                if let Some(lang) = self.lang_by_stream.remove(&exit.stream_id) {
-                    self.servers_by_lang.remove(&lang);
-                    for doc in self.docs.values_mut() {
-                        if doc.language_id == lang {
-                            doc.opened_on_server = false;
-                        }
-                    }
-                }
+                self.cleanup_terminated_stream(exit.stream_id);
             }
             SystemResponse::LspStreamCanceled { stream_id } => {
-                if let Some(lang) = self.lang_by_stream.remove(stream_id) {
-                    self.servers_by_lang.remove(&lang);
-                }
+                self.cleanup_terminated_stream(*stream_id);
             }
             SystemResponse::WriteCasOk { uri, .. } => {
                 if let Some(buf_id) = ctx.workspace().buffer_id_for_uri(uri) {
@@ -1576,9 +1592,9 @@ impl Plugin for LspClientPlugin {
             SystemResponse::Error(err) => {
                 if let Some(rid) = id {
                     if let Some(stream_id) = self.pending_stream_starts.remove(rid)
-                        && let Some(lang) = self.lang_by_stream.remove(&stream_id)
+                        && self.lang_by_stream.contains_key(&stream_id)
                     {
-                        self.servers_by_lang.remove(&lang);
+                        self.cleanup_terminated_stream(stream_id);
                         ctx.set_status_message(Some(format!(
                             "LSP start failed: {}",
                             err.message
@@ -1744,4 +1760,86 @@ fn parse_single_location(val: &serde_json::Value) -> Option<(String, LspRange)> 
         return Some((link.target_uri, link.target_selection_range));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use slimvim_core::Workspace;
+
+    #[test]
+    fn lsp_framer_recovers_from_invalid_utf8_header_bytes() {
+        let mut framer = LspFramer::new();
+        let valid_body = r#"{"jsonrpc":"2.0","id":9,"result":null}"#;
+        let valid_frame = LspFramer::encode_message(valid_body);
+
+        framer
+            .buf
+            .extend_from_slice(b"X-Bad: \xff\xfe\r\n\r\n{\"orphan\":1}");
+        assert_eq!(framer.next_message(), Err(LspFrameError::InvalidUtf8));
+        assert!(framer.buf.is_empty());
+        assert_eq!(
+            framer.drain_messages(&valid_frame),
+            vec![Ok(valid_body.to_owned())]
+        );
+    }
+
+    #[test]
+    fn lsp_client_removes_pending_stream_starts_on_config_change() {
+        use crate::context::PluginContext;
+        use crate::host::FocusTarget;
+        use crate::theme::ResolvedTheme;
+
+        let uri = Uri::file("/repo/main.rs").unwrap_or_else(|e| panic!("uri: {e}"));
+        let mut ws = Workspace::new();
+        ws.open_buffer_with_language_id(uri, "fn main() {}\n", None, Some("rust"))
+            .unwrap_or_else(|e| panic!("open: {e}"));
+
+        let theme = ResolvedTheme::default();
+        let focus = FocusTarget::None;
+        let mut next_id = 1u64;
+        let cfg1 = json!({ "servers": { "rust": { "command": "rust-analyzer", "args": [] } } });
+        let cfg2 = json!({ "servers": { "rust": { "command": "rust-analyzer", "args": ["--v2"] } } });
+
+        let mut plugin = LspClientPlugin::new();
+        {
+            let mut ctx = PluginContext::new(
+                PLUGIN_ID,
+                &ws,
+                "normal",
+                &theme,
+                &focus,
+                None,
+                None,
+                Some(&cfg1),
+                &mut next_id,
+            );
+            plugin.on_enable(&mut ctx);
+        }
+        assert_eq!(plugin.pending_stream_starts.len(), 1);
+        let first_req_id = plugin
+            .pending_stream_starts
+            .keys()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| panic!("expected first pending start"));
+
+        {
+            let mut ctx = PluginContext::new(
+                PLUGIN_ID,
+                &ws,
+                "normal",
+                &theme,
+                &focus,
+                None,
+                None,
+                Some(&cfg2),
+                &mut next_id,
+            );
+            plugin.on_config_change(Some(&cfg2), &mut ctx);
+        }
+        assert!(!plugin.pending_stream_starts.contains_key(&first_req_id));
+        assert_eq!(plugin.pending_stream_starts.len(), 1);
+    }
 }

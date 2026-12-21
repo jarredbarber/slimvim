@@ -1639,14 +1639,6 @@ async fn recv_lsp_event_until<T>(
     }
 }
 
-async fn send_fire_and_forget(ws: &mut WsStream, id: u64, request: SystemRequest) {
-    let env = SystemRequestEnvelope::new(RequestId::Number(id), request);
-    let text = serde_json::to_string(&env).unwrap_or_else(|e| panic!("serialize req: {e}"));
-    ws.send(Message::Text(text.into()))
-        .await
-        .unwrap_or_else(|e| panic!("ws send: {e}"));
-}
-
 #[cfg(unix)]
 fn is_pid_alive(pid: u32) -> bool {
     std::process::Command::new("kill")
@@ -1925,7 +1917,7 @@ os.write(1, f"Content-Length: {len(resp)}\r\n\r\n".encode("ascii") + resp)
     let first_half = framed.get(..mid).unwrap_or("").to_owned();
     let second_half = framed.get(mid..).unwrap_or("").to_owned();
 
-    send_fire_and_forget(
+    send_rpc(
         &mut ws,
         4,
         SystemRequest::LspStreamChunk(LspStreamChunk {
@@ -1935,7 +1927,7 @@ os.write(1, f"Content-Length: {len(resp)}\r\n\r\n".encode("ascii") + resp)
         }),
     )
     .await;
-    send_fire_and_forget(
+    send_rpc(
         &mut ws,
         5,
         SystemRequest::LspStreamChunk(LspStreamChunk {
@@ -1949,9 +1941,11 @@ os.write(1, f"Content-Length: {len(resp)}\r\n\r\n".encode("ascii") + resp)
     let mut stdout_acc = String::new();
     let mut stderr_acc = String::new();
     let mut exit_ev: Option<LspStreamExit> = None;
+    let mut ack_4 = false;
+    let mut ack_5 = false;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline && exit_ev.is_none() {
+    while tokio::time::Instant::now() < deadline && (exit_ev.is_none() || !ack_4 || !ack_5) {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let Ok(Some(Ok(Message::Text(txt)))) = tokio::time::timeout(remaining, ws.next()).await
         else {
@@ -1960,7 +1954,22 @@ os.write(1, f"Content-Length: {len(resp)}\r\n\r\n".encode("ascii") + resp)
         let Ok(env) = serde_json::from_str::<SystemResponseEnvelope>(&txt) else {
             continue;
         };
-        if env.id.is_some() {
+        if let Some(id) = env.id {
+            match (id, env.response) {
+                (RequestId::Number(4), SystemResponse::LspStreamChunk(ack)) => {
+                    assert_eq!(ack.stream_id, 42);
+                    assert!(ack.payload.is_empty());
+                    assert!(!ack.is_stderr);
+                    ack_4 = true;
+                }
+                (RequestId::Number(5), SystemResponse::LspStreamChunk(ack)) => {
+                    assert_eq!(ack.stream_id, 42);
+                    assert!(ack.payload.is_empty());
+                    assert!(!ack.is_stderr);
+                    ack_5 = true;
+                }
+                _ => {}
+            }
             continue;
         }
         match env.response {
@@ -1978,6 +1987,9 @@ os.write(1, f"Content-Length: {len(resp)}\r\n\r\n".encode("ascii") + resp)
             _ => {}
         }
     }
+
+    assert!(ack_4, "missing LspStreamChunk ack for request 4");
+    assert!(ack_5, "missing LspStreamChunk ack for request 5");
 
     assert!(stderr_acc.contains("mock-lsp-stderr"), "stderr: {stderr_acc:?}");
     assert!(stdout_acc.contains("PRE:🦀:POST\n"), "stdout: {stdout_acc:?}");
@@ -2097,4 +2109,85 @@ async fn lsp_stream_cancel_and_ws_disconnect_kill_and_reap_child_processes() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn system_client_lsp_stream_roundtrip_and_cancel_against_live_daemon() {
+    use slimvim_system::{SystemClient, SystemEvent, SystemProvider};
+
+    let srv = spawn_daemon(|_| {}).await;
+    let url = format!("ws://{}{WS_ROUTE}", srv.addr);
+    let client = SystemClient::connect(&url)
+        .await
+        .unwrap_or_else(|e| panic!("SystemClient::connect: {e}"));
+    let mut events = client.subscribe_events();
+
+    let py_script = r#"
+import sys
+while True:
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b:
+            sys.exit(0)
+        hdr += b
+    clen = int(hdr.decode("ascii").split(":")[1].strip())
+    body = sys.stdin.buffer.read(clen).decode("utf-8")
+    resp = ('{"echo":' + body + '}').encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(resp)}\r\n\r\n".encode("ascii") + resp)
+    sys.stdout.buffer.flush()
+"#;
+
+    let started = client
+        .lsp_stream_start(LspStreamStart {
+            stream_id: 707,
+            language_id: "rust".to_owned(),
+            command: "python3".to_owned(),
+            args: vec!["-u".to_owned(), "-c".to_owned(), py_script.to_owned()],
+            root_uri: None,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("lsp_stream_start: {e}"));
+    assert_eq!(started, 707);
+
+    let body = "{\"ping\":1}";
+    let framed = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        client.lsp_stream_chunk(LspStreamChunk {
+            stream_id: 707,
+            payload: framed,
+            is_stderr: false,
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("lsp_stream_chunk timed out waiting for daemon ack"))
+    .unwrap_or_else(|e| panic!("lsp_stream_chunk failed: {e}"));
+
+    let mut stdout_acc = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !stdout_acc.contains("{\"echo\":{\"ping\":1}}")
+    {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Ok(SystemEvent::LspStreamChunk(chunk)))
+                if chunk.stream_id == 707 && !chunk.is_stderr =>
+            {
+                stdout_acc.push_str(&chunk.payload);
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        stdout_acc.contains("{\"echo\":{\"ping\":1}}"),
+        "expected echoed LSP payload, got {stdout_acc:?}"
+    );
+
+    let canceled = client
+        .lsp_stream_cancel(LspStreamCancel { stream_id: 707 })
+        .await
+        .unwrap_or_else(|e| panic!("lsp_stream_cancel: {e}"));
+    assert_eq!(canceled, 707);
 }

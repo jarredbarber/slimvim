@@ -285,14 +285,18 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
     let lsp_stdin_outbound = outbound_tx.clone();
     let lsp_stdin_task = tokio::spawn(async move {
         while let Some((req_id, chunk)) = lsp_stdin_rx.recv().await {
-            if let Err(err) = lsp_stdin_manager.send_chunk(chunk).await {
-                let _ = lsp_stdin_outbound
-                    .send(SystemResponseEnvelope::new(
-                        Some(req_id),
-                        SystemResponse::Error(err.to_protocol_error()),
-                    ))
-                    .await;
-            }
+            let stream_id = chunk.stream_id;
+            let response = match lsp_stdin_manager.send_chunk(chunk).await {
+                Ok(()) => SystemResponse::LspStreamChunk(LspStreamChunk {
+                    stream_id,
+                    payload: String::new(),
+                    is_stderr: false,
+                }),
+                Err(err) => SystemResponse::Error(err.to_protocol_error()),
+            };
+            let _ = lsp_stdin_outbound
+                .send(SystemResponseEnvelope::new(Some(req_id), response))
+                .await;
         }
     });
 
@@ -549,14 +553,8 @@ async fn dispatch_request(
             }
             SystemRequest::LspStreamStart(_)
             | SystemRequest::LspStreamChunk(_)
-            | SystemRequest::LspStreamCancel(_) => {
-                return SystemResponse::Error(ProtocolError {
-                    code: ErrorCode::InvalidRequest,
-                    message: "method is not implemented in this daemon phase".to_owned(),
-                    retryable: false,
-                });
-            }
-            SystemRequest::Search { .. }
+            | SystemRequest::LspStreamCancel(_)
+            | SystemRequest::Search { .. }
             | SystemRequest::Exec { .. }
             | SystemRequest::Cancel { target_id: _ } => {
                 return SystemResponse::Error(ProtocolError {

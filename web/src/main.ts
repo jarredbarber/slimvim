@@ -533,10 +533,6 @@ async function bootstrap(): Promise<void> {
         if (reqs.length === 0) break;
         for (const req of reqs) {
           if (!client.isConnected()) break;
-          if (req.method === 'lsp_stream_chunk') {
-            client.sendRawEnvelope(req);
-            continue;
-          }
           let resp: SystemResponseEnvelope;
           try {
             resp = await client.sendEnvelope(req);
