@@ -434,6 +434,8 @@ impl HostBootstrap {
             &self.state.active_mode,
             &self.state.clipboard_text,
             &self.state.theme,
+            &self.state.config,
+            &self.state.plugin_states,
             self.state.focus_router.current(),
             self.state.keymap_resolver.pending_operator(),
             self.state.active_overlay.as_ref(),
