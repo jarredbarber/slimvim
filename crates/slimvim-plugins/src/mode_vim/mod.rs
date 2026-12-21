@@ -1,0 +1,2293 @@
+pub mod ex;
+pub mod motion;
+pub mod register;
+pub mod search;
+pub mod text_object;
+
+pub use ex::ExCommand;
+pub use motion::Motion;
+pub use register::{RegisterEntry, RegisterKind, RegisterStore};
+pub use search::SearchDirection;
+pub use text_object::TextObject;
+
+use crate::context::{OverlayKind, OverlaySpec, PluginContext, ViewAction};
+use crate::host::FocusTarget;
+use crate::keymap::PendingOperatorSpec;
+use crate::plugin::{Plugin, PluginDispatch, TimeoutEvent};
+use ex::{infer_language_id, resolve_path_to_uri};
+use motion::{
+    byte_at_line_char_col, char_col_on_line, char_len_at_byte, clamp_insert_cursor,
+    clamp_normal_cursor, ensure_cursor_visible, first_non_blank_byte, line_bounds, linewise_span,
+    next_char_byte, prev_char_byte, resolve_motion,
+};
+use ropey::Rope;
+use search::{SearchQuery, find_next_match};
+use slimvim_core::{
+    Buffer, BufferId, DeleteDirection, EditIntent, EditOrigin, KeyChord, KeyCode, Selection,
+    SelectionSet, SplitDirection, TextIntent, Transaction, TransactionReceipt, ViewId, Viewport,
+    Workspace, clamp_byte_to_char_boundary, utf16_offset_to_utf8_byte,
+};
+use slimvim_protocol::{RequestId, SystemRequest, SystemResponse, Uri};
+use text_object::resolve_text_object;
+
+const CMDLINE_OVERLAY_ID: &str = "mode_vim.cmdline";
+
+/// Active modal state of `ModeVimPlugin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VimMode {
+    #[default]
+    Normal,
+    Insert,
+    Visual,
+    VisualLine,
+    Command,
+    Search,
+}
+
+impl VimMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Insert => "insert",
+            Self::Visual => "visual",
+            Self::VisualLine => "visual_line",
+            Self::Command => "command",
+            Self::Search => "search",
+        }
+    }
+}
+
+/// Pending Vim operators awaiting a motion, doubled line, or text object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operator {
+    Delete,
+    Change,
+    Yank,
+}
+
+impl Operator {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Delete => "d",
+            Self::Change => "c",
+            Self::Yank => "y",
+        }
+    }
+
+    #[must_use]
+    pub const fn key_char(self) -> char {
+        match self {
+            Self::Delete => 'd',
+            Self::Change => 'c',
+            Self::Yank => 'y',
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingPrefix {
+    Register,
+    G,
+    Find { backward: bool, till: bool },
+    TextObj { inner: bool },
+}
+
+#[derive(Debug, Default, Clone)]
+struct PendingState {
+    count: Option<usize>,
+    motion_count: Option<usize>,
+    register: Option<char>,
+    operator: Option<Operator>,
+    prefix: Option<PendingPrefix>,
+}
+
+impl PendingState {
+    const fn is_active(&self) -> bool {
+        self.count.is_some()
+            || self.motion_count.is_some()
+            || self.register.is_some()
+            || self.operator.is_some()
+            || self.prefix.is_some()
+    }
+
+    fn effective_count(&self) -> usize {
+        self.count
+            .unwrap_or(1)
+            .saturating_mul(self.motion_count.unwrap_or(1))
+    }
+
+    const fn raw_count(&self) -> Option<usize> {
+        self.count
+    }
+
+    fn push_digit(&mut self, digit: usize) {
+        let target = if self.operator.is_some() {
+            &mut self.motion_count
+        } else {
+            &mut self.count
+        };
+        let next = target.unwrap_or(0).saturating_mul(10).saturating_add(digit);
+        *target = Some(next.min(100_000));
+    }
+
+    const fn has_active_count_digit_target(&self) -> bool {
+        if self.operator.is_some() {
+            self.motion_count.is_some()
+        } else {
+            self.count.is_some()
+        }
+    }
+
+    fn to_spec(&self) -> Option<PendingOperatorSpec> {
+        if !self.is_active() {
+            return None;
+        }
+        let op_name = match (self.operator, self.prefix) {
+            (Some(op), Some(PendingPrefix::TextObj { inner: true })) => format!("{}i", op.as_str()),
+            (Some(op), Some(PendingPrefix::TextObj { inner: false })) => {
+                format!("{}a", op.as_str())
+            }
+            (Some(op), Some(PendingPrefix::G)) => format!("{}g", op.as_str()),
+            (Some(op), Some(PendingPrefix::Find { backward, till })) => {
+                format!("{}{}", op.as_str(), find_char_code(backward, till))
+            }
+            (Some(op), _) => op.as_str().to_owned(),
+            (None, Some(PendingPrefix::G)) => "g".to_owned(),
+            (None, Some(PendingPrefix::Register)) => "\"".to_owned(),
+            (None, Some(PendingPrefix::Find { backward, till })) => {
+                find_char_code(backward, till).to_string()
+            }
+            (None, Some(PendingPrefix::TextObj { inner: true })) => "i".to_owned(),
+            (None, Some(PendingPrefix::TextObj { inner: false })) => "a".to_owned(),
+            (None, None) => "count".to_owned(),
+        };
+        let count_u32 = self
+            .count
+            .or(self.motion_count)
+            .and_then(|c| u32::try_from(c).ok());
+        Some(PendingOperatorSpec {
+            operator: op_name,
+            count: count_u32,
+            register: self.register,
+        })
+    }
+}
+
+const fn find_char_code(backward: bool, till: bool) -> char {
+    match (backward, till) {
+        (false, false) => 'f',
+        (false, true) => 't',
+        (true, false) => 'F',
+        (true, true) => 'T',
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingRead {
+    request_id: RequestId,
+    uri: Uri,
+}
+
+#[derive(Debug, Clone)]
+struct PendingWrite {
+    request_id: RequestId,
+    buffer_id: BufferId,
+    view_id: Option<ViewId>,
+    close_on_ok: bool,
+}
+
+#[derive(Clone)]
+struct ActiveSnapshot {
+    buf_id: BufferId,
+    view_id: ViewId,
+    rope: Rope,
+    selection: Selection,
+    viewport: Viewport,
+}
+
+impl ActiveSnapshot {
+    fn capture(ctx: &PluginContext<'_>) -> Option<Self> {
+        let view = ctx.active_view()?;
+        let buf = ctx.workspace().buffer(view.buffer_id)?;
+        Some(Self {
+            buf_id: buf.id(),
+            view_id: view.id,
+            rope: buf.rope().clone(),
+            selection: view.selections().primary(),
+            viewport: view.viewport,
+        })
+    }
+}
+
+/// Default Vim modal editing plugin operating solely through `PluginContext`.
+pub struct ModeVimPlugin {
+    mode: VimMode,
+    pending: PendingState,
+    registers: RegisterStore,
+    cmdline_input: String,
+    search_direction: SearchDirection,
+    pre_search_mode: VimMode,
+    last_search: Option<SearchQuery>,
+    workspace_root: Option<Uri>,
+    pending_reads: Vec<PendingRead>,
+    pending_writes: Vec<PendingWrite>,
+}
+
+impl Default for ModeVimPlugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModeVimPlugin {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            mode: VimMode::Normal,
+            pending: PendingState::default(),
+            registers: RegisterStore::new(),
+            cmdline_input: String::new(),
+            search_direction: SearchDirection::Forward,
+            pre_search_mode: VimMode::Normal,
+            last_search: None,
+            workspace_root: None,
+            pending_reads: Vec::new(),
+            pending_writes: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> VimMode {
+        self.mode
+    }
+
+    #[must_use]
+    pub const fn registers(&self) -> &RegisterStore {
+        &self.registers
+    }
+
+    fn origin(&self) -> EditOrigin {
+        EditOrigin::Plugin(self.id().to_owned())
+    }
+
+    fn clear_pending(&mut self, ctx: &mut PluginContext<'_>) {
+        self.pending = PendingState::default();
+        ctx.set_pending_operator(None);
+    }
+
+    fn sync_pending_spec(&self, ctx: &mut PluginContext<'_>) {
+        ctx.set_pending_operator(self.pending.to_spec());
+    }
+
+    fn transition_mode(&mut self, next: VimMode, ctx: &mut PluginContext<'_>) {
+        self.mode = next;
+        ctx.set_mode(next.as_str());
+    }
+
+    fn open_cmdline_overlay(&self, prompt: &str, title: &str, ctx: &mut PluginContext<'_>) {
+        ctx.set_overlay(OverlaySpec {
+            id: CMDLINE_OVERLAY_ID.to_owned(),
+            kind: OverlayKind::CommandLine,
+            title: title.to_owned(),
+            prompt: prompt.to_owned(),
+            input: self.cmdline_input.clone(),
+            items: Vec::new(),
+            selected_index: 0,
+            captures_focus: true,
+        });
+    }
+
+    fn owns_cmdline(&self, ctx: &PluginContext<'_>) -> bool {
+        matches!(self.mode, VimMode::Command | VimMode::Search)
+            && ctx
+                .active_overlay()
+                .is_some_and(|overlay| overlay.id == CMDLINE_OVERLAY_ID)
+    }
+
+    fn handle_cmdline_intent(
+        &mut self,
+        intent: &EditIntent,
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        match intent {
+            EditIntent::KeyChord(chord) => self.handle_cmdline_chord(chord, ctx),
+            EditIntent::Text(TextIntent::Insert { text })
+            | EditIntent::Text(TextIntent::CompositionCommit { text, .. }) => {
+                self.cmdline_input.push_str(text);
+                self.refresh_cmdline_overlay(ctx);
+                PluginDispatch::Handled
+            }
+            EditIntent::Text(TextIntent::Delete {
+                direction: DeleteDirection::Backward,
+                ..
+            }) => {
+                if self.cmdline_input.pop().is_none() {
+                    self.cancel_cmdline(ctx);
+                } else {
+                    self.refresh_cmdline_overlay(ctx);
+                }
+                PluginDispatch::Handled
+            }
+            _ => PluginDispatch::Pass,
+        }
+    }
+
+    fn refresh_cmdline_overlay(&self, ctx: &mut PluginContext<'_>) {
+        match self.mode {
+            VimMode::Command => self.open_cmdline_overlay(":", "Command", ctx),
+            VimMode::Search => {
+                self.open_cmdline_overlay(self.search_direction.prompt(), "Search", ctx);
+            }
+            _ => {}
+        }
+    }
+
+    fn cancel_cmdline(&mut self, ctx: &mut PluginContext<'_>) {
+        self.cmdline_input.clear();
+        ctx.clear_overlay();
+        let target = if self.mode == VimMode::Search {
+            self.pre_search_mode
+        } else {
+            VimMode::Normal
+        };
+        self.transition_mode(target, ctx);
+    }
+
+    fn handle_cmdline_chord(
+        &mut self,
+        chord: &KeyChord,
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        if is_escape_chord(chord) {
+            self.cancel_cmdline(ctx);
+            return PluginDispatch::Handled;
+        }
+        match chord.key {
+            KeyCode::Backspace => {
+                if self.cmdline_input.pop().is_none() {
+                    self.cancel_cmdline(ctx);
+                } else {
+                    self.refresh_cmdline_overlay(ctx);
+                }
+                PluginDispatch::Handled
+            }
+            KeyCode::Enter => {
+                let submitted = std::mem::take(&mut self.cmdline_input);
+                ctx.clear_overlay();
+                if self.mode == VimMode::Command {
+                    self.transition_mode(VimMode::Normal, ctx);
+                    self.execute_ex_command(&ExCommand::parse(&submitted), ctx);
+                } else {
+                    let target_mode = self.pre_search_mode;
+                    self.transition_mode(target_mode, ctx);
+                    self.submit_search(&submitted, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            KeyCode::Char(c)
+                if !chord.modifiers.ctrl && !chord.modifiers.alt && !chord.modifiers.meta =>
+            {
+                self.cmdline_input.push(c);
+                self.refresh_cmdline_overlay(ctx);
+                PluginDispatch::Handled
+            }
+            _ => PluginDispatch::Handled,
+        }
+    }
+
+    fn submit_search(&mut self, pattern: &str, ctx: &mut PluginContext<'_>) {
+        if !pattern.is_empty() {
+            self.last_search = Some(SearchQuery {
+                pattern: pattern.to_owned(),
+                direction: self.search_direction,
+            });
+        }
+        self.run_search(self.search_direction, 1, ctx);
+    }
+
+    fn run_search(
+        &self,
+        direction: SearchDirection,
+        count: usize,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let Some(query) = &self.last_search else {
+            ctx.set_status_message(Some("No previous search pattern".to_owned()));
+            return;
+        };
+        let Some(snap) = ActiveSnapshot::capture(ctx) else {
+            return;
+        };
+        let text = snap.rope.to_string();
+        let Some(pos) = find_next_match(&text, &query.pattern, snap.selection.head, direction, count)
+        else {
+            ctx.set_status_message(Some(format!("Pattern not found: {}", query.pattern)));
+            return;
+        };
+
+        let target = clamp_normal_cursor(&snap.rope, pos);
+        let line = snap.rope.byte_to_line(target);
+        let col = char_col_on_line(&snap.rope, line, target);
+        let new_sel = match self.mode {
+            VimMode::Visual | VimMode::VisualLine => Selection {
+                anchor: snap.selection.anchor,
+                head: target,
+                goal_column: Some(col),
+            },
+            _ => Selection {
+                anchor: target,
+                head: target,
+                goal_column: Some(col),
+            },
+        };
+        let vp = ensure_cursor_visible(&snap.rope, snap.viewport, target);
+        self.queue_cursor_tx(snap.buf_id, snap.view_id, new_sel, vp, ctx);
+    }
+
+    fn execute_ex_command(&mut self, cmd: &ExCommand, ctx: &mut PluginContext<'_>) {
+        match cmd {
+            ExCommand::Noop => {}
+            ExCommand::Write => self.start_write_cas(false, ctx),
+            ExCommand::WriteQuit => self.start_write_cas(true, ctx),
+            ExCommand::Quit { force } => self.handle_quit(*force, ctx),
+            ExCommand::Edit { path } => self.start_read_path(path, ctx),
+            ExCommand::Split { direction, path } => {
+                ctx.queue_view_action(ViewAction::Split {
+                    target_view: None,
+                    direction: *direction,
+                    buffer_id: None,
+                });
+                if let Some(target_path) = path {
+                    self.start_read_path(target_path, ctx);
+                }
+            }
+            ExCommand::BufferNext { count } => {
+                ctx.queue_view_action(ViewAction::CycleBuffer {
+                    target_view: None,
+                    delta: *count,
+                });
+            }
+            ExCommand::BufferPrev { count } => {
+                ctx.queue_view_action(ViewAction::CycleBuffer {
+                    target_view: None,
+                    delta: -*count,
+                });
+            }
+            ExCommand::Unknown(raw) => {
+                ctx.set_status_message(Some(format!("E492: Not an editor command: {raw}")));
+            }
+        }
+    }
+
+    fn start_write_cas(&mut self, close_on_ok: bool, ctx: &mut PluginContext<'_>) {
+        let Some(view) = ctx.active_view() else {
+            return;
+        };
+        let Some(buf) = ctx.workspace().buffer(view.buffer_id) else {
+            return;
+        };
+        if buf.uri().is_mem() {
+            ctx.set_status_message(Some(format!("Cannot write mem:// buffer {}", buf.uri())));
+            return;
+        }
+        let buffer_id = buf.id();
+        let view_id = view.id;
+        let uri = buf.uri().clone();
+        let expected_base = buf.base_revision().cloned();
+        let content = buf.text();
+        let request_id = ctx.send_system_request(SystemRequest::WriteCas {
+            uri,
+            expected_base,
+            content,
+        });
+        self.pending_writes.push(PendingWrite {
+            request_id,
+            buffer_id,
+            view_id: Some(view_id),
+            close_on_ok,
+        });
+    }
+
+    fn handle_quit(&self, force: bool, ctx: &mut PluginContext<'_>) {
+        let Some(view) = ctx.active_view() else {
+            return;
+        };
+        let Some(buf) = ctx.workspace().buffer(view.buffer_id) else {
+            return;
+        };
+        let view_id = view.id;
+        if !force && buf.is_dirty() {
+            ctx.set_status_message(Some(
+                "E37: No write since last change (add ! to override)".to_owned(),
+            ));
+            return;
+        }
+        if workspace_view_count(ctx.workspace()) <= 1 {
+            ctx.set_status_message(Some("Already at last view".to_owned()));
+            return;
+        }
+        ctx.queue_view_action(ViewAction::Close(view_id));
+    }
+
+    fn start_read_path(&mut self, raw_path: &str, ctx: &mut PluginContext<'_>) {
+        let active_uri = ctx.active_buffer().map(Buffer::uri);
+        let uri = match resolve_path_to_uri(raw_path, active_uri, self.workspace_root.as_ref()) {
+            Ok(uri) => uri,
+            Err(err) => {
+                ctx.set_status_message(Some(format!("Invalid path '{raw_path}': {err}")));
+                return;
+            }
+        };
+        let request_id = ctx.send_system_request(SystemRequest::Read { uri: uri.clone() });
+        self.pending_reads.push(PendingRead { request_id, uri });
+    }
+
+    fn handle_insert_intent(
+        &mut self,
+        intent: &EditIntent,
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        let Some(snap) = ActiveSnapshot::capture(ctx) else {
+            return PluginDispatch::Pass;
+        };
+        let rope = &snap.rope;
+        let sel = snap.selection;
+
+        match intent {
+            EditIntent::KeyChord(chord) => {
+                if is_escape_chord(chord) {
+                    let line = rope.byte_to_line(clamp_insert_cursor(rope, sel.head));
+                    let (line_start, _, _) = line_bounds(rope, line);
+                    let stepped = if sel.head > line_start {
+                        prev_char_byte(rope, sel.head)
+                    } else {
+                        sel.head
+                    };
+                    let target = clamp_normal_cursor(rope, stepped);
+                    self.transition_mode(VimMode::Normal, ctx);
+                    self.queue_cursor_tx(
+                        snap.buf_id,
+                        snap.view_id,
+                        Selection::cursor(target),
+                        ensure_cursor_visible(rope, snap.viewport, target),
+                        ctx,
+                    );
+                    return PluginDispatch::Handled;
+                }
+                if chord.modifiers.ctrl || chord.modifiers.alt || chord.modifiers.meta {
+                    return PluginDispatch::Pass;
+                }
+                match chord.key {
+                    KeyCode::Char(c) => {
+                        let pos = clamp_insert_cursor(rope, sel.head);
+                        let s = c.to_string();
+                        let next_pos = pos.saturating_add(s.len());
+                        self.queue_edit_tx(
+                            snap.buf_id,
+                            snap.view_id,
+                            pos,
+                            pos,
+                            s,
+                            Selection::cursor(next_pos),
+                            ensure_cursor_visible(rope, snap.viewport, pos),
+                            ctx,
+                        );
+                        PluginDispatch::Handled
+                    }
+                    KeyCode::Enter => {
+                        let pos = clamp_insert_cursor(rope, sel.head);
+                        self.queue_edit_tx(
+                            snap.buf_id,
+                            snap.view_id,
+                            pos,
+                            pos,
+                            "\n".to_owned(),
+                            Selection::cursor(pos.saturating_add(1)),
+                            None,
+                            ctx,
+                        );
+                        PluginDispatch::Handled
+                    }
+                    KeyCode::Tab => {
+                        let pos = clamp_insert_cursor(rope, sel.head);
+                        self.queue_edit_tx(
+                            snap.buf_id,
+                            snap.view_id,
+                            pos,
+                            pos,
+                            "\t".to_owned(),
+                            Selection::cursor(pos.saturating_add(1)),
+                            None,
+                            ctx,
+                        );
+                        PluginDispatch::Handled
+                    }
+                    KeyCode::Backspace => {
+                        let pos = clamp_byte_to_char_boundary(rope, sel.head);
+                        if pos > 0 {
+                            let prev = prev_char_byte(rope, pos);
+                            self.queue_edit_tx(
+                                snap.buf_id,
+                                snap.view_id,
+                                prev,
+                                pos,
+                                String::new(),
+                                Selection::cursor(prev),
+                                None,
+                                ctx,
+                            );
+                        }
+                        PluginDispatch::Handled
+                    }
+                    KeyCode::Delete => {
+                        let pos = clamp_byte_to_char_boundary(rope, sel.head);
+                        if pos < rope.len_bytes() {
+                            let next = next_char_byte(rope, pos);
+                            self.queue_edit_tx(
+                                snap.buf_id,
+                                snap.view_id,
+                                pos,
+                                next,
+                                String::new(),
+                                Selection::cursor(pos),
+                                None,
+                                ctx,
+                            );
+                        }
+                        PluginDispatch::Handled
+                    }
+                    KeyCode::Left => {
+                        let pos = prev_char_byte(rope, sel.head);
+                        let line = rope.byte_to_line(pos);
+                        let col = char_col_on_line(rope, line, pos);
+                        self.queue_cursor_tx(
+                            snap.buf_id,
+                            snap.view_id,
+                            Selection {
+                                anchor: pos,
+                                head: pos,
+                                goal_column: Some(col),
+                            },
+                            None,
+                            ctx,
+                        );
+                        PluginDispatch::Handled
+                    }
+                    KeyCode::Right => {
+                        let pos = next_char_byte(rope, sel.head);
+                        let line = rope.byte_to_line(pos);
+                        let col = char_col_on_line(rope, line, pos);
+                        self.queue_cursor_tx(
+                            snap.buf_id,
+                            snap.view_id,
+                            Selection {
+                                anchor: pos,
+                                head: pos,
+                                goal_column: Some(col),
+                            },
+                            None,
+                            ctx,
+                        );
+                        PluginDispatch::Handled
+                    }
+                    KeyCode::Up | KeyCode::Down => {
+                        let cur_line = rope.byte_to_line(clamp_insert_cursor(rope, sel.head));
+                        let desired_col = sel
+                            .goal_column
+                            .unwrap_or_else(|| char_col_on_line(rope, cur_line, sel.head));
+                        let target_line = if chord.key == KeyCode::Up {
+                            cur_line.saturating_sub(1)
+                        } else {
+                            cur_line
+                                .saturating_add(1)
+                                .min(rope.len_lines().saturating_sub(1))
+                        };
+                        let pos = byte_at_line_char_col(rope, target_line, desired_col, true);
+                        self.queue_cursor_tx(
+                            snap.buf_id,
+                            snap.view_id,
+                            Selection {
+                                anchor: pos,
+                                head: pos,
+                                goal_column: Some(desired_col),
+                            },
+                            ensure_cursor_visible(rope, snap.viewport, pos),
+                            ctx,
+                        );
+                        PluginDispatch::Handled
+                    }
+                    KeyCode::Home => {
+                        let cur_line = rope.byte_to_line(clamp_insert_cursor(rope, sel.head));
+                        let (line_start, _, _) = line_bounds(rope, cur_line);
+                        self.queue_cursor_tx(
+                            snap.buf_id,
+                            snap.view_id,
+                            Selection {
+                                anchor: line_start,
+                                head: line_start,
+                                goal_column: Some(0),
+                            },
+                            None,
+                            ctx,
+                        );
+                        PluginDispatch::Handled
+                    }
+                    KeyCode::End => {
+                        let cur_line = rope.byte_to_line(clamp_insert_cursor(rope, sel.head));
+                        let (_, content_end, _) = line_bounds(rope, cur_line);
+                        self.queue_cursor_tx(
+                            snap.buf_id,
+                            snap.view_id,
+                            Selection {
+                                anchor: content_end,
+                                head: content_end,
+                                goal_column: Some(usize::MAX),
+                            },
+                            None,
+                            ctx,
+                        );
+                        PluginDispatch::Handled
+                    }
+                    _ => PluginDispatch::Pass,
+                }
+            }
+            EditIntent::Text(text_intent) => self.handle_text_intent(&snap, text_intent, ctx),
+            EditIntent::Command { .. } => PluginDispatch::Pass,
+        }
+    }
+
+    fn handle_text_intent(
+        &self,
+        snap: &ActiveSnapshot,
+        text_intent: &TextIntent,
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        let rope = &snap.rope;
+        let sel = snap.selection;
+
+        match text_intent {
+            TextIntent::Insert { text } => {
+                let start = clamp_byte_to_char_boundary(rope, sel.start());
+                let end = clamp_byte_to_char_boundary(rope, sel.end()).max(start);
+                let next_pos = start.saturating_add(text.len());
+                self.queue_edit_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    start,
+                    end,
+                    text.clone(),
+                    Selection::cursor(next_pos),
+                    None,
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            TextIntent::Delete { range, direction } => {
+                let (start, end) = if let Some(r) = range {
+                    let s = clamp_byte_to_char_boundary(rope, r.start);
+                    let e = clamp_byte_to_char_boundary(rope, r.end).max(s);
+                    (s, e)
+                } else if !sel.is_collapsed() || *direction == DeleteDirection::Range {
+                    (
+                        clamp_byte_to_char_boundary(rope, sel.start()),
+                        clamp_byte_to_char_boundary(rope, sel.end()),
+                    )
+                } else {
+                    let pos = clamp_byte_to_char_boundary(rope, sel.head);
+                    match direction {
+                        DeleteDirection::Backward => (prev_char_byte(rope, pos), pos),
+                        DeleteDirection::Forward => (pos, next_char_byte(rope, pos)),
+                        DeleteDirection::Range => (pos, pos),
+                    }
+                };
+                if start < end {
+                    self.queue_edit_tx(
+                        snap.buf_id,
+                        snap.view_id,
+                        start,
+                        end,
+                        String::new(),
+                        Selection::cursor(start),
+                        None,
+                        ctx,
+                    );
+                }
+                PluginDispatch::Handled
+            }
+            TextIntent::ReplaceRange {
+                start_byte,
+                end_byte,
+                text,
+            }
+            | TextIntent::CompositionCommit {
+                start_byte,
+                end_byte,
+                text,
+            } => {
+                let s = clamp_byte_to_char_boundary(rope, *start_byte);
+                let e = clamp_byte_to_char_boundary(rope, *end_byte).max(s);
+                let next_pos = s.saturating_add(text.len());
+                self.queue_edit_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    s,
+                    e,
+                    text.clone(),
+                    Selection::cursor(next_pos),
+                    None,
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            TextIntent::ReplaceRangeUtf16 {
+                start_utf16,
+                end_utf16,
+                text,
+            } => {
+                let s = utf16_offset_to_utf8_byte(rope, *start_utf16);
+                let e = utf16_offset_to_utf8_byte(rope, *end_utf16).max(s);
+                let next_pos = s.saturating_add(text.len());
+                self.queue_edit_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    s,
+                    e,
+                    text.clone(),
+                    Selection::cursor(next_pos),
+                    None,
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            TextIntent::SetSelections {
+                selections,
+                primary_index,
+            } => {
+                let tx = Transaction::builder(snap.buf_id)
+                    .target_view(snap.view_id)
+                    .origin(self.origin())
+                    .record_undo(false)
+                    .set_selections(SelectionSet::from_vec(selections.clone(), *primary_index))
+                    .build();
+                ctx.queue_transaction(tx);
+                PluginDispatch::Handled
+            }
+            TextIntent::Undo => {
+                ctx.queue_view_action(ViewAction::Undo(Some(snap.view_id)));
+                PluginDispatch::Handled
+            }
+            TextIntent::Redo => {
+                ctx.queue_view_action(ViewAction::Redo(Some(snap.view_id)));
+                PluginDispatch::Handled
+            }
+        }
+    }
+
+    fn handle_modal_chord(
+        &mut self,
+        chord: &KeyChord,
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        let Some(snap) = ActiveSnapshot::capture(ctx) else {
+            return PluginDispatch::Pass;
+        };
+
+        if is_escape_chord(chord) {
+            self.clear_pending(ctx);
+            if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+                let head = clamp_normal_cursor(&snap.rope, snap.selection.head);
+                self.transition_mode(VimMode::Normal, ctx);
+                self.queue_cursor_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    Selection::cursor(head),
+                    None,
+                    ctx,
+                );
+            }
+            return PluginDispatch::Handled;
+        }
+
+        if chord.modifiers.ctrl && !chord.modifiers.alt && !chord.modifiers.meta {
+            return self.handle_ctrl_chord(chord, &snap, ctx);
+        }
+        if chord.modifiers.alt || chord.modifiers.meta {
+            return PluginDispatch::Pass;
+        }
+
+        let KeyCode::Char(c) = chord.key else {
+            return self.handle_non_char_nav(chord, &snap, ctx);
+        };
+
+        if let Some(prefix) = self.pending.prefix {
+            self.pending.prefix = None;
+            return self.handle_prefix_followup(prefix, c, &snap, ctx);
+        }
+
+        if let Some(digit) = c.to_digit(10).map(|d| d as usize)
+            && (digit != 0 || self.pending.has_active_count_digit_target())
+        {
+            self.pending.push_digit(digit);
+            self.sync_pending_spec(ctx);
+            return PluginDispatch::Pending;
+        }
+
+        if c == '"' {
+            self.pending.prefix = Some(PendingPrefix::Register);
+            self.sync_pending_spec(ctx);
+            return PluginDispatch::Pending;
+        }
+
+        if c == 'g' {
+            self.pending.prefix = Some(PendingPrefix::G);
+            self.sync_pending_spec(ctx);
+            return PluginDispatch::Pending;
+        }
+        if matches!(c, 'f' | 'F' | 't' | 'T') {
+            self.pending.prefix = Some(PendingPrefix::Find {
+                backward: matches!(c, 'F' | 'T'),
+                till: matches!(c, 't' | 'T'),
+            });
+            self.sync_pending_spec(ctx);
+            return PluginDispatch::Pending;
+        }
+        if matches!(c, 'i' | 'a')
+            && (self.pending.operator.is_some()
+                || matches!(self.mode, VimMode::Visual | VimMode::VisualLine))
+        {
+            self.pending.prefix = Some(PendingPrefix::TextObj { inner: c == 'i' });
+            self.sync_pending_spec(ctx);
+            return PluginDispatch::Pending;
+        }
+
+        if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+            return self.handle_visual_char(c, &snap, ctx);
+        }
+
+        if let Some(op) = self.pending.operator {
+            if c == op.key_char() {
+                let count = self.pending.effective_count();
+                let reg = self.pending.register;
+                self.clear_pending(ctx);
+                self.apply_linewise_operator(op, count, reg, &snap, ctx);
+                return PluginDispatch::Handled;
+            }
+            if let Some(motion) = single_char_motion(c, self.pending.motion_count) {
+                let count = self.pending.effective_count();
+                let reg = self.pending.register;
+                self.clear_pending(ctx);
+                self.apply_motion_operator(op, motion, count, reg, &snap, ctx);
+                return PluginDispatch::Handled;
+            }
+            self.clear_pending(ctx);
+            return PluginDispatch::Handled;
+        }
+
+        self.handle_normal_char(c, &snap, ctx)
+    }
+
+    fn handle_ctrl_chord(
+        &mut self,
+        chord: &KeyChord,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        let KeyCode::Char(c) = chord.key else {
+            return PluginDispatch::Pass;
+        };
+        if chord.modifiers.shift {
+            return PluginDispatch::Pass;
+        }
+        match c.to_ascii_lowercase() {
+            'd' => {
+                let count = self.pending.effective_count();
+                let op = self.pending.operator;
+                let reg = self.pending.register;
+                self.clear_pending(ctx);
+                if let Some(op) = op {
+                    self.apply_motion_operator(op, Motion::HalfPageDown, count, reg, snap, ctx);
+                } else {
+                    self.apply_motion(Motion::HalfPageDown, count, snap, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            'u' => {
+                let count = self.pending.effective_count();
+                let op = self.pending.operator;
+                let reg = self.pending.register;
+                self.clear_pending(ctx);
+                if let Some(op) = op {
+                    self.apply_motion_operator(op, Motion::HalfPageUp, count, reg, snap, ctx);
+                } else {
+                    self.apply_motion(Motion::HalfPageUp, count, snap, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            'r' if self.mode == VimMode::Normal => {
+                let count = self.pending.effective_count();
+                self.clear_pending(ctx);
+                for _ in 0..count {
+                    ctx.queue_view_action(ViewAction::Redo(Some(snap.view_id)));
+                }
+                PluginDispatch::Handled
+            }
+            _ => PluginDispatch::Pass,
+        }
+    }
+
+    fn handle_non_char_nav(
+        &mut self,
+        chord: &KeyChord,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        let motion = match chord.key {
+            KeyCode::Left => Motion::Left,
+            KeyCode::Right => Motion::Right,
+            KeyCode::Down => Motion::Down,
+            KeyCode::Up => Motion::Up,
+            KeyCode::Home => Motion::LineStart,
+            KeyCode::End => Motion::LineEnd,
+            _ => {
+                self.clear_pending(ctx);
+                return PluginDispatch::Pass;
+            }
+        };
+        let count = self.pending.effective_count();
+        self.clear_pending(ctx);
+        self.apply_motion(motion, count, snap, ctx);
+        PluginDispatch::Handled
+    }
+
+    fn handle_prefix_followup(
+        &mut self,
+        prefix: PendingPrefix,
+        c: char,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        match prefix {
+            PendingPrefix::Register => {
+                if RegisterStore::is_valid_register(c) {
+                    self.pending.register = Some(c);
+                    self.sync_pending_spec(ctx);
+                    PluginDispatch::Pending
+                } else {
+                    self.clear_pending(ctx);
+                    PluginDispatch::Handled
+                }
+            }
+            PendingPrefix::G => {
+                if c == 'g' {
+                    let op = self.pending.operator;
+                    let reg = self.pending.register;
+                    let line = if op.is_some() {
+                        self.pending.motion_count.or(self.pending.count)
+                    } else {
+                        self.pending.raw_count()
+                    };
+                    self.clear_pending(ctx);
+                    let motion = Motion::FileStart { line };
+                    if let Some(op) = op {
+                        self.apply_motion_operator(op, motion, 1, reg, snap, ctx);
+                    } else {
+                        self.apply_motion(motion, 1, snap, ctx);
+                    }
+                    PluginDispatch::Handled
+                } else {
+                    self.clear_pending(ctx);
+                    PluginDispatch::Handled
+                }
+            }
+            PendingPrefix::Find { backward, till } => {
+                let motion = if backward {
+                    Motion::FindCharBackward { ch: c, till }
+                } else {
+                    Motion::FindCharForward { ch: c, till }
+                };
+                let count = self.pending.effective_count();
+                let op = self.pending.operator;
+                let reg = self.pending.register;
+                self.clear_pending(ctx);
+                if let Some(op) = op {
+                    self.apply_motion_operator(op, motion, count, reg, snap, ctx);
+                } else {
+                    self.apply_motion(motion, count, snap, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            PendingPrefix::TextObj { inner } => {
+                let Some(obj) = TextObject::from_spec(inner, c) else {
+                    self.clear_pending(ctx);
+                    return PluginDispatch::Handled;
+                };
+                let count = self.pending.effective_count();
+                let op = self.pending.operator;
+                let reg = self.pending.register;
+                self.clear_pending(ctx);
+                if let Some(op) = op {
+                    self.apply_text_object_operator(op, obj, count, reg, snap, ctx);
+                } else if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+                    let rope = &snap.rope;
+                    let head = snap.selection.head;
+                    if let Some((start, end)) = resolve_text_object(rope, head, obj, count)
+                        && end > start
+                    {
+                        let last_char = prev_char_byte(rope, end);
+                        let line = rope.byte_to_line(last_char);
+                        let col = char_col_on_line(rope, line, last_char);
+                        self.queue_cursor_tx(
+                            snap.buf_id,
+                            snap.view_id,
+                            Selection {
+                                anchor: start,
+                                head: last_char,
+                                goal_column: Some(col),
+                            },
+                            ensure_cursor_visible(rope, snap.viewport, last_char),
+                            ctx,
+                        );
+                    }
+                }
+                PluginDispatch::Handled
+            }
+        }
+    }
+
+    fn handle_normal_char(
+        &mut self,
+        c: char,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        let rope = &snap.rope;
+        let sel = snap.selection;
+        let head = clamp_normal_cursor(rope, sel.head);
+
+        if let Some(op) = char_to_operator(c) {
+            self.pending.operator = Some(op);
+            self.sync_pending_spec(ctx);
+            return PluginDispatch::Pending;
+        }
+
+        if let Some(motion) = single_char_motion(c, self.pending.raw_count()) {
+            let count = self.pending.effective_count();
+            self.clear_pending(ctx);
+            self.apply_motion(motion, count, snap, ctx);
+            return PluginDispatch::Handled;
+        }
+
+        let count = self.pending.effective_count();
+        let reg = self.pending.register;
+        self.clear_pending(ctx);
+
+        match c {
+            'i' => {
+                self.transition_mode(VimMode::Insert, ctx);
+                PluginDispatch::Handled
+            }
+            'I' => {
+                let line = rope.byte_to_line(head);
+                let target = first_non_blank_byte(rope, line, true);
+                self.transition_mode(VimMode::Insert, ctx);
+                self.queue_cursor_tx(snap.buf_id, snap.view_id, Selection::cursor(target), None, ctx);
+                PluginDispatch::Handled
+            }
+            'a' => {
+                let line = rope.byte_to_line(head);
+                let (line_start, content_end, _) = line_bounds(rope, line);
+                let target = if content_end > line_start {
+                    next_char_byte(rope, head)
+                } else {
+                    head
+                };
+                self.transition_mode(VimMode::Insert, ctx);
+                self.queue_cursor_tx(snap.buf_id, snap.view_id, Selection::cursor(target), None, ctx);
+                PluginDispatch::Handled
+            }
+            'A' => {
+                let line = rope.byte_to_line(head);
+                let (_, content_end, _) = line_bounds(rope, line);
+                self.transition_mode(VimMode::Insert, ctx);
+                self.queue_cursor_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    Selection::cursor(content_end),
+                    None,
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            'o' => {
+                let line = rope.byte_to_line(head);
+                let (_, content_end, _) = line_bounds(rope, line);
+                let target = content_end.saturating_add(1);
+                self.transition_mode(VimMode::Insert, ctx);
+                self.queue_edit_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    content_end,
+                    content_end,
+                    "\n".to_owned(),
+                    Selection::cursor(target),
+                    ensure_cursor_visible(rope, snap.viewport, content_end),
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            'O' => {
+                let line = rope.byte_to_line(head);
+                let (line_start, _, _) = line_bounds(rope, line);
+                self.transition_mode(VimMode::Insert, ctx);
+                self.queue_edit_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    line_start,
+                    line_start,
+                    "\n".to_owned(),
+                    Selection::cursor(line_start),
+                    ensure_cursor_visible(rope, snap.viewport, line_start),
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            'v' => {
+                self.transition_mode(VimMode::Visual, ctx);
+                self.queue_cursor_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    Selection {
+                        anchor: head,
+                        head,
+                        goal_column: sel.goal_column,
+                    },
+                    None,
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            'V' => {
+                self.transition_mode(VimMode::VisualLine, ctx);
+                self.queue_cursor_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    Selection {
+                        anchor: head,
+                        head,
+                        goal_column: sel.goal_column,
+                    },
+                    None,
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            'x' => {
+                self.delete_chars_under_cursor(count, reg, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'p' => {
+                self.put_register(true, count, reg, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'P' => {
+                self.put_register(false, count, reg, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'u' => {
+                for _ in 0..count {
+                    ctx.queue_view_action(ViewAction::Undo(Some(snap.view_id)));
+                }
+                PluginDispatch::Handled
+            }
+            ':' => {
+                self.cmdline_input.clear();
+                self.transition_mode(VimMode::Command, ctx);
+                self.open_cmdline_overlay(":", "Command", ctx);
+                PluginDispatch::Handled
+            }
+            '/' | '?' => {
+                self.cmdline_input.clear();
+                self.search_direction = if c == '/' {
+                    SearchDirection::Forward
+                } else {
+                    SearchDirection::Backward
+                };
+                self.pre_search_mode = VimMode::Normal;
+                self.transition_mode(VimMode::Search, ctx);
+                self.open_cmdline_overlay(self.search_direction.prompt(), "Search", ctx);
+                PluginDispatch::Handled
+            }
+            'n' => {
+                if let Some(dir) = self.last_search.as_ref().map(|q| q.direction) {
+                    self.run_search(dir, count, ctx);
+                } else {
+                    ctx.set_status_message(Some("No previous search pattern".to_owned()));
+                }
+                PluginDispatch::Handled
+            }
+            'N' => {
+                if let Some(dir) = self.last_search.as_ref().map(|q| q.direction.opposite()) {
+                    self.run_search(dir, count, ctx);
+                } else {
+                    ctx.set_status_message(Some("No previous search pattern".to_owned()));
+                }
+                PluginDispatch::Handled
+            }
+            _ => PluginDispatch::Pass,
+        }
+    }
+
+    fn handle_visual_char(
+        &mut self,
+        c: char,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        let rope = &snap.rope;
+        let sel = snap.selection;
+
+        if let Some(motion) = single_char_motion(c, self.pending.raw_count()) {
+            let count = self.pending.effective_count();
+            self.clear_pending(ctx);
+            self.apply_motion(motion, count, snap, ctx);
+            return PluginDispatch::Handled;
+        }
+
+        let count = self.pending.effective_count();
+        let reg = self.pending.register;
+        self.clear_pending(ctx);
+
+        match c {
+            'v' => {
+                if self.mode == VimMode::Visual {
+                    let target = clamp_normal_cursor(rope, sel.head);
+                    self.transition_mode(VimMode::Normal, ctx);
+                    self.queue_cursor_tx(
+                        snap.buf_id,
+                        snap.view_id,
+                        Selection::cursor(target),
+                        None,
+                        ctx,
+                    );
+                } else {
+                    self.transition_mode(VimMode::Visual, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            'V' => {
+                if self.mode == VimMode::VisualLine {
+                    let target = clamp_normal_cursor(rope, sel.head);
+                    self.transition_mode(VimMode::Normal, ctx);
+                    self.queue_cursor_tx(
+                        snap.buf_id,
+                        snap.view_id,
+                        Selection::cursor(target),
+                        None,
+                        ctx,
+                    );
+                } else {
+                    self.transition_mode(VimMode::VisualLine, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            'd' | 'x' => {
+                self.apply_visual_operator(Operator::Delete, reg, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'c' => {
+                self.apply_visual_operator(Operator::Change, reg, snap, ctx);
+                PluginDispatch::Handled
+            }
+            'y' => {
+                self.apply_visual_operator(Operator::Yank, reg, snap, ctx);
+                PluginDispatch::Handled
+            }
+            '/' | '?' => {
+                self.cmdline_input.clear();
+                self.search_direction = if c == '/' {
+                    SearchDirection::Forward
+                } else {
+                    SearchDirection::Backward
+                };
+                self.pre_search_mode = self.mode;
+                self.transition_mode(VimMode::Search, ctx);
+                self.open_cmdline_overlay(self.search_direction.prompt(), "Search", ctx);
+                PluginDispatch::Handled
+            }
+            'n' => {
+                if let Some(dir) = self.last_search.as_ref().map(|q| q.direction) {
+                    self.run_search(dir, count, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            'N' => {
+                if let Some(dir) = self.last_search.as_ref().map(|q| q.direction.opposite()) {
+                    self.run_search(dir, count, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            _ => PluginDispatch::Handled,
+        }
+    }
+
+    fn apply_motion(
+        &self,
+        motion: Motion,
+        count: usize,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let sel = snap.selection;
+        let outcome = resolve_motion(
+            &snap.rope,
+            sel.head,
+            sel.goal_column,
+            snap.viewport,
+            motion,
+            count,
+            false,
+        );
+
+        let next_sel = match self.mode {
+            VimMode::Visual | VimMode::VisualLine => Selection {
+                anchor: sel.anchor,
+                head: outcome.cursor,
+                goal_column: outcome.goal_column,
+            },
+            _ => Selection {
+                anchor: outcome.cursor,
+                head: outcome.cursor,
+                goal_column: outcome.goal_column,
+            },
+        };
+        self.queue_cursor_tx(snap.buf_id, snap.view_id, next_sel, outcome.viewport, ctx);
+    }
+
+    fn apply_motion_operator(
+        &mut self,
+        op: Operator,
+        motion: Motion,
+        count: usize,
+        reg: Option<char>,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let rope = &snap.rope;
+        let head = clamp_normal_cursor(rope, snap.selection.head);
+        let outcome = resolve_motion(
+            rope,
+            head,
+            snap.selection.goal_column,
+            snap.viewport,
+            motion,
+            count,
+            op == Operator::Change,
+        );
+        let Some((start, end, linewise)) = outcome.op_range else {
+            return;
+        };
+
+        if linewise {
+            let start_line = rope.byte_to_line(head);
+            let end_line = rope.byte_to_line(outcome.cursor);
+            let lo = start_line.min(end_line);
+            let hi = start_line.max(end_line);
+            self.apply_line_range_operator(op, lo, hi, reg, snap, ctx);
+        } else {
+            self.apply_char_range_operator(op, start, end, reg, snap, ctx);
+        }
+    }
+
+    fn apply_text_object_operator(
+        &mut self,
+        op: Operator,
+        obj: TextObject,
+        count: usize,
+        reg: Option<char>,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let Some((start, end)) = resolve_text_object(&snap.rope, snap.selection.head, obj, count)
+        else {
+            return;
+        };
+        self.apply_char_range_operator(op, start, end, reg, snap, ctx);
+    }
+
+    fn apply_linewise_operator(
+        &mut self,
+        op: Operator,
+        count: usize,
+        reg: Option<char>,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let rope = &snap.rope;
+        let head = clamp_normal_cursor(rope, snap.selection.head);
+        let start_line = rope.byte_to_line(head);
+        let end_line = start_line
+            .saturating_add(count.saturating_sub(1))
+            .min(rope.len_lines().saturating_sub(1));
+        self.apply_line_range_operator(op, start_line, end_line, reg, snap, ctx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_line_range_operator(
+        &mut self,
+        op: Operator,
+        start_line: usize,
+        end_line: usize,
+        reg: Option<char>,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let rope = &snap.rope;
+        let (del_start, del_end, yanked) = linewise_span(rope, start_line, end_line);
+
+        match op {
+            Operator::Yank => {
+                self.registers.set_yank(reg, yanked, RegisterKind::Linewise);
+                let (first_start, _, _) = line_bounds(rope, start_line);
+                let cursor = clamp_normal_cursor(rope, first_start);
+                self.transition_mode(VimMode::Normal, ctx);
+                self.queue_cursor_tx(snap.buf_id, snap.view_id, Selection::cursor(cursor), None, ctx);
+            }
+            Operator::Delete => {
+                self.registers.set_delete(reg, yanked, RegisterKind::Linewise);
+                let remaining_lines = rope
+                    .len_lines()
+                    .saturating_sub(end_line.saturating_sub(start_line).saturating_add(1))
+                    .max(1);
+                let target_line = start_line.min(remaining_lines.saturating_sub(1));
+                let cursor_hint = if del_start == 0 && del_end == rope.len_bytes() {
+                    0
+                } else {
+                    let (line_start, _, _) = line_bounds(rope, start_line);
+                    if del_start < line_start {
+                        let (prev_start, _, _) = line_bounds(rope, target_line);
+                        prev_start
+                    } else {
+                        del_start
+                    }
+                };
+                self.transition_mode(VimMode::Normal, ctx);
+                self.queue_edit_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    del_start,
+                    del_end,
+                    String::new(),
+                    Selection::cursor(cursor_hint),
+                    None,
+                    ctx,
+                );
+            }
+            Operator::Change => {
+                let (first_start, _, _) = line_bounds(rope, start_line);
+                let (_, last_content_end, _) = line_bounds(rope, end_line);
+                let mut change_yank = rope
+                    .get_byte_slice(first_start..last_content_end)
+                    .map_or_else(String::new, |s| s.to_string());
+                if !change_yank.ends_with('\n') {
+                    change_yank.push('\n');
+                }
+                self.registers
+                    .set_delete(reg, change_yank, RegisterKind::Linewise);
+                self.transition_mode(VimMode::Insert, ctx);
+                self.queue_edit_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    first_start,
+                    last_content_end,
+                    String::new(),
+                    Selection::cursor(first_start),
+                    None,
+                    ctx,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_char_range_operator(
+        &mut self,
+        op: Operator,
+        start: usize,
+        end: usize,
+        reg: Option<char>,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let rope = &snap.rope;
+        let s = clamp_byte_to_char_boundary(rope, start);
+        let e = clamp_byte_to_char_boundary(rope, end).max(s);
+        let text = rope
+            .get_byte_slice(s..e)
+            .map_or_else(String::new, |slice| slice.to_string());
+
+        match op {
+            Operator::Yank => {
+                self.registers.set_yank(reg, text, RegisterKind::Charwise);
+                let cursor = clamp_normal_cursor(rope, s);
+                self.transition_mode(VimMode::Normal, ctx);
+                self.queue_cursor_tx(snap.buf_id, snap.view_id, Selection::cursor(cursor), None, ctx);
+            }
+            Operator::Delete => {
+                self.registers.set_delete(reg, text, RegisterKind::Charwise);
+                let cursor_after = clamp_post_delete_normal(rope, s, e);
+                self.transition_mode(VimMode::Normal, ctx);
+                self.queue_edit_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    s,
+                    e,
+                    String::new(),
+                    Selection::cursor(cursor_after),
+                    None,
+                    ctx,
+                );
+            }
+            Operator::Change => {
+                self.registers.set_delete(reg, text, RegisterKind::Charwise);
+                self.transition_mode(VimMode::Insert, ctx);
+                self.queue_edit_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    s,
+                    e,
+                    String::new(),
+                    Selection::cursor(s),
+                    None,
+                    ctx,
+                );
+            }
+        }
+    }
+
+    fn apply_visual_operator(
+        &mut self,
+        op: Operator,
+        reg: Option<char>,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let rope = &snap.rope;
+        let sel = snap.selection;
+
+        if self.mode == VimMode::VisualLine {
+            let l1 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, sel.anchor));
+            let l2 = rope.byte_to_line(clamp_byte_to_char_boundary(rope, sel.head));
+            self.apply_line_range_operator(op, l1.min(l2), l1.max(l2), reg, snap, ctx);
+            return;
+        }
+
+        let a = clamp_normal_cursor(rope, sel.anchor);
+        let b = clamp_normal_cursor(rope, sel.head);
+        let lo = a.min(b);
+        let hi = a.max(b);
+        let hi_line = rope.byte_to_line(hi);
+        let (_, hi_content_end, hi_full_end) = line_bounds(rope, hi_line);
+        let end = if hi < hi_content_end {
+            hi.saturating_add(char_len_at_byte(rope, hi))
+        } else if hi < hi_full_end {
+            hi_full_end
+        } else {
+            hi
+        };
+        self.apply_char_range_operator(op, lo, end, reg, snap, ctx);
+    }
+
+    fn delete_chars_under_cursor(
+        &mut self,
+        count: usize,
+        reg: Option<char>,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let rope = &snap.rope;
+        let head = clamp_normal_cursor(rope, snap.selection.head);
+        let line = rope.byte_to_line(head);
+        let (_, content_end, _) = line_bounds(rope, line);
+        if head >= content_end {
+            return;
+        }
+
+        let mut end = head;
+        for _ in 0..count {
+            if end >= content_end {
+                break;
+            }
+            end = next_char_byte(rope, end);
+        }
+        if end > head {
+            self.apply_char_range_operator(Operator::Delete, head, end, reg, snap, ctx);
+        }
+    }
+
+    fn put_register(
+        &self,
+        after: bool,
+        count: usize,
+        reg: Option<char>,
+        snap: &ActiveSnapshot,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let Some(entry) = self.registers.get(reg) else {
+            ctx.set_status_message(Some("Nothing in register".to_owned()));
+            return;
+        };
+        if entry.text.is_empty() {
+            return;
+        }
+
+        let rope = &snap.rope;
+        let head = clamp_normal_cursor(rope, snap.selection.head);
+        let cur_line = rope.byte_to_line(head);
+        let (line_start, content_end, _) = line_bounds(rope, cur_line);
+        let count = count.max(1);
+
+        match entry.kind {
+            RegisterKind::Charwise => {
+                let mut payload = String::with_capacity(entry.text.len().saturating_mul(count));
+                for _ in 0..count {
+                    payload.push_str(&entry.text);
+                }
+                let insert_at = if after && content_end > line_start {
+                    next_char_byte(rope, head)
+                } else {
+                    head
+                };
+                let last_len = payload.chars().next_back().map_or(0, char::len_utf8);
+                let cursor_after = insert_at
+                    .saturating_add(payload.len())
+                    .saturating_sub(last_len);
+                self.queue_edit_tx(
+                    snap.buf_id,
+                    snap.view_id,
+                    insert_at,
+                    insert_at,
+                    payload,
+                    Selection::cursor(cursor_after),
+                    None,
+                    ctx,
+                );
+            }
+            RegisterKind::Linewise => {
+                let line_body = entry
+                    .text
+                    .strip_suffix('\n')
+                    .unwrap_or(&entry.text)
+                    .strip_suffix('\r')
+                    .unwrap_or(entry.text.strip_suffix('\n').unwrap_or(&entry.text));
+                let mut block = String::with_capacity(
+                    line_body.len().saturating_mul(count).saturating_add(count),
+                );
+                for i in 0..count {
+                    if i > 0 {
+                        block.push('\n');
+                    }
+                    block.push_str(line_body);
+                }
+                let first_line = block.split('\n').next().unwrap_or("");
+                let first_non_ws = first_line
+                    .char_indices()
+                    .find(|(_, c)| !c.is_whitespace())
+                    .map_or(0, |(idx, _)| idx);
+
+                if rope.len_bytes() == 0 {
+                    self.queue_edit_tx(
+                        snap.buf_id,
+                        snap.view_id,
+                        0,
+                        0,
+                        block,
+                        Selection::cursor(first_non_ws),
+                        None,
+                        ctx,
+                    );
+                } else if after {
+                    let insert_at = content_end;
+                    let inserted = format!("\n{block}");
+                    let cursor_after = insert_at.saturating_add(1).saturating_add(first_non_ws);
+                    self.queue_edit_tx(
+                        snap.buf_id,
+                        snap.view_id,
+                        insert_at,
+                        insert_at,
+                        inserted,
+                        Selection::cursor(cursor_after),
+                        None,
+                        ctx,
+                    );
+                } else {
+                    let insert_at = line_start;
+                    let inserted = format!("{block}\n");
+                    let cursor_after = insert_at.saturating_add(first_non_ws);
+                    self.queue_edit_tx(
+                        snap.buf_id,
+                        snap.view_id,
+                        insert_at,
+                        insert_at,
+                        inserted,
+                        Selection::cursor(cursor_after),
+                        None,
+                        ctx,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_edit_tx(
+        &self,
+        buf_id: BufferId,
+        view_id: ViewId,
+        start_byte: usize,
+        old_end_byte: usize,
+        inserted_text: String,
+        selection: Selection,
+        viewport: Option<Viewport>,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let mut builder = Transaction::builder(buf_id)
+            .target_view(view_id)
+            .origin(self.origin())
+            .replace(start_byte, old_end_byte, inserted_text)
+            .set_selections(SelectionSet::single(selection));
+        if let Some(vp) = viewport {
+            builder = builder.viewport(vp);
+        }
+        ctx.queue_transaction(builder.build());
+    }
+
+    fn queue_cursor_tx(
+        &self,
+        buf_id: BufferId,
+        view_id: ViewId,
+        selection: Selection,
+        viewport: Option<Viewport>,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        let mut builder = Transaction::builder(buf_id)
+            .target_view(view_id)
+            .origin(self.origin())
+            .record_undo(false)
+            .set_selections(SelectionSet::single(selection));
+        if let Some(vp) = viewport {
+            builder = builder.viewport(vp);
+        }
+        ctx.queue_transaction(builder.build());
+    }
+
+    fn handle_vim_command(
+        &mut self,
+        name: &str,
+        args: &[String],
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        match name {
+            "vim.escape" | "escape" => {
+                self.clear_pending(ctx);
+                if self.owns_cmdline(ctx) {
+                    ctx.clear_overlay();
+                    self.cmdline_input.clear();
+                }
+                if let Some(snap) = ActiveSnapshot::capture(ctx) {
+                    let target = clamp_normal_cursor(&snap.rope, snap.selection.head);
+                    self.transition_mode(VimMode::Normal, ctx);
+                    self.queue_cursor_tx(
+                        snap.buf_id,
+                        snap.view_id,
+                        Selection::cursor(target),
+                        None,
+                        ctx,
+                    );
+                } else {
+                    self.transition_mode(VimMode::Normal, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            "vim.ex" => {
+                if let Some(cmd_str) = args.first() {
+                    self.execute_ex_command(&ExCommand::parse(cmd_str), ctx);
+                    return PluginDispatch::Handled;
+                }
+                PluginDispatch::Pass
+            }
+            "vim.write" | "w" => {
+                self.execute_ex_command(&ExCommand::Write, ctx);
+                PluginDispatch::Handled
+            }
+            "vim.quit" | "q" => {
+                self.execute_ex_command(&ExCommand::Quit { force: false }, ctx);
+                PluginDispatch::Handled
+            }
+            "vim.write_quit" | "wq" => {
+                self.execute_ex_command(&ExCommand::WriteQuit, ctx);
+                PluginDispatch::Handled
+            }
+            "vim.edit" | "e" => {
+                let Some(path) = args.first() else {
+                    return PluginDispatch::Pass;
+                };
+                self.execute_ex_command(&ExCommand::Edit { path: path.clone() }, ctx);
+                PluginDispatch::Handled
+            }
+            "vim.split" | "sp" => {
+                self.execute_ex_command(
+                    &ExCommand::Split {
+                        direction: SplitDirection::Horizontal,
+                        path: args.first().cloned(),
+                    },
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            "vim.vsplit" | "vsp" => {
+                self.execute_ex_command(
+                    &ExCommand::Split {
+                        direction: SplitDirection::Vertical,
+                        path: args.first().cloned(),
+                    },
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            "vim.bnext" | "bn" => {
+                self.execute_ex_command(&ExCommand::BufferNext { count: 1 }, ctx);
+                PluginDispatch::Handled
+            }
+            "vim.bprev" | "bp" => {
+                self.execute_ex_command(&ExCommand::BufferPrev { count: 1 }, ctx);
+                PluginDispatch::Handled
+            }
+            "vim.undo" => {
+                ctx.queue_view_action(ViewAction::Undo(None));
+                PluginDispatch::Handled
+            }
+            "vim.redo" => {
+                ctx.queue_view_action(ViewAction::Redo(None));
+                PluginDispatch::Handled
+            }
+            "vim.search_next" => {
+                if let Some(dir) = self.last_search.as_ref().map(|q| q.direction) {
+                    self.run_search(dir, 1, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            "vim.search_prev" => {
+                if let Some(dir) = self.last_search.as_ref().map(|q| q.direction.opposite()) {
+                    self.run_search(dir, 1, ctx);
+                }
+                PluginDispatch::Handled
+            }
+            _ => PluginDispatch::Pass,
+        }
+    }
+}
+
+impl Plugin for ModeVimPlugin {
+    fn id(&self) -> &'static str {
+        "mode_vim"
+    }
+
+    fn default_enabled(&self) -> bool {
+        true
+    }
+
+    fn on_enable(&mut self, ctx: &mut PluginContext<'_>) {
+        self.clear_pending(ctx);
+        self.cmdline_input.clear();
+        self.transition_mode(VimMode::Normal, ctx);
+    }
+
+    fn on_disable(&mut self, ctx: &mut PluginContext<'_>) {
+        self.clear_pending(ctx);
+        if self.owns_cmdline(ctx) {
+            ctx.clear_overlay();
+        }
+        self.cmdline_input.clear();
+        self.transition_mode(VimMode::Normal, ctx);
+    }
+
+    fn on_config_change(
+        &mut self,
+        settings: Option<&serde_json::Value>,
+        _ctx: &mut PluginContext<'_>,
+    ) {
+        self.workspace_root = settings
+            .and_then(|s| s.get("workspace_root"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|raw| Uri::parse(raw).or_else(|_| Uri::file(raw)).ok());
+    }
+
+    fn handle_intent(
+        &mut self,
+        intent: &EditIntent,
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        match ctx.focus_target() {
+            FocusTarget::Overlay(_) => PluginDispatch::Pass,
+            FocusTarget::CommandLine => {
+                if self.owns_cmdline(ctx) {
+                    self.handle_cmdline_intent(intent, ctx)
+                } else {
+                    PluginDispatch::Pass
+                }
+            }
+            FocusTarget::BufferView(_) => match self.mode {
+                VimMode::Insert => self.handle_insert_intent(intent, ctx),
+                VimMode::Normal | VimMode::Visual | VimMode::VisualLine => match intent {
+                    EditIntent::KeyChord(chord) => self.handle_modal_chord(chord, ctx),
+                    EditIntent::Text(
+                        ti @ (TextIntent::Undo
+                        | TextIntent::Redo
+                        | TextIntent::SetSelections { .. }),
+                    ) => ActiveSnapshot::capture(ctx)
+                        .map_or(PluginDispatch::Pass, |snap| {
+                            self.handle_text_intent(&snap, ti, ctx)
+                        }),
+                    _ => PluginDispatch::Pass,
+                },
+                VimMode::Command | VimMode::Search => PluginDispatch::Pass,
+            },
+            FocusTarget::None => PluginDispatch::Pass,
+        }
+    }
+
+    fn handle_command(
+        &mut self,
+        name: &str,
+        args: &[String],
+        ctx: &mut PluginContext<'_>,
+    ) -> PluginDispatch {
+        self.handle_vim_command(name, args, ctx)
+    }
+
+    fn on_transaction(&mut self, receipt: &TransactionReceipt, ctx: &mut PluginContext<'_>) {
+        if self.mode != VimMode::Normal || !receipt.text_changed {
+            return;
+        }
+        let Some(snap) = ActiveSnapshot::capture(ctx) else {
+            return;
+        };
+        let clamped = clamp_normal_cursor(&snap.rope, snap.selection.head);
+        if clamped != snap.selection.head {
+            self.queue_cursor_tx(
+                snap.buf_id,
+                snap.view_id,
+                Selection::cursor(clamped),
+                None,
+                ctx,
+            );
+        }
+    }
+
+    fn on_system_response(
+        &mut self,
+        id: Option<&RequestId>,
+        response: &SystemResponse,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        match response {
+            SystemResponse::Read {
+                uri,
+                content,
+                base_revision,
+                ..
+            } => {
+                let matched_idx = self.pending_reads.iter().position(|r| {
+                    id.is_some_and(|rid| &r.request_id == rid) || &r.uri == uri
+                });
+                let Some(idx) = matched_idx else {
+                    return;
+                };
+                self.pending_reads.remove(idx);
+                let language_id = infer_language_id(uri.path());
+                ctx.queue_view_action(ViewAction::Open {
+                    uri: uri.clone(),
+                    text: content.clone(),
+                    base_revision: Some(base_revision.clone()),
+                    language_id,
+                });
+                ctx.set_status_message(Some(format!("Opened {}", uri.path())));
+            }
+            SystemResponse::WriteCasOk {
+                uri,
+                base_revision,
+                ..
+            } => {
+                let Some(idx) = self
+                    .pending_writes
+                    .iter()
+                    .position(|w| id.is_some_and(|rid| &w.request_id == rid))
+                else {
+                    return;
+                };
+                let pending = self.pending_writes.remove(idx);
+                let target_buf = ctx
+                    .workspace()
+                    .buffer_id_for_uri(uri)
+                    .unwrap_or(pending.buffer_id);
+                if ctx.workspace().buffer(target_buf).is_some() {
+                    let tx = Transaction::builder(target_buf)
+                        .origin(self.origin())
+                        .record_undo(false)
+                        .mark_dirty(false)
+                        .base_revision(Some(base_revision.clone()))
+                        .build();
+                    ctx.queue_transaction(tx);
+                }
+                if pending.close_on_ok {
+                    let view_count = workspace_view_count(ctx.workspace());
+                    if view_count > 1
+                        && let Some(vid) = pending.view_id.or_else(|| ctx.active_view().map(|v| v.id))
+                    {
+                        ctx.queue_view_action(ViewAction::Close(vid));
+                        ctx.set_status_message(Some(format!("Written {}", uri.path())));
+                    } else {
+                        ctx.set_status_message(Some(format!("Written {} (last view)", uri.path())));
+                    }
+                } else {
+                    ctx.set_status_message(Some(format!("Written {}", uri.path())));
+                }
+            }
+            SystemResponse::WriteCasConflict(conflict) => {
+                let Some(idx) = self
+                    .pending_writes
+                    .iter()
+                    .position(|w| id.is_some_and(|rid| &w.request_id == rid))
+                else {
+                    return;
+                };
+                self.pending_writes.remove(idx);
+                ctx.set_status_message(Some(format!(
+                    "Write conflict on {}: {}",
+                    conflict.uri.path(),
+                    conflict.message
+                )));
+            }
+            SystemResponse::Error(err) => {
+                let mut matched = false;
+                if let Some(rid) = id {
+                    if let Some(idx) = self
+                        .pending_reads
+                        .iter()
+                        .position(|r| &r.request_id == rid)
+                    {
+                        self.pending_reads.remove(idx);
+                        matched = true;
+                    }
+                    if let Some(idx) = self
+                        .pending_writes
+                        .iter()
+                        .position(|w| &w.request_id == rid)
+                    {
+                        self.pending_writes.remove(idx);
+                        matched = true;
+                    }
+                }
+                if matched {
+                    ctx.set_status_message(Some(format!("System error: {}", err.message)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_focus_change(
+        &mut self,
+        previous: &FocusTarget,
+        current: &FocusTarget,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        if *current == FocusTarget::CommandLine
+            && matches!(self.mode, VimMode::Command | VimMode::Search)
+        {
+            return;
+        }
+        self.clear_pending(ctx);
+        if matches!(self.mode, VimMode::Command | VimMode::Search) {
+            self.cmdline_input.clear();
+            self.transition_mode(VimMode::Normal, ctx);
+        } else if matches!(previous, FocusTarget::BufferView(_))
+            && matches!(current, FocusTarget::BufferView(_))
+            && previous != current
+            && self.mode != VimMode::Normal
+        {
+            self.transition_mode(VimMode::Normal, ctx);
+        }
+    }
+
+    fn on_timeout(&mut self, event: &TimeoutEvent, ctx: &mut PluginContext<'_>) {
+        if event.expired_operator.is_some() || self.pending.is_active() {
+            self.clear_pending(ctx);
+        }
+    }
+}
+
+fn workspace_view_count(workspace: &Workspace) -> usize {
+    let Some(root) = workspace.root_split() else {
+        return usize::from(workspace.active_view().is_some());
+    };
+    let mut leaves = Vec::new();
+    root.collect_leaves(&mut leaves);
+    leaves.len()
+}
+
+fn is_escape_chord(chord: &KeyChord) -> bool {
+    chord.key == KeyCode::Escape
+        || (chord.modifiers.ctrl
+            && !chord.modifiers.alt
+            && !chord.modifiers.meta
+            && chord.key == KeyCode::Char('['))
+}
+
+const fn char_to_operator(c: char) -> Option<Operator> {
+    match c {
+        'd' => Some(Operator::Delete),
+        'c' => Some(Operator::Change),
+        'y' => Some(Operator::Yank),
+        _ => None,
+    }
+}
+
+const fn single_char_motion(c: char, count: Option<usize>) -> Option<Motion> {
+    match c {
+        'h' => Some(Motion::Left),
+        'j' => Some(Motion::Down),
+        'k' => Some(Motion::Up),
+        'l' => Some(Motion::Right),
+        'w' => Some(Motion::WordForward),
+        'b' => Some(Motion::WordBackward),
+        'e' => Some(Motion::WordEnd),
+        '0' => Some(Motion::LineStart),
+        '^' => Some(Motion::LineFirstNonBlank),
+        '$' => Some(Motion::LineEnd),
+        'G' => Some(Motion::FileEnd { line: count }),
+        _ => None,
+    }
+}
+
+fn clamp_post_delete_normal(rope: &Rope, del_start: usize, del_end: usize) -> usize {
+    let start = clamp_byte_to_char_boundary(rope, del_start);
+    let end = clamp_byte_to_char_boundary(rope, del_end).max(start);
+    let start_line = rope.byte_to_line(start);
+    let (line_start, _, _) = line_bounds(rope, start_line);
+    let end_line = rope.byte_to_line(end);
+    let (_, end_content_end, _) = line_bounds(rope, end_line);
+
+    let prefix_len = start.saturating_sub(line_start);
+    let suffix_len = end_content_end.saturating_sub(end);
+
+    if prefix_len == 0 && suffix_len == 0 {
+        line_start
+    } else if suffix_len > 0 {
+        start
+    } else {
+        prev_char_byte(rope, start)
+    }
+}

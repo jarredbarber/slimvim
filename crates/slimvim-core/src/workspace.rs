@@ -183,6 +183,11 @@ impl Workspace {
     }
 
     #[must_use]
+    pub fn buffer_ids(&self) -> Vec<BufferId> {
+        self.buffers.keys().copied().collect()
+    }
+
+    #[must_use]
     pub fn buffer_id_for_uri(&self, uri: &Uri) -> Option<BufferId> {
         self.uri_index.get(uri).copied()
     }
@@ -245,12 +250,7 @@ impl Workspace {
                 return Ok((buffer_id, active_id));
             }
             if let Some(buf) = self.buffers.get(&buffer_id) {
-                active.buffer_id = buffer_id;
-                active.viewport.scroll_line = 0;
-                active.viewport.scroll_col = 0;
-                active.set_selections(SelectionSet::default(), buf);
-                active.clear_folds();
-                active.clear_virtual_lines();
+                assign_view_buffer(active, buf);
                 return Ok((buffer_id, active_id));
             }
         }
@@ -297,6 +297,48 @@ impl Workspace {
         }
         self.active_view = Some(view_id);
         Ok(())
+    }
+
+    /// Cycle the buffer displayed in `view_id` by `delta` (`+1` next, `-1` previous).
+    pub fn cycle_buffer(&mut self, view_id: ViewId, delta: isize) -> Result<BufferId, CoreError> {
+        let current_buf_id = self
+            .views
+            .get(&view_id)
+            .ok_or(CoreError::ViewNotFound(view_id))?
+            .buffer_id;
+
+        if delta == 0 {
+            return Ok(current_buf_id);
+        }
+
+        let ids = self.buffer_ids();
+        let len = ids.len();
+        if len == 0 {
+            return Err(CoreError::BufferNotFound(current_buf_id));
+        }
+
+        let pos = ids
+            .iter()
+            .position(|&id| id == current_buf_id)
+            .unwrap_or(0);
+        let step = delta.unsigned_abs() % len;
+        let next_idx = if delta >= 0 {
+            (pos + step) % len
+        } else {
+            (pos + len - step) % len
+        };
+        let next_id = ids
+            .get(next_idx)
+            .copied()
+            .ok_or(CoreError::BufferNotFound(current_buf_id))?;
+
+        if next_id != current_buf_id
+            && let Some(buf) = self.buffers.get(&next_id)
+            && let Some(view) = self.views.get_mut(&view_id)
+        {
+            assign_view_buffer(view, buf);
+        }
+        Ok(next_id)
     }
 
     pub fn close_view(&mut self, view_id: ViewId) -> Result<(), CoreError> {
@@ -532,4 +574,13 @@ impl Workspace {
         self.views.insert(id, ViewState::new(id, buffer_id));
         id
     }
+}
+
+fn assign_view_buffer(view: &mut ViewState, buffer: &Buffer) {
+    view.buffer_id = buffer.id();
+    view.set_selections(SelectionSet::default(), buffer);
+    view.clear_folds();
+    view.clear_virtual_lines();
+    view.viewport.scroll_line = 0;
+    view.viewport.scroll_col = 0;
 }

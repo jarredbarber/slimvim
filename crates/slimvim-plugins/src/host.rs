@@ -850,6 +850,12 @@ impl HostBootstrap {
                         self.notify_transaction(&receipt, now_ms, report, next_depth)?;
                     }
                 }
+                ViewAction::CycleBuffer { target_view, delta } => {
+                    let target = target_view
+                        .or_else(|| self.state.workspace.active_view_id())
+                        .ok_or(HostError::NoActiveView)?;
+                    self.state.workspace.cycle_buffer(target, delta)?;
+                }
             }
         }
         if had_view_actions {
