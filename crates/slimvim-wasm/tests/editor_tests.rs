@@ -1412,3 +1412,162 @@ fn editor_engine_infers_language_id_on_open_and_reload() {
         .unwrap();
     assert_eq!(makefile_buf.syntax().map(|s| s.language().id()), None);
 }
+
+#[test]
+fn editor_engine_readonly_rejects_mutating_vim_ex_and_cmdline_overlay() {
+    let primary = load_primary_font();
+    let mut engine = EditorEngine::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let rev0 = BaseRevision::new(6, "sha0");
+    engine
+        .open_document("file:///tmp/ro_ex.txt", "before\nw", Some(rev0), None)
+        .unwrap();
+    engine.resize(800, 400);
+    let _ = engine.drain_system_requests();
+
+    engine.set_read_only(true);
+    assert!(engine.is_read_only());
+
+    // 1. Mutating vim.ex payloads must be rejected via dispatch_command and EditIntent::Command
+    for payload in ["w", "write", "wq", "x", "exit", ":w", "  :wq  "] {
+        assert!(
+            !engine
+                .dispatch_command("vim.ex", &[payload.to_owned()], 100.0)
+                .unwrap(),
+            "vim.ex({payload:?}) must be rejected via dispatch_command in read-only mode"
+        );
+        let cmd_intent = serde_json::to_string(&EditIntent::Command {
+            name: "vim.ex".to_owned(),
+            args: vec![payload.to_owned()],
+        })
+        .unwrap();
+        assert!(
+            !engine.apply_edit_intent_json(&cmd_intent).unwrap(),
+            "vim.ex({payload:?}) must be rejected via EditIntent::Command in read-only mode"
+        );
+        assert!(
+            engine.drain_system_requests().is_empty(),
+            "vim.ex({payload:?}) must not emit WriteCas in read-only mode"
+        );
+    }
+
+    // Non-mutating vim.ex payloads remain permitted in read-only mode
+    assert!(
+        engine
+            .dispatch_command("vim.ex", &["set wrap".to_owned()], 110.0)
+            .unwrap()
+    );
+    assert!(engine.drain_system_requests().is_empty());
+
+    // 2. Submitting :w and :wq (and :write / :x) via the ':' command-line overlay must be blocked
+    for cmd in ["w", "write", "wq", "x"] {
+        assert!(
+            engine
+                .apply_key_chord_json(&key_intent_json(KeyCode::Char(':')), 120.0)
+                .unwrap()
+        );
+        assert_eq!(
+            engine.active_overlay().map(|o| o.prompt.as_str()),
+            Some(":")
+        );
+        for ch in cmd.chars() {
+            assert!(
+                engine
+                    .apply_key_chord_json(&key_intent_json(KeyCode::Char(ch)), 121.0)
+                    .unwrap()
+            );
+        }
+        assert!(
+            !engine
+                .apply_key_chord_json(&key_intent_json(KeyCode::Enter), 122.0)
+                .unwrap(),
+            ":{cmd} submitted via ':' command-line overlay must be rejected in read-only mode"
+        );
+        assert!(
+            engine.drain_system_requests().is_empty(),
+            ":{cmd} must not emit WriteCas in read-only mode"
+        );
+        // Escape still cancels the overlay cleanly
+        assert!(
+            engine
+                .apply_key_chord_json(&key_intent_json(KeyCode::Escape), 123.0)
+                .unwrap()
+        );
+        assert!(engine.active_overlay().is_none());
+        assert_eq!(engine.active_mode(), "normal");
+    }
+
+    // Non-mutating :q via ':' overlay remains permitted
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char(':')), 130.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('q')), 131.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Enter), 132.0)
+            .unwrap()
+    );
+    assert!(engine.active_overlay().is_none());
+    assert!(engine.drain_system_requests().is_empty());
+
+    // TextIntent::Insert into ':' overlay followed by Enter is also blocked for :wq
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char(':')), 135.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_edit_intent_json(&insert_intent_json("wq"))
+            .unwrap()
+    );
+    assert!(
+        !engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Enter), 136.0)
+            .unwrap()
+    );
+    assert!(engine.drain_system_requests().is_empty());
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Escape), 137.0)
+            .unwrap()
+    );
+
+    // Search overlay '/' with "w" remains permitted
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('/')), 140.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('w')), 141.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Enter), 142.0)
+            .unwrap()
+    );
+    assert!(engine.active_overlay().is_none());
+    assert!(engine.drain_system_requests().is_empty());
+
+    // Leaving read-only mode restores vim.ex("w") WriteCas emission
+    engine.set_read_only(false);
+    assert!(
+        engine
+            .dispatch_command("vim.ex", &["w".to_owned()], 150.0)
+            .unwrap()
+    );
+    let reqs = engine.drain_system_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(matches!(
+        reqs[0].request,
+        slimvim_protocol::SystemRequest::WriteCas { .. }
+    ));
+}
