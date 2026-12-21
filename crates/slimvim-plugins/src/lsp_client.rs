@@ -1797,6 +1797,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("open: {e}"));
 
         let theme = ResolvedTheme::default();
+        let config_file = slimvim_protocol::ConfigFile::default();
         let focus = FocusTarget::None;
         let mut next_id = 1u64;
         let cfg1 = json!({ "servers": { "rust": { "command": "rust-analyzer", "args": [] } } });
@@ -1810,6 +1811,8 @@ mod tests {
                 "normal",
                 "",
                 &theme,
+                &config_file,
+                &[],
                 &focus,
                 None,
                 None,
@@ -1833,6 +1836,8 @@ mod tests {
                 "normal",
                 "",
                 &theme,
+                &config_file,
+                &[],
                 &focus,
                 None,
                 None,

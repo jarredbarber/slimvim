@@ -178,6 +178,16 @@ impl SlimVimEditor {
             .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
+    pub fn apply_local_ui_prefs_json(&mut self, prefs_json: &str) -> Result<(), JsValue> {
+        self.inner
+            .apply_local_ui_prefs_json(prefs_json)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn ui_settings_json(&self) -> String {
+        self.inner.ui_settings_json()
+    }
+
     pub fn set_workspace_root(&mut self, root_uri: &str) -> Result<(), JsValue> {
         self.inner
             .set_workspace_root(root_uri)

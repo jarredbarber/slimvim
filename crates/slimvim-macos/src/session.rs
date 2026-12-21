@@ -8,7 +8,7 @@ use slimvim_core::{
 };
 use slimvim_plugins::{
     ClipboardPlugin, FileBrowserPlugin, HostBootstrap, HostError, ModeVimPlugin, PickerPlugin,
-    PluginDispatch,
+    PluginDispatch, SettingsPlugin, UiSettings,
 };
 use slimvim_protocol::{
     BaseRevision, ConflictInfo, ErrorCode, RequestId, SystemRequest, SystemRequestEnvelope,
@@ -64,6 +64,9 @@ pub struct EditorSession {
     height_px: u32,
     font_size_css: f32,
     line_height: f32,
+    dpr: f32,
+    floating_opacity: f32,
+    backdrop_blur: bool,
     status_override: Option<String>,
     workspace_root: Option<String>,
 }
@@ -132,15 +135,18 @@ impl EditorSession {
         host.register_plugin(Box::new(ModeVimPlugin::new()), 0)?;
         let mut picker = PickerPlugin::new();
         let mut file_browser = FileBrowserPlugin::new();
+        let mut settings = SettingsPlugin::new();
         if let Some(root) = workspace_root
             && let Ok(root_uri) = Uri::file(&root.to_string_lossy())
         {
             picker = picker.with_root_uri(root_uri.clone());
-            file_browser = file_browser.with_root_uri(root_uri);
+            file_browser = file_browser.with_root_uri(root_uri.clone());
+            settings = settings.with_root_uri(root_uri);
         }
         host.register_plugin(Box::new(picker), 0)?;
         host.register_plugin(Box::new(file_browser), 0)?;
         host.register_plugin(Box::new(ClipboardPlugin::new()), 0)?;
+        host.register_plugin(Box::new(settings), 0)?;
 
         let bridge = match (&runtime, &provider) {
             (Some(handle), Some(prov)) => {
@@ -171,6 +177,9 @@ impl EditorSession {
             height_px: 600,
             font_size_css,
             line_height,
+            dpr: slimvim_render::atlas::clamp_dpr(dpr),
+            floating_opacity: slimvim_plugins::settings::DEFAULT_FLOATING_OPACITY,
+            backdrop_blur: slimvim_plugins::settings::DEFAULT_BACKDROP_BLUR,
             status_override: None,
             workspace_root: ws_root_str,
         };
@@ -239,9 +248,25 @@ impl EditorSession {
     ) -> Result<(), SessionError> {
         let _ = self.host.apply_config(config, now_ms)?;
         self.flush_clipboard_outbox()?;
+        self.sync_ui_settings_from_config();
         self.sync_active_viewport_dimensions();
         self.rebuild_frame();
         Ok(())
+    }
+
+    #[must_use]
+    pub fn ui_settings(&self) -> UiSettings {
+        UiSettings::from_config(self.host.config())
+    }
+
+    #[must_use]
+    pub const fn floating_opacity(&self) -> f32 {
+        self.floating_opacity
+    }
+
+    #[must_use]
+    pub const fn backdrop_blur(&self) -> bool {
+        self.backdrop_blur
     }
 
     #[must_use]
@@ -343,9 +368,10 @@ impl EditorSession {
     }
 
     pub fn set_scale_factor(&mut self, dpr: f64) -> bool {
+        self.dpr = slimvim_render::atlas::clamp_dpr(dpr as f32);
         let changed = self
             .atlas
-            .set_metrics(self.font_size_css, self.line_height, dpr as f32);
+            .set_metrics(self.font_size_css, self.line_height, self.dpr);
         if changed {
             self.sync_active_viewport_dimensions();
             if let Some(view_id) = self.host.workspace().active_view_id() {
@@ -460,6 +486,7 @@ impl EditorSession {
         }
 
         if changed {
+            self.sync_ui_settings_from_config();
             self.sync_active_viewport_dimensions();
             if scroll_to_cursor
                 && let Some(view_id) = self.host.workspace().active_view_id()
@@ -551,6 +578,7 @@ impl EditorSession {
         }
 
         if needs_rebuild {
+            self.sync_ui_settings_from_config();
             self.sync_active_viewport_dimensions();
             self.rebuild_frame();
         }
@@ -749,6 +777,17 @@ impl EditorSession {
             self.forward_host_system_requests();
         }
         Ok(())
+    }
+
+    fn sync_ui_settings_from_config(&mut self) {
+        let ui = UiSettings::from_config(self.host.config());
+        self.font_size_css = ui.font_size;
+        self.line_height = ui.line_height;
+        self.floating_opacity = ui.floating_opacity;
+        self.backdrop_blur = ui.backdrop_blur;
+        let _ = self
+            .atlas
+            .set_metrics(self.font_size_css, self.line_height, self.dpr);
     }
 
     fn sync_active_viewport_dimensions(&mut self) {

@@ -308,6 +308,7 @@ fn render_frame_hides_cursor_when_scrolled_past_cursor_horizontally() {
                 width_cols: 80,
                 height_rows: 24,
                 soft_wrap: false,
+                ..slimvim_core::Viewport::default()
             })
             .record_undo(false)
             .build(),
@@ -344,6 +345,7 @@ fn render_frame_hides_cursor_when_scrolled_past_cursor_horizontally() {
                 width_cols: 80,
                 height_rows: 24,
                 soft_wrap: false,
+                ..slimvim_core::Viewport::default()
             })
             .record_undo(false)
             .build(),
@@ -589,6 +591,7 @@ fn recursive_split_layout_clips_panes_and_renders_independent_cursors_on_one_buf
                 width_cols: 40,
                 height_rows: 15,
                 soft_wrap: false,
+                ..Viewport::default()
             })
             .record_undo(false)
             .build(),
@@ -1354,4 +1357,143 @@ fn format_display_path_and_statusline_use_workspace_relative_paths() {
         "statusline should not show raw file:// workspace prefix: {}",
         frame.status_text()
     );
+}
+
+#[test]
+fn ensure_view_cursor_visible_honors_scrolloff() {
+    let mut ws = Workspace::new();
+    let uri = Uri::parse("file:///tmp/scrolloff.txt").unwrap();
+    let content = (0..30)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (buf_id, view_id) = ws.open_buffer(uri, &content, None, None).unwrap();
+
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .viewport(Viewport {
+                scroll_line: 0,
+                scroll_col: 0,
+                width_cols: 40,
+                height_rows: 10,
+                soft_wrap: false,
+                scrolloff: 3,
+                relativenumber: false,
+            })
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap();
+
+    // Cursor at line 7 (within bottom scrolloff=3 of 0..10) scrolls down to 1
+    let line7 = ws.buffer(buf_id).unwrap().rope().line_to_byte(7);
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .set_selections(SelectionSet::single(Selection::cursor(line7)))
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap();
+    slimvim_render::frame::ensure_view_cursor_visible(&mut ws, view_id);
+    assert_eq!(ws.view(view_id).unwrap().viewport.scroll_line, 1);
+
+    // Cursor at line 29 (EOF) clamps scroll_line to total_lines - height = 20
+    let line29 = ws.buffer(buf_id).unwrap().rope().line_to_byte(29);
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .set_selections(SelectionSet::single(Selection::cursor(line29)))
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap();
+    slimvim_render::frame::ensure_view_cursor_visible(&mut ws, view_id);
+    assert_eq!(ws.view(view_id).unwrap().viewport.scroll_line, 20);
+
+    // Moving cursor up to line 22 (within top scrolloff=3 of scroll=20) scrolls up to 19
+    let line22 = ws.buffer(buf_id).unwrap().rope().line_to_byte(22);
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .set_selections(SelectionSet::single(Selection::cursor(line22)))
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap();
+    slimvim_render::frame::ensure_view_cursor_visible(&mut ws, view_id);
+    assert_eq!(ws.view(view_id).unwrap().viewport.scroll_line, 19);
+}
+
+#[test]
+fn push_gutter_cells_renders_relativenumber_with_absolute_cursor_line() {
+    let primary = load_primary_font();
+    let mut atlas = GlyphAtlas::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let theme = ThemeTokens::default();
+    let mut ws = Workspace::new();
+    let uri = Uri::parse("file:///tmp/rnu.txt").unwrap();
+    let (buf_id, view_id) = ws
+        .open_buffer(uri, "l0\nl1\nl2\nl3\nl4\nl5\n", None, None)
+        .unwrap();
+
+    // Cursor on logical line 2 (1-based line 3), relativenumber = true
+    let line2 = ws.buffer(buf_id).unwrap().rope().line_to_byte(2);
+    ws.apply_transaction(
+        Transaction::builder(buf_id)
+            .target_view(view_id)
+            .set_selections(SelectionSet::single(Selection::cursor(line2)))
+            .viewport(Viewport {
+                scroll_line: 0,
+                scroll_col: 0,
+                width_cols: 40,
+                height_rows: 10,
+                soft_wrap: false,
+                scrolloff: 0,
+                relativenumber: true,
+            })
+            .record_undo(false)
+            .build(),
+    )
+    .unwrap();
+
+    let mut frame = RenderFrame::default();
+    frame.rebuild(&ws, &theme, &mut atlas, 800, 600);
+    let ch = atlas.cell_height;
+    let cw = atlas.cell_width;
+    let gutter_end_x = frame.gutter_cols as f32 * cw;
+
+    let uv_for_digit = |digit: char, a: &mut GlyphAtlas| -> (f32, f32) {
+        let gid = a.ascii_glyph_id(digit as u8);
+        let entry = a.get_or_rasterize_glyph(slimvim_render::atlas::GlyphKey {
+            font_id: slimvim_render::atlas::FONT_PRIMARY,
+            glyph_id: gid,
+            bold: false,
+            italic: false,
+        });
+        (entry.u0, entry.v0)
+    };
+
+    let expected_row_digits = ['2', '1', '3', '1', '2', '3'];
+    for (row_idx, expected_digit) in expected_row_digits.iter().enumerate() {
+        let expected_uv = uv_for_digit(*expected_digit, &mut atlas);
+        let row_y_min = row_idx as f32 * ch;
+        let row_y_max = row_y_min + ch;
+        let found = frame
+            .glyph_instances
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .any(|g| {
+                g[0] < gutter_end_x
+                    && g[1] >= row_y_min
+                    && g[1] < row_y_max
+                    && (g[4] - expected_uv.0).abs() < 1e-5
+                    && (g[5] - expected_uv.1).abs() < 1e-5
+            });
+        assert!(
+            found,
+            "expected gutter digit '{expected_digit}' on row {row_idx}"
+        );
+    }
 }

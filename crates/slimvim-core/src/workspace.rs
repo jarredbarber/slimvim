@@ -251,6 +251,11 @@ impl Workspace {
     }
 
     #[must_use]
+    pub fn view_ids(&self) -> Vec<ViewId> {
+        self.views.keys().copied().collect()
+    }
+
+    #[must_use]
     pub fn active_view(&self) -> Option<&ViewState> {
         self.active_view_id().and_then(|id| self.views.get(&id))
     }

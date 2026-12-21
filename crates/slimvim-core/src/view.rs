@@ -232,6 +232,10 @@ pub struct Viewport {
     pub width_cols: usize,
     pub height_rows: usize,
     pub soft_wrap: bool,
+    #[serde(default)]
+    pub scrolloff: usize,
+    #[serde(default)]
+    pub relativenumber: bool,
 }
 
 impl Default for Viewport {
@@ -242,6 +246,8 @@ impl Default for Viewport {
             width_cols: 80,
             height_rows: 24,
             soft_wrap: false,
+            scrolloff: 0,
+            relativenumber: false,
         }
     }
 }

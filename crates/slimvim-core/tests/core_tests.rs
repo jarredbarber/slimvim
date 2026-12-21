@@ -278,6 +278,7 @@ fn workspace_splits_and_view_states_are_independent_and_project_viewport_bounded
             width_cols: 10,
             height_rows: 5,
             soft_wrap: true,
+            ..Viewport::default()
         })
         .record_undo(false)
         .build();
@@ -293,6 +294,7 @@ fn workspace_splits_and_view_states_are_independent_and_project_viewport_bounded
             width_cols: 80,
             height_rows: 4,
             soft_wrap: false,
+            ..Viewport::default()
         })
         .record_undo(false)
         .build();
@@ -863,6 +865,7 @@ fn visual_projection_soft_wrap_boundary_maps_to_next_wrapped_row() {
                 width_cols: 10,
                 height_rows: 5,
                 soft_wrap: true,
+                ..Viewport::default()
             })
             .record_undo(false)
             .build(),
@@ -890,6 +893,7 @@ fn visual_projection_soft_wrap_boundary_maps_to_next_wrapped_row() {
                 width_cols: 10,
                 height_rows: 1,
                 soft_wrap: true,
+                ..Viewport::default()
             })
             .record_undo(false)
             .build(),
@@ -915,6 +919,7 @@ fn visual_projection_soft_wrap_boundary_maps_to_next_wrapped_row() {
                 width_cols: 3,
                 height_rows: 4,
                 soft_wrap: true,
+                ..Viewport::default()
             })
             .record_undo(false)
             .build(),
@@ -949,6 +954,7 @@ fn visual_projection_stale_after_buffer_shrink_never_panics() {
                 width_cols: 10,
                 height_rows: 10,
                 soft_wrap: true,
+                ..Viewport::default()
             })
             .record_undo(false)
             .build(),
@@ -1000,6 +1006,7 @@ fn workspace_open_buffer_resets_scroll_on_buffer_switch() {
                 width_cols: 42,
                 height_rows: 15,
                 soft_wrap: true,
+                ..Viewport::default()
             })
             .record_undo(false)
             .build(),
@@ -1031,6 +1038,7 @@ fn workspace_open_buffer_resets_scroll_on_buffer_switch() {
             width_cols: 42,
             height_rows: 15,
             soft_wrap: true,
+            ..Viewport::default()
         })
     );
 }
@@ -1300,4 +1308,31 @@ fn workspace_session_deserializes_legacy_single_tab_json_without_tabs_field() {
     assert_eq!(restored.active_view_id(), Some(v2));
     assert_eq!(restored.tabs().first().map(|t| t.id), Some(TabId(1)));
     assert_eq!(restored.buffer(buf_id).map(Buffer::text).as_deref(), Some("legacy text"));
+}
+
+#[test]
+fn viewport_defaults_and_deserializes_legacy_json_without_scrolloff_or_relativenumber() {
+    let vp = Viewport::default();
+    assert_eq!(vp.scrolloff, 0);
+    assert!(!vp.relativenumber);
+
+    let legacy_json = r#"{"scroll_line":2,"scroll_col":4,"width_cols":80,"height_rows":24,"soft_wrap":true}"#;
+    let decoded: Viewport =
+        serde_json::from_str(legacy_json).unwrap_or_else(|e| panic!("from_str: {e}"));
+    assert_eq!(decoded.scroll_line, 2);
+    assert_eq!(decoded.scroll_col, 4);
+    assert!(decoded.soft_wrap);
+    assert_eq!(decoded.scrolloff, 0);
+    assert!(!decoded.relativenumber);
+
+    let custom = Viewport {
+        scrolloff: 5,
+        relativenumber: true,
+        ..Viewport::default()
+    };
+    let roundtrip: Viewport = serde_json::from_str(
+        &serde_json::to_string(&custom).unwrap_or_else(|e| panic!("to_string: {e}")),
+    )
+    .unwrap_or_else(|e| panic!("roundtrip: {e}"));
+    assert_eq!(roundtrip, custom);
 }

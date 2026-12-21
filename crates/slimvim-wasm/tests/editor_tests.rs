@@ -1797,3 +1797,83 @@ fn editor_engine_clipboard_outbox_syncs_plus_register_and_clipboard_plugin() {
         Some("hFROM_HOST".to_owned())
     );
 }
+
+#[test]
+fn editor_engine_settings_overlay_pointer_wheel_metrics_and_local_prefs() {
+    let primary = load_primary_font();
+    let mut engine = EditorEngine::new(&primary, None, 14.0, 1.25, 1.0).unwrap_or_else(|e| {
+        panic!("engine: {e}")
+    });
+    engine.resize(900, 600);
+    engine.set_workspace_root("file:///workspace").unwrap_or_else(|e| {
+        panic!("workspace root: {e}")
+    });
+    engine
+        .open_document("file:///workspace/main.rs", "line 1\nline 2\n", None, None)
+        .unwrap_or_else(|e| panic!("open: {e}"));
+
+    // Open settings via `<Space> ,`
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char(' ')), 10.0)
+            .unwrap_or(false)
+    );
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char(',')), 20.0)
+            .unwrap_or(false)
+    );
+    let overlay = engine.active_overlay().unwrap_or_else(|| panic!("overlay"));
+    assert_eq!(overlay.id, "settings.overlay");
+
+    // Wheel scroll moves selection down & up
+    assert!(engine.wheel_scroll(450.0, 240.0, 1, 0));
+    assert_eq!(
+        engine.active_overlay().map(|o| o.selected_index),
+        Some(1)
+    );
+    assert!(engine.wheel_scroll(450.0, 240.0, -1, 0));
+    assert_eq!(
+        engine.active_overlay().map(|o| o.selected_index),
+        Some(0)
+    );
+
+    // Clicking row 0 (Colorscheme) cycles theme and updates default_bg_r/g/b immediately
+    let orig_r = engine.default_bg_r();
+    let ov_clip = engine
+        .layers()
+        .iter()
+        .find(|l| l.kind == LayerKind::Overlay)
+        .map(|l| l.clip_rect)
+        .unwrap_or_else(|| panic!("overlay clip"));
+    let ch = engine.cell_height();
+    assert!(engine.pointer_down(ov_clip.x + ov_clip.w * 0.5, ov_clip.y + 2.5 * ch, 0, false, false, false));
+    assert_ne!(engine.resolved_theme().name, "slimvim-default");
+    assert_ne!(engine.default_bg_r(), orig_r);
+
+    // Clicking row 1 (Font size) increases font_size and updates cell_height immediately
+    let old_ch = engine.cell_height();
+    assert!(engine.pointer_down(ov_clip.x + ov_clip.w * 0.5, ov_clip.y + 3.5 * ch, 0, false, false, false));
+    assert!(engine.cell_height() > old_ch);
+    let ui_json = engine.ui_settings_json();
+    assert!(ui_json.contains("\"font_size\":15"));
+
+    // Clicking outside closes settings overlay
+    assert!(engine.pointer_down(2.0, 2.0, 0, false, false, false));
+    assert!(engine.active_overlay().is_none());
+
+    // apply_local_ui_prefs_json restores theme & viewport options
+    engine
+        .apply_local_ui_prefs_json(
+            r#"{"theme":"nord","font_size":18,"line_height":1.5,"floating_opacity":0.75,"backdrop_blur":false,"soft_wrap":true,"scrolloff":4,"relativenumber":true}"#,
+        )
+        .unwrap_or_else(|e| panic!("apply_local_ui_prefs_json: {e}"));
+    assert_eq!(engine.resolved_theme().name, "nord");
+    let vp = engine.active_viewport().unwrap_or_else(|| panic!("vp"));
+    assert!(vp.soft_wrap);
+    assert_eq!(vp.scrolloff, 4);
+    assert!(vp.relativenumber);
+    let restored_json = engine.ui_settings_json();
+    assert!(restored_json.contains("\"font_size\":18"));
+    assert!(restored_json.contains("\"backdrop_blur\":false"));
+}
