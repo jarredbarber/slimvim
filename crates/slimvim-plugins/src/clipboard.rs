@@ -36,18 +36,7 @@ impl ClipboardPlugin {
             return false;
         };
 
-        let rope = buf.rope();
-        let mut captured = Vec::new();
-        for sel in view.selections().selections() {
-            let start = buf.clamp_byte_to_char_boundary(sel.start());
-            let end = buf.clamp_byte_to_char_boundary(sel.end()).max(start);
-            if start < end {
-                let s_char = rope.byte_to_char(start);
-                let e_char = rope.byte_to_char(end);
-                captured.push(rope.slice(s_char..e_char).to_string());
-            }
-        }
-
+        let captured = view.selections().extract_segments(buf);
         if captured.is_empty() {
             return false;
         }

@@ -907,15 +907,7 @@ impl HostBootstrap {
         let prev_focus = self.state.focus_router.current().clone();
 
         for tx in effects.transactions {
-            let wal_kind = WalTxKind::Apply {
-                origin: tx.origin.clone(),
-                changes: tx.changes.clone(),
-                selection_update: tx.selection_update.clone(),
-                viewport_update: tx.viewport_update,
-                record_undo: tx.record_undo,
-                mark_dirty: tx.mark_dirty,
-                base_revision_update: tx.base_revision_update.clone(),
-            };
+            let wal_kind = wal_kind_for_tx(&tx);
             let target_buffer = tx.target_buffer;
             let receipt = self.state.workspace.apply_transaction(tx)?;
             report.wal_txs.push(CommittedWalTx {
@@ -1288,5 +1280,17 @@ impl HostBootstrap {
 
         self.state.keymap_resolver.set_entries(entries);
         Ok(())
+    }
+}
+
+pub(crate) fn wal_kind_for_tx(tx: &Transaction) -> WalTxKind {
+    WalTxKind::Apply {
+        origin: tx.origin.clone(),
+        changes: tx.changes.clone(),
+        selection_update: tx.selection_update.clone(),
+        viewport_update: tx.viewport_update,
+        record_undo: tx.record_undo,
+        mark_dirty: tx.mark_dirty,
+        base_revision_update: tx.base_revision_update.clone(),
     }
 }

@@ -639,6 +639,19 @@ impl Workspace {
         self.views.insert(id, ViewState::new(id, buffer_id));
         id
     }
+
+    /// Extract non-empty selected text from the active view's buffer, joined by `"\n"`.
+    #[must_use]
+    pub fn active_selected_text(&self) -> Option<String> {
+        let view = self.active_view()?;
+        let buf = self.buffer(view.buffer_id)?;
+        let segments = view.selections().extract_segments(buf);
+        if segments.is_empty() {
+            None
+        } else {
+            Some(segments.join("\n"))
+        }
+    }
 }
 
 fn assign_view_buffer(view: &mut ViewState, buffer: &Buffer) {

@@ -180,12 +180,7 @@ impl ApplicationHandler for NativeApp {
                 }
             }
             WindowEvent::Ime(ime) => {
-                let cursor_byte = self
-                    .session
-                    .workspace()
-                    .active_view()
-                    .map_or(0, |v| v.selections().primary().head);
-                if let Some(intent) = ime_to_intent(&ime, cursor_byte, None) {
+                if let Some(intent) = ime_to_intent(&ime, None) {
                     match self.session.dispatch_intent(intent, now) {
                         Ok(changed) => {
                             if changed {

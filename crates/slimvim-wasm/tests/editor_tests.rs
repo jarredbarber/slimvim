@@ -1115,3 +1115,53 @@ fn editor_engine_host_bootstrap_vim_splits_pointer_wheel_syntax_and_overlays() {
     let _ = engine.tick_idle_syntax(None);
     assert!(cw > 0.0 && ch > 0.0);
 }
+
+#[test]
+fn editor_engine_baseline_page_up_page_down_and_modeless_chords() {
+    let primary = load_primary_font();
+    let mut engine = EditorEngine::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    let many_lines = (0..60)
+        .map(|i| format!("row-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    engine
+        .open_document("mem://page-and-modeless", &many_lines, None, None)
+        .unwrap();
+    engine.resize(800, 220);
+
+    let page_rows = engine.active_viewport().unwrap().height_rows.max(1);
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::PageDown), 10.0)
+            .unwrap()
+    );
+    let expected_byte = many_lines.find(&format!("row-{page_rows:02}")).unwrap();
+    assert_eq!(engine.cursor_byte(), Some(expected_byte));
+
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::PageUp), 20.0)
+            .unwrap()
+    );
+    assert_eq!(engine.cursor_byte(), Some(0));
+
+    // Disable mode_vim and verify shared baseline handles modeless chords
+    let cfg = slimvim_protocol::ConfigFile {
+        disabled_plugins: vec!["mode_vim".to_owned()],
+        ..slimvim_protocol::ConfigFile::default()
+    };
+    engine
+        .set_config_json(&serde_json::to_string(&cfg).unwrap())
+        .unwrap();
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::End), 30.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char('!')), 40.0)
+            .unwrap()
+    );
+    assert!(engine.active_text().starts_with("row-00!\n"));
+}

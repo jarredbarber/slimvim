@@ -390,16 +390,6 @@ impl WgpuRenderer {
         Ok((renderer, config))
     }
 
-    #[must_use]
-    pub const fn device(&self) -> &wgpu::Device {
-        &self.device
-    }
-
-    #[must_use]
-    pub const fn target_format(&self) -> wgpu::TextureFormat {
-        self.target_format
-    }
-
     fn from_device(
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -997,24 +987,29 @@ fn alpha_blend_target(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
     }
 }
 
-fn create_quad_pipeline(
+fn create_instanced_pipeline(
     device: &wgpu::Device,
-    uniform_bgl: &wgpu::BindGroupLayout,
+    prefix: &str,
+    wgsl: &str,
+    bind_group_layouts: &[Option<&wgpu::BindGroupLayout>],
+    instance_stride_floats: usize,
+    instance_attrs: &[wgpu::VertexAttribute],
     format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
-    const INSTANCE_ATTRS: [wgpu::VertexAttribute; 2] =
-        wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4];
+    let shader_label = format!("{prefix}-shader");
+    let layout_label = format!("{prefix}-layout");
+    let pipeline_label = format!("{prefix}-pipeline");
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("slimvim-quad-shader"),
-        source: wgpu::ShaderSource::Wgsl(QUAD_WGSL.into()),
+        label: Some(&shader_label),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("slimvim-quad-layout"),
-        bind_group_layouts: &[Some(uniform_bgl)],
+        label: Some(&layout_label),
+        bind_group_layouts,
         immediate_size: 0,
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("slimvim-quad-pipeline"),
+        label: Some(&pipeline_label),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: &shader,
@@ -1023,9 +1018,9 @@ fn create_quad_pipeline(
             buffers: &[
                 unit_quad_vertex_layout(),
                 wgpu::VertexBufferLayout {
-                    array_stride: (QUAD_STRIDE_FLOATS * std::mem::size_of::<f32>()) as u64,
+                    array_stride: (instance_stride_floats * std::mem::size_of::<f32>()) as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &INSTANCE_ATTRS,
+                    attributes: instance_attrs,
                 },
             ],
         },
@@ -1049,6 +1044,24 @@ fn create_quad_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+fn create_quad_pipeline(
+    device: &wgpu::Device,
+    uniform_bgl: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    const INSTANCE_ATTRS: [wgpu::VertexAttribute; 2] =
+        wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4];
+    create_instanced_pipeline(
+        device,
+        "slimvim-quad",
+        QUAD_WGSL,
+        &[Some(uniform_bgl)],
+        QUAD_STRIDE_FLOATS,
+        &INSTANCE_ATTRS,
+        format,
+    )
 }
 
 fn create_glyph_pipeline(
@@ -1059,51 +1072,15 @@ fn create_glyph_pipeline(
 ) -> wgpu::RenderPipeline {
     const INSTANCE_ATTRS: [wgpu::VertexAttribute; 3] =
         wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4, 3 => Float32x4];
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("slimvim-glyph-shader"),
-        source: wgpu::ShaderSource::Wgsl(GLYPH_WGSL.into()),
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("slimvim-glyph-layout"),
-        bind_group_layouts: &[Some(uniform_bgl), Some(atlas_bgl)],
-        immediate_size: 0,
-    });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("slimvim-glyph-pipeline"),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[
-                unit_quad_vertex_layout(),
-                wgpu::VertexBufferLayout {
-                    array_stride: (GLYPH_STRIDE_FLOATS * std::mem::size_of::<f32>()) as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &INSTANCE_ATTRS,
-                },
-            ],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(alpha_blend_target(format))],
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleStrip,
-            strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
-            unclipped_depth: false,
-            polygon_mode: wgpu::PolygonMode::Fill,
-            conservative: false,
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    })
+    create_instanced_pipeline(
+        device,
+        "slimvim-glyph",
+        GLYPH_WGSL,
+        &[Some(uniform_bgl), Some(atlas_bgl)],
+        GLYPH_STRIDE_FLOATS,
+        &INSTANCE_ATTRS,
+        format,
+    )
 }
 
 fn create_primitive_pipeline(
@@ -1113,49 +1090,13 @@ fn create_primitive_pipeline(
 ) -> wgpu::RenderPipeline {
     const INSTANCE_ATTRS: [wgpu::VertexAttribute; 3] =
         wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4, 3 => Float32x4];
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("slimvim-primitive-shader"),
-        source: wgpu::ShaderSource::Wgsl(PRIMITIVE_WGSL.into()),
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("slimvim-primitive-layout"),
-        bind_group_layouts: &[Some(uniform_bgl)],
-        immediate_size: 0,
-    });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("slimvim-primitive-pipeline"),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[
-                unit_quad_vertex_layout(),
-                wgpu::VertexBufferLayout {
-                    array_stride: (PRIMITIVE_STRIDE_FLOATS * std::mem::size_of::<f32>()) as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &INSTANCE_ATTRS,
-                },
-            ],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(alpha_blend_target(format))],
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleStrip,
-            strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
-            unclipped_depth: false,
-            polygon_mode: wgpu::PolygonMode::Fill,
-            conservative: false,
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    })
+    create_instanced_pipeline(
+        device,
+        "slimvim-primitive",
+        PRIMITIVE_WGSL,
+        &[Some(uniform_bgl)],
+        PRIMITIVE_STRIDE_FLOATS,
+        &INSTANCE_ATTRS,
+        format,
+    )
 }

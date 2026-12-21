@@ -3,8 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use slimvim_core::{
-    Buffer, BufferId, CoreError, DeleteDirection, EditIntent, EditOrigin, KeyCode, Selection,
-    SelectionSet, TextIntent, Transaction, ViewId, Workspace, clamp_byte_to_char_boundary,
+    Buffer, BufferId, CoreError, DeleteDirection, EditIntent, EditOrigin, KeyCode, TextIntent,
+    Transaction, ViewId, Workspace,
 };
 use slimvim_plugins::{
     ClipboardPlugin, HostBootstrap, HostError, ModeVimPlugin, PickerPlugin, PluginDispatch,
@@ -14,7 +14,9 @@ use slimvim_protocol::{
     SystemResponse, Uri,
 };
 use slimvim_render::atlas::GlyphAtlas;
-use slimvim_render::frame::{RenderFrame, cursor_line_and_display_col};
+use slimvim_render::frame::{
+    RenderFrame, ensure_view_cursor_visible, sync_workspace_viewports,
+};
 use slimvim_system::{SystemBridge, SystemError, SystemProvider, WriteCasResult};
 use thiserror::Error;
 
@@ -183,18 +185,8 @@ impl EditorSession {
     }
 
     #[must_use]
-    pub fn clone_render_frame(&self) -> RenderFrame {
-        self.frame.clone()
-    }
-
-    #[must_use]
     pub const fn workspace(&self) -> &Workspace {
         self.host.workspace()
-    }
-
-    #[must_use]
-    pub const fn host(&self) -> &HostBootstrap {
-        &self.host
     }
 
     pub fn apply_config(
@@ -283,13 +275,9 @@ impl EditorSession {
         base_revision: Option<BaseRevision>,
         language_id: Option<&str>,
     ) -> Result<(), SessionError> {
-        self.host.workspace_mut().open_buffer_with_language_id(
-            uri,
-            text,
-            base_revision,
-            language_id,
-        )?;
-        self.host.sync_focus_to_active_view();
+        self.host
+            .open_buffer(uri, text, base_revision, language_id, 0)?;
+        self.forward_host_system_requests();
         self.sync_active_viewport_dimensions();
         self.rebuild_frame();
         Ok(())
@@ -413,19 +401,21 @@ impl EditorSession {
         let mut changed = !report.transactions.is_empty()
             || report.dispatch != PluginDispatch::Pass
             || !report.resolved_commands.is_empty();
+        let mut scroll_to_cursor = !matches!(intent, EditIntent::Text(TextIntent::SetSelections { .. }));
 
-        if report.dispatch == PluginDispatch::Pass {
-            let vim_active = self.host.is_plugin_enabled("mode_vim") == Some(true);
-            let allow_baseline = !vim_active || !matches!(intent, EditIntent::KeyChord(_));
-            if allow_baseline {
-                let fallback_changed = apply_baseline_intent(self.host.workspace_mut(), intent)?;
-                changed = changed || fallback_changed;
-            }
+        if report.dispatch == PluginDispatch::Pass
+            && let Some(outcome) = self.host.apply_baseline_intent(&intent, now_ms)?
+        {
+            self.forward_host_system_requests();
+            changed = true;
+            scroll_to_cursor = outcome.scroll_to_cursor;
         }
 
         if changed {
             self.sync_active_viewport_dimensions();
-            if let Some(view_id) = self.host.workspace().active_view_id() {
+            if scroll_to_cursor
+                && let Some(view_id) = self.host.workspace().active_view_id()
+            {
                 self.ensure_cursor_visible(view_id);
             }
             self.rebuild_frame();
@@ -473,13 +463,7 @@ impl EditorSession {
                             .buffer_id_for_uri(uri)
                             .unwrap_or(buf_id);
                         if self.host.workspace().buffer(target_buf).is_some() {
-                            let tx = Transaction::builder(target_buf)
-                                .origin(EditOrigin::System)
-                                .record_undo(false)
-                                .mark_dirty(false)
-                                .base_revision(Some(base_revision.clone()))
-                                .build();
-                            self.host.workspace_mut().apply_transaction(tx)?;
+                            self.mark_buffer_saved(target_buf, base_revision.clone(), now_ms)?;
                         }
                         self.status_override = Some(format!("Written {}", uri.path()));
                         needs_rebuild = true;
@@ -586,13 +570,7 @@ impl EditorSession {
             .await?
         {
             WriteCasResult::Ok { base_revision, .. } => {
-                let tx = Transaction::builder(buf_id)
-                    .origin(EditOrigin::System)
-                    .record_undo(false)
-                    .mark_dirty(false)
-                    .base_revision(Some(base_revision.clone()))
-                    .build();
-                self.host.workspace_mut().apply_transaction(tx)?;
+                self.mark_buffer_saved(buf_id, base_revision.clone(), 0)?;
                 self.status_override = Some(format!("Written {}", uri.path()));
                 self.rebuild_frame();
                 Ok(SaveOutcome::Saved(base_revision))
@@ -620,6 +598,24 @@ impl EditorSession {
         );
     }
 
+    fn mark_buffer_saved(
+        &mut self,
+        buffer_id: BufferId,
+        base_revision: BaseRevision,
+        now_ms: u64,
+    ) -> Result<(), SessionError> {
+        let tx = Transaction::builder(buffer_id)
+            .origin(EditOrigin::System)
+            .record_undo(false)
+            .mark_dirty(false)
+            .base_revision(Some(base_revision))
+            .build();
+        self.host.apply_transaction(tx, now_ms)?;
+        self.host.notify_buffer_saved(buffer_id, now_ms)?;
+        self.forward_host_system_requests();
+        Ok(())
+    }
+
     fn forward_host_system_requests(&mut self) {
         let reqs = self.host.drain_system_requests();
         if reqs.is_empty() {
@@ -632,7 +628,7 @@ impl EditorSession {
     }
 
     fn copy_selection_to_native_clipboard(&mut self, now_ms: u64) -> Result<(), SessionError> {
-        let selected = extract_selected_text(self.host.workspace());
+        let selected = self.host.workspace().active_selected_text();
         let _ = self.host.dispatch_command("clipboard.copy", &[], now_ms)?;
         if let Some(text) = selected {
             self.clipboard.set_text(&text)?;
@@ -642,20 +638,21 @@ impl EditorSession {
     }
 
     fn cut_selection_to_native_clipboard(&mut self, now_ms: u64) -> Result<(), SessionError> {
-        let selected = extract_selected_text(self.host.workspace());
+        let selected = self.host.workspace().active_selected_text();
         let report = self.host.dispatch_command("clipboard.cut", &[], now_ms)?;
         if let Some(text) = selected {
             self.clipboard.set_text(&text)?;
             self.status_override = Some(format!("Cut {} bytes", text.len()));
         }
         if report.dispatch == PluginDispatch::Pass {
-            let _ = apply_baseline_intent(
-                self.host.workspace_mut(),
-                EditIntent::Text(TextIntent::Delete {
+            let _ = self.host.apply_baseline_intent(
+                &EditIntent::Text(TextIntent::Delete {
                     range: None,
                     direction: DeleteDirection::Range,
                 }),
+                now_ms,
             )?;
+            self.forward_host_system_requests();
         }
         Ok(())
     }
@@ -669,377 +666,187 @@ impl EditorSession {
             .host
             .dispatch_command("clipboard.paste", std::slice::from_ref(&text), now_ms)?;
         if report.dispatch == PluginDispatch::Pass {
-            let _ = apply_baseline_intent(
-                self.host.workspace_mut(),
-                EditIntent::Text(TextIntent::Insert { text }),
+            let _ = self.host.apply_baseline_intent(
+                &EditIntent::Text(TextIntent::Insert { text }),
+                now_ms,
             )?;
+            self.forward_host_system_requests();
         }
         Ok(())
     }
 
     fn sync_active_viewport_dimensions(&mut self) {
-        let (total_cols, total_rows) = RenderFrame::grid_dimensions(
+        sync_workspace_viewports(
+            self.host.workspace_mut(),
+            &self.atlas,
             self.width_px,
             self.height_px,
-            self.atlas.cell_width,
-            self.atlas.cell_height,
+            None,
         );
-        let text_rows = RenderFrame::text_rows_for_total_rows(total_rows);
-        if let Some(view_id) = self.host.workspace().active_view_id() {
-            let line_count = self
-                .host
-                .workspace()
-                .view(view_id)
-                .and_then(|v| self.host.workspace().buffer(v.buffer_id))
-                .map_or(1, Buffer::len_lines);
-            let text_cols = RenderFrame::text_cols_for_line_count(total_cols, line_count);
-            if let Some(view) = self.host.workspace_mut().view_mut(view_id) {
-                view.viewport.width_cols = text_cols;
-                view.viewport.height_rows = text_rows;
-            }
-        }
     }
 
     fn ensure_cursor_visible(&mut self, view_id: ViewId) {
-        let Some(view) = self.host.workspace().view(view_id) else {
-            return;
-        };
-        let Some(buf) = self.host.workspace().buffer(view.buffer_id) else {
-            return;
-        };
-        let head = view.selections().primary().head.min(buf.len_bytes());
-        let (cursor_line, cursor_col) = cursor_line_and_display_col(buf, head);
-        let height = view.viewport.height_rows.max(1);
-        let width = view.viewport.width_cols.max(1);
-        let mut scroll_line = view.viewport.scroll_line;
-        let mut scroll_col = view.viewport.scroll_col;
-
-        if cursor_line < scroll_line {
-            scroll_line = cursor_line;
-        } else if cursor_line >= scroll_line.saturating_add(height) {
-            scroll_line = cursor_line.saturating_add(1).saturating_sub(height);
-        }
-
-        if view.viewport.soft_wrap {
-            scroll_col = 0;
-        } else if cursor_col < scroll_col {
-            scroll_col = cursor_col;
-        } else if cursor_col >= scroll_col.saturating_add(width) {
-            scroll_col = cursor_col.saturating_add(1).saturating_sub(width);
-        }
-
-        if let Some(v) = self.host.workspace_mut().view_mut(view_id) {
-            v.viewport.scroll_line = scroll_line;
-            v.viewport.scroll_col = scroll_col;
-        }
+        ensure_view_cursor_visible(self.host.workspace_mut(), view_id);
     }
 }
 
-fn extract_selected_text(workspace: &Workspace) -> Option<String> {
-    let view = workspace.active_view()?;
-    let buf = workspace.buffer(view.buffer_id)?;
-    let rope = buf.rope();
-    let mut parts = Vec::new();
-    for sel in view.selections().selections() {
-        let start = buf.clamp_byte_to_char_boundary(sel.start());
-        let end = buf.clamp_byte_to_char_boundary(sel.end()).max(start);
-        if start < end {
-            let s_char = rope.byte_to_char(start);
-            let e_char = rope.byte_to_char(end);
-            parts.push(rope.slice(s_char..e_char).to_string());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use crate::clipboard::MemoryClipboard;
+    use crate::fonts::load_fonts;
+    use slimvim_core::{KeyChord, KeyModifiers, TransactionReceipt};
+    use slimvim_plugins::{Plugin, PluginContext};
+    use slimvim_system::LocalSystem;
+    use tempfile::tempdir;
+
+    #[derive(Default)]
+    struct LifecycleLog {
+        opened: Vec<BufferId>,
+        transactions: Vec<BufferId>,
+        saved: Vec<BufferId>,
+    }
+
+    struct SpyPlugin {
+        log: Arc<Mutex<LifecycleLog>>,
+    }
+
+    impl Plugin for SpyPlugin {
+        fn id(&self) -> &'static str {
+            "spy_lifecycle"
+        }
+
+        fn on_buffer_open(&mut self, buffer_id: BufferId, _ctx: &mut PluginContext<'_>) {
+            if let Ok(mut guard) = self.log.lock() {
+                guard.opened.push(buffer_id);
+            }
+        }
+
+        fn on_transaction(&mut self, receipt: &TransactionReceipt, _ctx: &mut PluginContext<'_>) {
+            if let Ok(mut guard) = self.log.lock() {
+                guard.transactions.push(receipt.buffer_id);
+            }
+        }
+
+        fn on_buffer_save(&mut self, buffer_id: BufferId, _ctx: &mut PluginContext<'_>) {
+            if let Ok(mut guard) = self.log.lock() {
+                guard.saved.push(buffer_id);
+            }
         }
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n"))
-    }
-}
 
-fn apply_baseline_intent(workspace: &mut Workspace, intent: EditIntent) -> Result<bool, CoreError> {
-    let Some(view_id) = workspace.active_view_id() else {
-        return Ok(false);
-    };
-    let Some(view) = workspace.view(view_id) else {
-        return Ok(false);
-    };
-    let buffer_id = view.buffer_id;
+    #[test]
+    fn session_routes_open_baseline_edits_undo_redo_and_saves_through_host_hooks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let file_path = dir.path().join("hooks.txt");
+        std::fs::write(&file_path, "seed\n")?;
 
-    match intent {
-        EditIntent::Text(text_intent) => apply_baseline_text(workspace, buffer_id, view_id, text_intent),
-        EditIntent::KeyChord(chord) => match chord.key {
-            KeyCode::Char('z' | 'Z') if chord.modifiers.ctrl || chord.modifiers.meta => {
-                if chord.modifiers.shift {
-                    Ok(workspace.redo(view_id)?.is_some())
-                } else {
-                    Ok(workspace.undo(view_id)?.is_some())
-                }
-            }
-            KeyCode::Char('y') if chord.modifiers.ctrl => Ok(workspace.redo(view_id)?.is_some()),
-            KeyCode::Char(ch)
-                if !chord.modifiers.ctrl && !chord.modifiers.meta && !chord.modifiers.alt =>
-            {
-                let mut buf = [0u8; 4];
-                let s = ch.encode_utf8(&mut buf);
-                apply_baseline_text(
-                    workspace,
-                    buffer_id,
-                    view_id,
-                    TextIntent::Insert { text: s.to_owned() },
-                )
-            }
-            KeyCode::Enter => apply_baseline_text(
-                workspace,
-                buffer_id,
-                view_id,
-                TextIntent::Insert {
-                    text: "\n".to_owned(),
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        let local = Arc::new(rt.block_on(async { LocalSystem::new(dir.path(), 1024 * 1024) })?);
+        let canon = std::fs::canonicalize(&file_path)?;
+        let uri = Uri::file(canon.to_string_lossy().as_ref())?;
+
+        let fonts = load_fonts(None, None)?;
+        let mut session = EditorSession::new_with_provider(
+            &fonts.primary,
+            fonts.fallback.as_deref(),
+            14.0,
+            1.25,
+            1.0,
+            ClipboardAdapter::new(Box::new(MemoryClipboard::default())),
+            rt.handle().clone(),
+            local,
+            Some(dir.path()),
+        )?;
+
+        let log = Arc::new(Mutex::new(LifecycleLog::default()));
+        session
+            .host
+            .register_plugin(Box::new(SpyPlugin { log: Arc::clone(&log) }), 0)?;
+
+        session.load_initial_from_provider(&uri, None)?;
+        session.apply_config(
+            slimvim_protocol::ConfigFile {
+                disabled_plugins: vec!["mode_vim".to_owned()],
+                ..slimvim_protocol::ConfigFile::default()
+            },
+            0,
+        )?;
+        {
+            let guard = log.lock().map_err(|_| "spy lock poisoned")?;
+            assert_eq!(guard.opened.len(), 1, "open_document must fire on_buffer_open");
+        }
+
+        // Baseline Char insert + Undo + Redo must fire on_transaction
+        session.dispatch_intent(
+            EditIntent::KeyChord(KeyChord {
+                key: KeyCode::Char('X'),
+                modifiers: KeyModifiers::default(),
+            }),
+            10,
+        )?;
+        session.dispatch_intent(
+            EditIntent::KeyChord(KeyChord {
+                key: KeyCode::Char('z'),
+                modifiers: KeyModifiers {
+                    ctrl: true,
+                    ..KeyModifiers::default()
                 },
-            ),
-            KeyCode::Tab => apply_baseline_text(
-                workspace,
-                buffer_id,
-                view_id,
-                TextIntent::Insert {
-                    text: "\t".to_owned(),
+            }),
+            20,
+        )?;
+        session.dispatch_intent(
+            EditIntent::KeyChord(KeyChord {
+                key: KeyCode::Char('y'),
+                modifiers: KeyModifiers {
+                    ctrl: true,
+                    ..KeyModifiers::default()
                 },
-            ),
-            KeyCode::Backspace => apply_baseline_text(
-                workspace,
-                buffer_id,
-                view_id,
-                TextIntent::Delete {
-                    range: None,
-                    direction: DeleteDirection::Backward,
-                },
-            ),
-            KeyCode::Delete => apply_baseline_text(
-                workspace,
-                buffer_id,
-                view_id,
-                TextIntent::Delete {
-                    range: None,
-                    direction: DeleteDirection::Forward,
-                },
-            ),
-            KeyCode::Left => move_cursor_baseline(workspace, buffer_id, view_id, BaselineMove::Left),
-            KeyCode::Right => {
-                move_cursor_baseline(workspace, buffer_id, view_id, BaselineMove::Right)
-            }
-            KeyCode::Up => move_cursor_baseline(workspace, buffer_id, view_id, BaselineMove::Up),
-            KeyCode::Down => move_cursor_baseline(workspace, buffer_id, view_id, BaselineMove::Down),
-            KeyCode::Home => move_cursor_baseline(workspace, buffer_id, view_id, BaselineMove::Home),
-            KeyCode::End => move_cursor_baseline(workspace, buffer_id, view_id, BaselineMove::End),
-            _ => Ok(false),
-        },
-        EditIntent::Command { .. } => Ok(false),
+            }),
+            30,
+        )?;
+        {
+            let guard = log.lock().map_err(|_| "spy lock poisoned")?;
+            assert_eq!(
+                guard.transactions.len(),
+                3,
+                "baseline insert/undo/redo must each fire on_transaction"
+            );
+        }
+
+        // Async WriteCasOk must fire on_transaction and on_buffer_save
+        let outcome = rt.block_on(session.save_active_buffer_async())?;
+        assert!(matches!(outcome, SaveOutcome::Saved(_)));
+        {
+            let guard = log.lock().map_err(|_| "spy lock poisoned")?;
+            assert_eq!(guard.transactions.len(), 4);
+            assert_eq!(guard.saved.len(), 1);
+        }
+
+        // Queued WriteCasOk via poll_system must also fire on_transaction and on_buffer_save
+        session.dispatch_intent(
+            EditIntent::Text(TextIntent::Insert {
+                text: "Y".to_owned(),
+            }),
+            40,
+        )?;
+        session.queue_save_active_buffer()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while session.is_dirty() && std::time::Instant::now() < deadline {
+            let _ = session.poll_system(50)?;
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!session.is_dirty());
+        {
+            let guard = log.lock().map_err(|_| "spy lock poisoned")?;
+            assert_eq!(guard.transactions.len(), 6);
+            assert_eq!(guard.saved.len(), 2);
+        }
+        Ok(())
     }
-}
-
-fn apply_baseline_text(
-    workspace: &mut Workspace,
-    buffer_id: BufferId,
-    view_id: ViewId,
-    text_intent: TextIntent,
-) -> Result<bool, CoreError> {
-    let Some(buf) = workspace.buffer(buffer_id) else {
-        return Ok(false);
-    };
-    let Some(view) = workspace.view(view_id) else {
-        return Ok(false);
-    };
-    let primary = view.selections().primary();
-
-    match text_intent {
-        TextIntent::Insert { text } => {
-            let start = clamp_byte_to_char_boundary(buf.rope(), primary.start());
-            let end = clamp_byte_to_char_boundary(buf.rope(), primary.end()).max(start);
-            let next_cursor = start.saturating_add(text.len());
-            let tx = Transaction::builder(buffer_id)
-                .target_view(view_id)
-                .replace(start, end, text)
-                .set_selections(SelectionSet::single(Selection::cursor(next_cursor)))
-                .build();
-            workspace.apply_transaction(tx)?;
-            Ok(true)
-        }
-        TextIntent::Delete { range, direction } => {
-            let (start, end) = if let Some(r) = range {
-                let s = clamp_byte_to_char_boundary(buf.rope(), r.start);
-                let e = clamp_byte_to_char_boundary(buf.rope(), r.end).max(s);
-                (s, e)
-            } else if !primary.is_collapsed() {
-                let s = clamp_byte_to_char_boundary(buf.rope(), primary.start());
-                let e = clamp_byte_to_char_boundary(buf.rope(), primary.end()).max(s);
-                (s, e)
-            } else {
-                let head = clamp_byte_to_char_boundary(buf.rope(), primary.head);
-                let rope = buf.rope();
-                match direction {
-                    DeleteDirection::Backward => {
-                        let ch_idx = rope.byte_to_char(head);
-                        if ch_idx == 0 {
-                            return Ok(false);
-                        }
-                        (rope.char_to_byte(ch_idx - 1), head)
-                    }
-                    DeleteDirection::Forward => {
-                        let ch_idx = rope.byte_to_char(head);
-                        if ch_idx >= rope.len_chars() {
-                            return Ok(false);
-                        }
-                        (head, rope.char_to_byte(ch_idx + 1))
-                    }
-                    DeleteDirection::Range => return Ok(false),
-                }
-            };
-            if start >= end {
-                return Ok(false);
-            }
-            let tx = Transaction::builder(buffer_id)
-                .target_view(view_id)
-                .replace(start, end, "")
-                .set_selections(SelectionSet::single(Selection::cursor(start)))
-                .build();
-            workspace.apply_transaction(tx)?;
-            Ok(true)
-        }
-        TextIntent::ReplaceRange {
-            start_byte,
-            end_byte,
-            text,
-        }
-        | TextIntent::CompositionCommit {
-            start_byte,
-            end_byte,
-            text,
-        } => {
-            let s = clamp_byte_to_char_boundary(buf.rope(), start_byte);
-            let e = clamp_byte_to_char_boundary(buf.rope(), end_byte).max(s);
-            let next_cursor = s.saturating_add(text.len());
-            let tx = Transaction::builder(buffer_id)
-                .target_view(view_id)
-                .replace(s, e, text)
-                .set_selections(SelectionSet::single(Selection::cursor(next_cursor)))
-                .build();
-            workspace.apply_transaction(tx)?;
-            Ok(true)
-        }
-        TextIntent::ReplaceRangeUtf16 {
-            start_utf16,
-            end_utf16,
-            text,
-        } => {
-            let s = buf.utf16_to_utf8_byte(start_utf16);
-            let e = buf.utf16_to_utf8_byte(end_utf16).max(s);
-            let next_cursor = s.saturating_add(text.len());
-            let tx = Transaction::builder(buffer_id)
-                .target_view(view_id)
-                .replace(s, e, text)
-                .set_selections(SelectionSet::single(Selection::cursor(next_cursor)))
-                .build();
-            workspace.apply_transaction(tx)?;
-            Ok(true)
-        }
-        TextIntent::SetSelections {
-            selections,
-            primary_index,
-        } => {
-            let mut sel_set = SelectionSet::from_vec(selections, primary_index);
-            sel_set.clamp_to_buffer(buf);
-            if &sel_set == view.selections() {
-                return Ok(false);
-            }
-            let tx = Transaction::builder(buffer_id)
-                .target_view(view_id)
-                .record_undo(false)
-                .set_selections(sel_set)
-                .build();
-            workspace.apply_transaction(tx)?;
-            Ok(true)
-        }
-        TextIntent::Undo => Ok(workspace.undo(view_id)?.is_some()),
-        TextIntent::Redo => Ok(workspace.redo(view_id)?.is_some()),
-    }
-}
-
-enum BaselineMove {
-    Left,
-    Right,
-    Up,
-    Down,
-    Home,
-    End,
-}
-
-fn move_cursor_baseline(
-    workspace: &mut Workspace,
-    buffer_id: BufferId,
-    view_id: ViewId,
-    movement: BaselineMove,
-) -> Result<bool, CoreError> {
-    let Some(buf) = workspace.buffer(buffer_id) else {
-        return Ok(false);
-    };
-    let Some(view) = workspace.view(view_id) else {
-        return Ok(false);
-    };
-    let rope = buf.rope();
-    let head = clamp_byte_to_char_boundary(rope, view.selections().primary().head);
-    let ch_idx = rope.byte_to_char(head);
-    let line_idx = rope.char_to_line(ch_idx);
-    let line_start_char = rope.line_to_char(line_idx);
-    let col_chars = ch_idx.saturating_sub(line_start_char);
-
-    let next_byte = match movement {
-        BaselineMove::Left => {
-            if ch_idx == 0 {
-                head
-            } else {
-                rope.char_to_byte(ch_idx - 1)
-            }
-        }
-        BaselineMove::Right => {
-            if ch_idx >= rope.len_chars() {
-                head
-            } else {
-                rope.char_to_byte(ch_idx + 1)
-            }
-        }
-        BaselineMove::Home => rope.char_to_byte(line_start_char),
-        BaselineMove::End => {
-            let len = buf.line_content_char_len(line_idx).unwrap_or(0);
-            rope.char_to_byte(line_start_char.saturating_add(len))
-        }
-        BaselineMove::Up => {
-            if line_idx == 0 {
-                head
-            } else {
-                let prev_line = line_idx - 1;
-                let target_col = col_chars.min(buf.line_content_char_len(prev_line).unwrap_or(0));
-                rope.char_to_byte(rope.line_to_char(prev_line).saturating_add(target_col))
-            }
-        }
-        BaselineMove::Down => {
-            if line_idx.saturating_add(1) >= rope.len_lines() {
-                head
-            } else {
-                let next_line = line_idx + 1;
-                let target_col = col_chars.min(buf.line_content_char_len(next_line).unwrap_or(0));
-                rope.char_to_byte(rope.line_to_char(next_line).saturating_add(target_col))
-            }
-        }
-    };
-
-    if next_byte == head {
-        return Ok(false);
-    }
-
-    let tx = Transaction::builder(buffer_id)
-        .target_view(view_id)
-        .record_undo(false)
-        .set_selections(SelectionSet::single(Selection::cursor(next_byte)))
-        .build();
-    workspace.apply_transaction(tx)?;
-    Ok(true)
 }

@@ -105,7 +105,6 @@ fn translate_key(key: &Key) -> Option<KeyCode> {
 #[must_use]
 pub fn ime_to_intent(
     ime: &Ime,
-    _cursor_byte: usize,
     preedit_range: Option<(usize, usize)>,
 ) -> Option<EditIntent> {
     match ime {
