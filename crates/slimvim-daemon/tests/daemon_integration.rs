@@ -1,0 +1,809 @@
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use futures_util::{SinkExt, StreamExt};
+use slimvim_daemon::{
+    AppState, DEFAULT_MAX_FILE_BYTES, DaemonConfig, HEALTH_ROUTE, WS_ROUTE, build_router,
+};
+use slimvim_protocol::{
+    BaseRevision, ErrorCode, RequestId, SystemRequest, SystemRequestEnvelope, SystemResponse,
+    SystemResponseEnvelope, Uri, WatchEvent,
+};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{self, Message};
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct TestServer {
+    addr: SocketAddr,
+    canon_root: PathBuf,
+    state: AppState,
+    _workspace: TempDir,
+    _handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self._handle.abort();
+    }
+}
+
+async fn spawn_daemon(config_fn: impl FnOnce(&mut DaemonConfig)) -> TestServer {
+    let workspace = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let canon_root = std::fs::canonicalize(workspace.path())
+        .unwrap_or_else(|e| panic!("canonicalize tempdir: {e}"));
+
+    let mut cfg = DaemonConfig::new(workspace.path().to_path_buf());
+    config_fn(&mut cfg);
+
+    let state = AppState::new(cfg).unwrap_or_else(|e| panic!("app state: {e}"));
+    let router = build_router(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind 127.0.0.1:0: {e}"));
+    let addr = listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("local_addr: {e}"));
+
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    TestServer {
+        addr,
+        canon_root,
+        state,
+        _workspace: workspace,
+        _handle: handle,
+    }
+}
+
+fn file_uri(path: &Path) -> Uri {
+    Uri::file(&path.to_string_lossy()).unwrap_or_else(|e| panic!("Uri::file({path:?}): {e}"))
+}
+
+async fn connect_ws(addr: SocketAddr, origin: Option<&str>) -> Result<WsStream, u16> {
+    let url = format!("ws://{addr}{WS_ROUTE}");
+    let mut req = url
+        .into_client_request()
+        .unwrap_or_else(|e| panic!("client request: {e}"));
+    if let Some(orig) = origin {
+        let val = orig
+            .parse()
+            .unwrap_or_else(|e| panic!("header value {orig}: {e}"));
+        req.headers_mut().insert("Origin", val);
+    }
+
+    match tokio_tungstenite::connect_async(req).await {
+        Ok((stream, _resp)) => Ok(stream),
+        Err(tungstenite::Error::Http(resp)) => Err(resp.status().as_u16()),
+        Err(other) => panic!("unexpected ws connect error: {other}"),
+    }
+}
+
+async fn rpc_call(ws: &mut WsStream, id: u64, request: SystemRequest) -> SystemResponse {
+    let env = SystemRequestEnvelope::new(RequestId::Number(id), request);
+    let text = serde_json::to_string(&env).unwrap_or_else(|e| panic!("serialize req: {e}"));
+    ws.send(Message::Text(text.into()))
+        .await
+        .unwrap_or_else(|e| panic!("ws send: {e}"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let msg = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .unwrap_or_else(|_| panic!("timeout waiting for response id {id}"))
+            .unwrap_or_else(|| panic!("ws stream ended"))
+            .unwrap_or_else(|e| panic!("ws recv error: {e}"));
+
+        if let Message::Text(txt) = msg {
+            let resp_env: SystemResponseEnvelope = serde_json::from_str(&txt)
+                .unwrap_or_else(|e| panic!("decode response {txt}: {e}"));
+            if resp_env.id == Some(RequestId::Number(id)) {
+                return resp_env.response;
+            }
+        }
+    }
+}
+
+async fn recv_watch_event(
+    ws: &mut WsStream,
+    timeout: Duration,
+    mut predicate: impl FnMut(&WatchEvent) -> bool,
+) -> Option<WatchEvent> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(remaining, ws.next()).await else {
+            return None;
+        };
+        if let Message::Text(txt) = msg {
+            let Ok(env) = serde_json::from_str::<SystemResponseEnvelope>(&txt) else {
+                continue;
+            };
+            if let SystemResponse::WatchEvent(ev) = env.response
+                && predicate(&ev)
+            {
+                return Some(ev);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn health_endpoint_returns_ok_and_workspace_metadata() {
+    let srv = spawn_daemon(|_| {}).await;
+    let url = format!("http://{}{HEALTH_ROUTE}", srv.addr);
+    let resp = reqwest::get(&url)
+        .await
+        .unwrap_or_else(|e| panic!("GET /health: {e}"));
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("health json: {e}"));
+    assert_eq!(body.get("status").and_then(|v| v.as_str()), Some("ok"));
+    assert_eq!(
+        body.get("max_file_bytes").and_then(|v| v.as_u64()),
+        Some(DEFAULT_MAX_FILE_BYTES)
+    );
+    assert_eq!(
+        body.get("workspace_root").and_then(|v| v.as_str()),
+        Some(srv.canon_root.to_string_lossy().as_ref())
+    );
+}
+
+#[tokio::test]
+async fn ws_origin_guard_rejects_null_and_evil_and_allows_localhost_and_configured() {
+    let srv = spawn_daemon(|cfg| {
+        cfg.allowed_origins = vec!["https://slimvim.jbarb.io".to_owned()];
+    })
+    .await;
+
+    assert_eq!(connect_ws(srv.addr, Some("null")).await.err(), Some(403));
+    assert_eq!(connect_ws(srv.addr, Some("NULL")).await.err(), Some(403));
+    assert_eq!(
+        connect_ws(srv.addr, Some("https://evil.example"))
+            .await
+            .err(),
+        Some(403)
+    );
+    assert_eq!(
+        connect_ws(srv.addr, Some("http://localhost.evil.com"))
+            .await
+            .err(),
+        Some(403)
+    );
+    assert_eq!(
+        connect_ws(srv.addr, Some("http://127.0.0.1.evil.com:8086"))
+            .await
+            .err(),
+        Some(403)
+    );
+
+    let local_origin = format!("http://127.0.0.1:{}", srv.addr.port());
+    assert!(connect_ws(srv.addr, Some(&local_origin)).await.is_ok());
+    assert!(connect_ws(srv.addr, Some("http://localhost:5173")).await.is_ok());
+    assert!(
+        connect_ws(srv.addr, Some("https://slimvim.jbarb.io"))
+            .await
+            .is_ok()
+    );
+    assert!(connect_ws(srv.addr, None).await.is_ok());
+}
+
+#[tokio::test]
+async fn path_guard_and_file_crud_enforce_workspace_containment() {
+    let srv = spawn_daemon(|_| {}).await;
+    let outside = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
+    let outside_file = outside.path().join("secret.txt");
+    std::fs::write(&outside_file, "top secret").unwrap_or_else(|e| panic!("write outside: {e}"));
+
+    let sub_dir = srv.canon_root.join("src");
+    std::fs::create_dir_all(&sub_dir).unwrap_or_else(|e| panic!("mkdir src: {e}"));
+    let main_rs = sub_dir.join("main.rs");
+    std::fs::write(&main_rs, "fn main() {}\n").unwrap_or_else(|e| panic!("write main.rs: {e}"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&outside_file, srv.canon_root.join("escape_file.txt"))
+            .unwrap_or_else(|e| panic!("symlink escape_file: {e}"));
+        symlink(outside.path(), srv.canon_root.join("escape_dir"))
+            .unwrap_or_else(|e| panic!("symlink escape_dir: {e}"));
+        symlink(&main_rs, srv.canon_root.join("alias_main.rs"))
+            .unwrap_or_else(|e| panic!("symlink alias_main: {e}"));
+    }
+
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect failed: {code}"));
+
+    // Non-file:// URI rejected
+    let mem_uri = Uri::mem("scratch").unwrap_or_else(|e| panic!("mem uri: {e}"));
+    match rpc_call(&mut ws, 1, SystemRequest::Read { uri: mem_uri }).await {
+        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::InvalidRequest),
+        other => panic!("expected Error for mem://, got {other:?}"),
+    }
+
+    // Traversal `..` rejected
+    let traversal_uri = Uri::file(&format!("{}/../secret.txt", srv.canon_root.display()))
+        .unwrap_or_else(|e| panic!("traversal uri: {e}"));
+    match rpc_call(&mut ws, 2, SystemRequest::Read { uri: traversal_uri }).await {
+        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::PathOutsideRoot),
+        other => panic!("expected PathOutsideRoot for traversal, got {other:?}"),
+    }
+
+    // Absolute out-of-root rejected
+    match rpc_call(
+        &mut ws,
+        3,
+        SystemRequest::Read {
+            uri: file_uri(&outside_file),
+        },
+    )
+    .await
+    {
+        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::PathOutsideRoot),
+        other => panic!("expected PathOutsideRoot for outside file, got {other:?}"),
+    }
+
+    // Escaping symlinks rejected (both file and directory)
+    #[cfg(unix)]
+    {
+        match rpc_call(
+            &mut ws,
+            4,
+            SystemRequest::Read {
+                uri: file_uri(&srv.canon_root.join("escape_file.txt")),
+            },
+        )
+        .await
+        {
+            SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::PathOutsideRoot),
+            other => panic!("expected PathOutsideRoot for escape_file, got {other:?}"),
+        }
+
+        match rpc_call(
+            &mut ws,
+            5,
+            SystemRequest::Stat {
+                uri: file_uri(&srv.canon_root.join("escape_dir/secret.txt")),
+            },
+        )
+        .await
+        {
+            SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::PathOutsideRoot),
+            other => panic!("expected PathOutsideRoot for escape_dir, got {other:?}"),
+        }
+
+        // Missing file inside escaping dir also yields PathOutsideRoot (no existence leak)
+        match rpc_call(
+            &mut ws,
+            6,
+            SystemRequest::Stat {
+                uri: file_uri(&srv.canon_root.join("escape_dir/nonexistent.txt")),
+            },
+        )
+        .await
+        {
+            SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::PathOutsideRoot),
+            other => panic!("expected PathOutsideRoot for missing inside escape_dir, got {other:?}"),
+        }
+
+        // WriteCas through escaping symlink dir rejected
+        match rpc_call(
+            &mut ws,
+            7,
+            SystemRequest::WriteCas {
+                uri: file_uri(&srv.canon_root.join("escape_dir/pwn.txt")),
+                expected_base: None,
+                content: "pwn".to_owned(),
+            },
+        )
+        .await
+        {
+            SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::PathOutsideRoot),
+            other => panic!("expected PathOutsideRoot for write_cas escape, got {other:?}"),
+        }
+        assert!(!outside.path().join("pwn.txt").exists());
+
+        // Internal symlink succeeds
+        match rpc_call(
+            &mut ws,
+            8,
+            SystemRequest::Read {
+                uri: file_uri(&srv.canon_root.join("alias_main.rs")),
+            },
+        )
+        .await
+        {
+            SystemResponse::Read { content, .. } => assert_eq!(content, "fn main() {}\n"),
+            other => panic!("expected Read ok for internal symlink, got {other:?}"),
+        }
+    }
+
+    // Missing file inside root yields NotFound
+    match rpc_call(
+        &mut ws,
+        9,
+        SystemRequest::Stat {
+            uri: file_uri(&srv.canon_root.join("does_not_exist.rs")),
+        },
+    )
+    .await
+    {
+        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::NotFound),
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+
+    // List root (non-recursive) excludes escaping symlinks
+    match rpc_call(
+        &mut ws,
+        10,
+        SystemRequest::List {
+            uri: file_uri(&srv.canon_root),
+            recursive: false,
+        },
+    )
+    .await
+    {
+        SystemResponse::List { entries, .. } => {
+            let paths: Vec<&str> = entries.iter().map(|e| e.uri.path()).collect();
+            assert!(!paths.iter().any(|p| p.contains("escape")));
+            assert!(paths.iter().any(|p| p.ends_with("/src")));
+        }
+        other => panic!("expected List, got {other:?}"),
+    }
+
+    // List recursive includes src/main.rs
+    match rpc_call(
+        &mut ws,
+        11,
+        SystemRequest::List {
+            uri: file_uri(&srv.canon_root),
+            recursive: true,
+        },
+    )
+    .await
+    {
+        SystemResponse::List { entries, .. } => {
+            let paths: Vec<&str> = entries.iter().map(|e| e.uri.path()).collect();
+            assert!(paths.iter().any(|p| p.ends_with("/src/main.rs")));
+        }
+        other => panic!("expected recursive List, got {other:?}"),
+    }
+
+    // Rename & Remove
+    let renamed = sub_dir.join("lib.rs");
+    match rpc_call(
+        &mut ws,
+        12,
+        SystemRequest::Rename {
+            from: file_uri(&main_rs),
+            to: file_uri(&renamed),
+        },
+    )
+    .await
+    {
+        SystemResponse::RenameOk { .. } => {}
+        other => panic!("expected RenameOk, got {other:?}"),
+    }
+    assert!(!main_rs.exists());
+    assert!(renamed.exists());
+
+    match rpc_call(
+        &mut ws,
+        13,
+        SystemRequest::Remove {
+            uri: file_uri(&renamed),
+        },
+    )
+    .await
+    {
+        SystemResponse::RemoveOk { .. } => {}
+        other => panic!("expected RemoveOk, got {other:?}"),
+    }
+    assert!(!renamed.exists());
+}
+
+#[tokio::test]
+async fn write_cas_handles_create_update_mtime_touch_and_conflict() {
+    let srv = spawn_daemon(|_| {}).await;
+    let target = srv.canon_root.join("doc.txt");
+    let uri = file_uri(&target);
+
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+
+    // 1. Create new file with expected_base: None
+    let rev1 = match rpc_call(
+        &mut ws,
+        1,
+        SystemRequest::WriteCas {
+            uri: uri.clone(),
+            expected_base: None,
+            content: "hello v1\n".to_owned(),
+        },
+    )
+    .await
+    {
+        SystemResponse::WriteCasOk {
+            base_revision,
+            metadata,
+            ..
+        } => {
+            assert_eq!(base_revision.byte_len, 9);
+            assert_eq!(metadata.byte_len, 9);
+            base_revision
+        }
+        other => panic!("expected WriteCasOk on create, got {other:?}"),
+    };
+
+    // 2. Read confirms content and BaseRevision
+    match rpc_call(&mut ws, 2, SystemRequest::Read { uri: uri.clone() }).await {
+        SystemResponse::Read {
+            content,
+            base_revision,
+            ..
+        } => {
+            assert_eq!(content, "hello v1\n");
+            assert_eq!(base_revision, rev1);
+        }
+        other => panic!("expected Read, got {other:?}"),
+    }
+
+    // 3. Touch mtime on disk with identical bytes -> NO conflict!
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&target)
+        .unwrap_or_else(|e| panic!("open for touch: {e}"));
+    let bumped = SystemTime::now() + Duration::from_secs(10);
+    file.set_modified(bumped)
+        .unwrap_or_else(|e| panic!("set_modified: {e}"));
+    drop(file);
+
+    let rev2 = match rpc_call(
+        &mut ws,
+        3,
+        SystemRequest::WriteCas {
+            uri: uri.clone(),
+            expected_base: Some(rev1.clone()),
+            content: "hello v2\n".to_owned(),
+        },
+    )
+    .await
+    {
+        SystemResponse::WriteCasOk { base_revision, .. } => {
+            assert_ne!(base_revision, rev1);
+            base_revision
+        }
+        other => panic!("expected WriteCasOk after mtime-only touch, got {other:?}"),
+    };
+
+    // 4. External disk modification -> Conflict metadata only, disk unchanged
+    std::fs::write(&target, "external edit!\n")
+        .unwrap_or_else(|e| panic!("external write: {e}"));
+
+    match rpc_call(
+        &mut ws,
+        4,
+        SystemRequest::WriteCas {
+            uri: uri.clone(),
+            expected_base: Some(rev2.clone()),
+            content: "my conflicting edit\n".to_owned(),
+        },
+    )
+    .await
+    {
+        SystemResponse::WriteCasConflict(conflict) => {
+            assert!(conflict.exists);
+            assert_eq!(conflict.expected_base, Some(rev2));
+            let current = conflict
+                .current_base
+                .unwrap_or_else(|| panic!("expected current_base"));
+            assert_eq!(current.byte_len, 15);
+            assert!(!conflict.message.contains("external edit"));
+        }
+        other => panic!("expected WriteCasConflict, got {other:?}"),
+    }
+    let disk_after =
+        std::fs::read_to_string(&target).unwrap_or_else(|e| panic!("read disk: {e}"));
+    assert_eq!(disk_after, "external edit!\n");
+
+    // 5. Creating with expected_base: None when file already exists -> Conflict
+    match rpc_call(
+        &mut ws,
+        5,
+        SystemRequest::WriteCas {
+            uri: uri.clone(),
+            expected_base: None,
+            content: "overwrite?".to_owned(),
+        },
+    )
+    .await
+    {
+        SystemResponse::WriteCasConflict(conflict) => {
+            assert!(conflict.exists);
+            assert_eq!(conflict.expected_base, None);
+            assert!(conflict.current_base.is_some());
+        }
+        other => panic!("expected WriteCasConflict on clobber, got {other:?}"),
+    }
+
+    // 6. Updating when file was deleted externally -> Conflict(exists: false)
+    std::fs::remove_file(&target).unwrap_or_else(|e| panic!("remove file: {e}"));
+    match rpc_call(
+        &mut ws,
+        6,
+        SystemRequest::WriteCas {
+            uri,
+            expected_base: Some(BaseRevision::new(15, "00")),
+            content: "ghost".to_owned(),
+        },
+    )
+    .await
+    {
+        SystemResponse::WriteCasConflict(conflict) => {
+            assert!(!conflict.exists);
+            assert_eq!(conflict.current_base, None);
+        }
+        other => panic!("expected WriteCasConflict on deleted target, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn read_and_write_cas_reject_binary_and_files_exceeding_16mb() {
+    let srv = spawn_daemon(|_| {}).await;
+    let bin_path = srv.canon_root.join("blob.bin");
+    std::fs::write(&bin_path, [0xff_u8, 0xfe, 0x00, 0x80])
+        .unwrap_or_else(|e| panic!("write bin: {e}"));
+
+    let big_path = srv.canon_root.join("huge.txt");
+    let over_cap = (DEFAULT_MAX_FILE_BYTES as usize) + 1;
+    let big_bytes = vec![b'a'; over_cap];
+    std::fs::write(&big_path, &big_bytes).unwrap_or_else(|e| panic!("write big: {e}"));
+
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+
+    match rpc_call(
+        &mut ws,
+        1,
+        SystemRequest::Read {
+            uri: file_uri(&bin_path),
+        },
+    )
+    .await
+    {
+        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::BinaryFile),
+        other => panic!("expected BinaryFile error, got {other:?}"),
+    }
+
+    match rpc_call(
+        &mut ws,
+        2,
+        SystemRequest::Read {
+            uri: file_uri(&big_path),
+        },
+    )
+    .await
+    {
+        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::FileTooLarge),
+        other => panic!("expected FileTooLarge error on read, got {other:?}"),
+    }
+
+    let huge_str = "b".repeat(over_cap);
+    let new_big = srv.canon_root.join("new_huge.txt");
+    match rpc_call(
+        &mut ws,
+        3,
+        SystemRequest::WriteCas {
+            uri: file_uri(&new_big),
+            expected_base: None,
+            content: huge_str,
+        },
+    )
+    .await
+    {
+        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::FileTooLarge),
+        other => panic!("expected FileTooLarge error on write_cas, got {other:?}"),
+    }
+    assert!(!new_big.exists());
+}
+
+#[tokio::test]
+async fn watch_emits_created_modified_renamed_and_removed_events() {
+    let srv = spawn_daemon(|_| {}).await;
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+
+    let root_uri = file_uri(&srv.canon_root);
+    match rpc_call(
+        &mut ws,
+        1,
+        SystemRequest::Watch {
+            uri: root_uri.clone(),
+            recursive: true,
+        },
+    )
+    .await
+    {
+        SystemResponse::WatchAck { uri } => assert_eq!(uri, root_uri),
+        other => panic!("expected WatchAck, got {other:?}"),
+    }
+
+    // Give watcher a brief moment to settle
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let watched_file = srv.canon_root.join("watched.txt");
+    let watched_uri = file_uri(&watched_file);
+    std::fs::write(&watched_file, "one\n").unwrap_or_else(|e| panic!("create watched: {e}"));
+
+    let ev_created = recv_watch_event(&mut ws, Duration::from_secs(3), |ev| {
+        matches!(ev, WatchEvent::Created { uri, .. } if uri == &watched_uri)
+    })
+    .await;
+    assert!(ev_created.is_some(), "expected WatchEvent::Created");
+
+    // Modify
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    std::fs::write(&watched_file, "one\ntwo\n").unwrap_or_else(|e| panic!("modify watched: {e}"));
+    let ev_modified = recv_watch_event(&mut ws, Duration::from_secs(3), |ev| {
+        matches!(ev, WatchEvent::Modified { uri, .. } if uri == &watched_uri)
+    })
+    .await;
+    assert!(ev_modified.is_some(), "expected WatchEvent::Modified");
+
+    // Rename
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let moved_file = srv.canon_root.join("moved.txt");
+    let moved_uri = file_uri(&moved_file);
+    std::fs::rename(&watched_file, &moved_file).unwrap_or_else(|e| panic!("rename watched: {e}"));
+
+    let ev_moved = recv_watch_event(&mut ws, Duration::from_secs(3), |ev| {
+        matches!(ev, WatchEvent::Created { uri, .. } if uri == &moved_uri)
+    })
+    .await;
+    assert!(ev_moved.is_some(), "expected WatchEvent::Created for renamed target");
+
+    // Remove
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    std::fs::remove_file(&moved_file).unwrap_or_else(|e| panic!("remove moved: {e}"));
+    let ev_removed = recv_watch_event(&mut ws, Duration::from_secs(3), |ev| {
+        matches!(ev, WatchEvent::Removed { uri } if uri == &moved_uri)
+    })
+    .await;
+    assert!(ev_removed.is_some(), "expected WatchEvent::Removed");
+
+    // Unwatch
+    match rpc_call(&mut ws, 2, SystemRequest::Unwatch { uri: root_uri }).await {
+        SystemResponse::UnwatchAck { .. } => {}
+        other => panic!("expected UnwatchAck, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ws_close_cleans_up_watchers_without_explicit_unwatch() {
+    let srv = spawn_daemon(|_| {}).await;
+    let root_uri = file_uri(&srv.canon_root);
+
+    let mut ws1 = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws1 connect: {code}"));
+    let mut ws2 = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws2 connect: {code}"));
+
+    match rpc_call(
+        &mut ws1,
+        1,
+        SystemRequest::Watch {
+            uri: root_uri.clone(),
+            recursive: true,
+        },
+    )
+    .await
+    {
+        SystemResponse::WatchAck { .. } => {}
+        other => panic!("ws1 expected WatchAck, got {other:?}"),
+    }
+
+    match rpc_call(
+        &mut ws2,
+        1,
+        SystemRequest::Watch {
+            uri: root_uri,
+            recursive: false,
+        },
+    )
+    .await
+    {
+        SystemResponse::WatchAck { .. } => {}
+        other => panic!("ws2 expected WatchAck, got {other:?}"),
+    }
+
+    assert_eq!(srv.state.watch_manager.connection_count(), 2);
+    assert_eq!(srv.state.watch_manager.watched_path_count(), 1);
+
+    // Close ws1 without calling Unwatch; ws2 must still keep the shared path watched.
+    let _ = ws1.close(None).await;
+    drop(ws1);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while srv.state.watch_manager.connection_count() != 1
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(srv.state.watch_manager.connection_count(), 1);
+    assert_eq!(srv.state.watch_manager.watched_path_count(), 1);
+
+    // Verify ws2 still receives events on the shared watch.
+    let probe = srv.canon_root.join("after_ws1_close.txt");
+    let probe_uri = file_uri(&probe);
+    std::fs::write(&probe, "still watched\n").unwrap_or_else(|e| panic!("write probe: {e}"));
+    let ev = recv_watch_event(&mut ws2, Duration::from_secs(3), |ev| {
+        matches!(ev, WatchEvent::Created { uri, .. } if uri == &probe_uri)
+    })
+    .await;
+    assert!(ev.is_some(), "ws2 must still receive WatchEvent after ws1 closes");
+
+    // Close ws2 without calling Unwatch; both connections and watched_paths must drop to 0.
+    let _ = ws2.close(None).await;
+    drop(ws2);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while (srv.state.watch_manager.connection_count() != 0
+        || srv.state.watch_manager.watched_path_count() != 0)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(srv.state.watch_manager.connection_count(), 0);
+    assert_eq!(srv.state.watch_manager.watched_path_count(), 0);
+}
+
+#[tokio::test]
+async fn static_dir_serving_returns_index_and_fallback() {
+    let static_tmp = TempDir::new().unwrap_or_else(|e| panic!("static tempdir: {e}"));
+    let index_html = "<!doctype html><html><body>slimvim</body></html>";
+    std::fs::write(static_tmp.path().join("index.html"), index_html)
+        .unwrap_or_else(|e| panic!("write index.html: {e}"));
+
+    let static_path = static_tmp.path().to_path_buf();
+    let srv = spawn_daemon(|cfg| {
+        cfg.static_dir = Some(static_path);
+    })
+    .await;
+
+    let resp = reqwest::get(format!("http://{}/", srv.addr))
+        .await
+        .unwrap_or_else(|e| panic!("GET /: {e}"));
+    assert_eq!(resp.status().as_u16(), 200);
+    let body = resp.text().await.unwrap_or_else(|e| panic!("text: {e}"));
+    assert_eq!(body, index_html);
+
+    let fallback = reqwest::get(format!("http://{}/some/spa/route", srv.addr))
+        .await
+        .unwrap_or_else(|e| panic!("GET fallback: {e}"));
+    assert_eq!(fallback.status().as_u16(), 200);
+    let fb_body = fallback
+        .text()
+        .await
+        .unwrap_or_else(|e| panic!("fallback text: {e}"));
+    assert_eq!(fb_body, index_html);
+}

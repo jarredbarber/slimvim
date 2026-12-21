@@ -5,6 +5,7 @@ members = [
     "crates/slimvim-protocol",
     "crates/slimvim-core",
     "crates/slimvim-wasm",
+    "crates/slimvim-daemon",
 ]
 
 [workspace.package]
