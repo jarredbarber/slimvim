@@ -309,13 +309,29 @@ pub struct SubstituteFlags {
 /// Parsed Ex command entered in `Command` (`:`) mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExCommand {
-    Write,
+    Write {
+        path: Option<String>,
+    },
     Quit {
         force: bool,
     },
-    WriteQuit,
+    WriteQuit {
+        path: Option<String>,
+    },
+    SaveAs {
+        path: String,
+    },
     Edit {
         path: String,
+    },
+    Enew {
+        force: bool,
+    },
+    New {
+        path: Option<String>,
+    },
+    Vnew {
+        path: Option<String>,
     },
     Split {
         direction: SplitDirection,
@@ -489,9 +505,17 @@ impl ExCommand {
         let rest = (!tail_trimmed.is_empty()).then_some(tail_trimmed);
 
         match cmd_name {
-            "w" | "write" => Self::Write,
+            "w" | "write" => Self::Write {
+                path: rest.map(ToOwned::to_owned),
+            },
             "q" | "quit" => Self::Quit { force: has_bang },
-            "wq" | "x" | "exit" => Self::WriteQuit,
+            "wq" | "x" | "exit" => Self::WriteQuit {
+                path: rest.map(ToOwned::to_owned),
+            },
+            "sav" | "saveas" => match rest {
+                Some(p) => Self::SaveAs { path: p.to_owned() },
+                None => Self::ParseError("E471: Argument required".to_owned()),
+            },
             "e" | "edit" => {
                 if tail_trimmed.is_empty() {
                     Self::Unknown(trimmed.to_owned())
@@ -501,6 +525,13 @@ impl ExCommand {
                     }
                 }
             }
+            "ene" | "enew" => Self::Enew { force: has_bang },
+            "new" => Self::New {
+                path: rest.map(ToOwned::to_owned),
+            },
+            "vne" | "vnew" => Self::Vnew {
+                path: rest.map(ToOwned::to_owned),
+            },
             "sp" | "split" => Self::Split {
                 direction: SplitDirection::Horizontal,
                 path: (!tail_trimmed.is_empty()).then(|| tail_trimmed.to_owned()),
@@ -664,6 +695,9 @@ impl ExCommand {
                         },
                         "sp" | "split" => Self::Split {
                             direction: SplitDirection::Vertical,
+                            path: sub_rest.map(ToOwned::to_owned),
+                        },
+                        "new" => Self::Vnew {
                             path: sub_rest.map(ToOwned::to_owned),
                         },
                         _ => Self::Unknown(trimmed.to_owned()),

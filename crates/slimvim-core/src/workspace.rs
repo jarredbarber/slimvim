@@ -324,6 +324,72 @@ impl Workspace {
         self.sync_views_after_undo_redo(buffer_id, view_id, &receipt);
         Ok(Some(receipt))
     }
+    pub fn ensure_buffer_with_language_id(
+        &mut self,
+        uri: Uri,
+        text: &str,
+        base_revision: Option<BaseRevision>,
+        language_id: Option<&str>,
+    ) -> Result<BufferId, CoreError> {
+        let language = language_id.and_then(SyntaxLanguage::from_id);
+        self.ensure_buffer(uri, text, base_revision, language)
+    }
+
+    /// Ensure a `Buffer` for `uri` exists in the workspace without assigning or altering views.
+    pub fn ensure_buffer(
+        &mut self,
+        uri: Uri,
+        text: &str,
+        base_revision: Option<BaseRevision>,
+        language: Option<SyntaxLanguage>,
+    ) -> Result<BufferId, CoreError> {
+        if let Some(&existing_id) = self.uri_index.get(&uri) {
+            return Ok(existing_id);
+        }
+        let id = BufferId(self.next_buffer_id);
+        self.next_buffer_id = self.next_buffer_id.saturating_add(1);
+        let buf = Buffer::new(id, uri.clone(), text)
+            .with_base_revision(base_revision)
+            .with_language(language)?;
+        self.buffers.insert(id, buf);
+        self.uri_index.insert(uri, id);
+        Ok(id)
+    }
+
+    /// Re-anchor `buffer_id` to `new_uri`, updating `uri_index` and optionally syntax language.
+    pub fn rename_buffer_uri(
+        &mut self,
+        buffer_id: BufferId,
+        new_uri: Uri,
+        language_id: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let old_uri = self
+            .buffers
+            .get(&buffer_id)
+            .ok_or(CoreError::BufferNotFound(buffer_id))?
+            .uri()
+            .clone();
+
+        if let Some(&existing_id) = self.uri_index.get(&new_uri)
+            && existing_id != buffer_id
+        {
+            return Err(CoreError::UriAlreadyOpen(new_uri));
+        }
+
+        let buf = self
+            .buffers
+            .get_mut(&buffer_id)
+            .ok_or(CoreError::BufferNotFound(buffer_id))?;
+
+        buf.set_language(language_id.and_then(SyntaxLanguage::from_id))?;
+        if old_uri != new_uri {
+            self.uri_index.remove(&old_uri);
+            buf.set_uri(new_uri.clone());
+            self.uri_index.insert(new_uri, buffer_id);
+        }
+        Ok(())
+    }
+
     pub fn open_buffer_with_language_id(
         &mut self,
         uri: Uri,
@@ -344,18 +410,7 @@ impl Workspace {
         base_revision: Option<BaseRevision>,
         language: Option<SyntaxLanguage>,
     ) -> Result<(BufferId, ViewId), CoreError> {
-        let buffer_id = if let Some(&existing_id) = self.uri_index.get(&uri) {
-            existing_id
-        } else {
-            let id = BufferId(self.next_buffer_id);
-            self.next_buffer_id = self.next_buffer_id.saturating_add(1);
-            let buf = Buffer::new(id, uri.clone(), text)
-                .with_base_revision(base_revision)
-                .with_language(language)?;
-            self.buffers.insert(id, buf);
-            self.uri_index.insert(uri, id);
-            id
-        };
+        let buffer_id = self.ensure_buffer(uri, text, base_revision, language)?;
 
         if let Some(active_id) = self.active_view_id()
             && let Some(active) = self.views.get_mut(&active_id)

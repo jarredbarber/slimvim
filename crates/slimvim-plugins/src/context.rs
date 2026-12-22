@@ -25,6 +25,18 @@ pub enum ViewAction {
         base_revision: Option<BaseRevision>,
         language_id: Option<String>,
     },
+    OpenInSplit {
+        direction: SplitDirection,
+        uri: Uri,
+        text: String,
+        base_revision: Option<BaseRevision>,
+        language_id: Option<String>,
+    },
+    RenameBufferUri {
+        buffer_id: BufferId,
+        new_uri: Uri,
+        language_id: Option<String>,
+    },
     JumpTo {
         target_view: Option<ViewId>,
         /// 0-based logical line index (clamped to valid buffer lines).

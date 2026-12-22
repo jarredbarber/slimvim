@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use slimvim_protocol::Uri;
 use thiserror::Error;
 
 /// Unique identifier for an open `Buffer` inside a `Workspace`.
@@ -109,4 +110,6 @@ pub enum CoreError {
     TabIndexOutOfBounds { index: usize, len: usize },
     #[error("cannot close the last remaining tab")]
     CannotCloseLastTab,
+    #[error("URI is already open in another buffer: {0}")]
+    UriAlreadyOpen(Uri),
 }

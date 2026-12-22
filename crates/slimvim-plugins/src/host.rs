@@ -1093,6 +1093,48 @@ impl HostBootstrap {
                     }
                     opened_buffers.push(buffer_id);
                 }
+                ViewAction::OpenInSplit {
+                    direction,
+                    uri,
+                    text,
+                    base_revision,
+                    language_id,
+                } => {
+                    let buffer_id = self.state.workspace.ensure_buffer_with_language_id(
+                        uri.clone(),
+                        &text,
+                        base_revision.clone(),
+                        language_id.as_deref(),
+                    )?;
+                    if let Some(target) = self.state.workspace.active_view_id() {
+                        let new_view_id = self.state.workspace.split_view(
+                            target,
+                            direction,
+                            Some(buffer_id),
+                        )?;
+                        self.apply_config_viewport_options_to_view(new_view_id);
+                    } else {
+                        let (_buf_id, view_id) = self.state.workspace.open_buffer_with_language_id(
+                            uri,
+                            &text,
+                            base_revision,
+                            language_id.as_deref(),
+                        )?;
+                        self.apply_config_viewport_options_to_view(view_id);
+                    }
+                    opened_buffers.push(buffer_id);
+                }
+                ViewAction::RenameBufferUri {
+                    buffer_id,
+                    new_uri,
+                    language_id,
+                } => {
+                    self.state.workspace.rename_buffer_uri(
+                        buffer_id,
+                        new_uri,
+                        language_id.as_deref(),
+                    )?;
+                }
                 ViewAction::JumpTo {
                     target_view,
                     line,
