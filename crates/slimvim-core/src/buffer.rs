@@ -96,6 +96,10 @@ impl Buffer {
         &self.uri
     }
 
+    pub fn set_uri(&mut self, uri: Uri) {
+        self.uri = uri;
+    }
+
     #[must_use]
     pub const fn rope(&self) -> &Rope {
         &self.rope

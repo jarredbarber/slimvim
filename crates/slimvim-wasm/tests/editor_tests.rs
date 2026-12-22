@@ -2542,3 +2542,101 @@ fn editor_engine_ex_aliases_open_overlays_set_colorscheme_and_sync_rnu() {
     assert_eq!(engine.active_viewport().unwrap().scrolloff, 3);
     assert_eq!(engine.ui_settings().scrolloff, 3);
 }
+
+#[test]
+fn editor_engine_readonly_blocks_write_with_path_and_saveas_ex_commands() {
+    let primary = load_primary_font();
+    let mut engine = EditorEngine::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    engine.set_workspace_root("file:///workspace").unwrap();
+    engine.open_document("mem://untitled-1", "draft", None, None).unwrap();
+    let _ = engine.drain_system_requests();
+
+    engine.set_read_only(true);
+
+    for ex_cmd in ["w foo.txt", "wq foo.txt", "saveas foo.txt"] {
+        assert!(
+            !engine
+                .dispatch_command("vim.ex", &[ex_cmd.to_owned()], 50.0)
+                .unwrap(),
+            "vim.ex '{ex_cmd}' must be blocked in read-only mode"
+        );
+        assert!(engine.drain_system_requests().is_empty());
+
+        // Also verify submitting through CommandLine overlay is blocked on Enter
+        type_ex_keys(&mut engine, &format!(":{ex_cmd}\n"), 100.0);
+        assert!(engine.drain_system_requests().is_empty());
+        // Escape out of command line if Enter was blocked
+        type_ex_keys(&mut engine, "\x1b", 200.0);
+    }
+}
+
+#[test]
+fn editor_engine_saving_dirty_mem_buffer_clears_old_wal_uri() {
+    let primary = load_primary_font();
+    let mut engine = EditorEngine::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    engine.set_workspace_root("file:///workspace").unwrap();
+    engine
+        .open_document("mem://untitled-1", "", None, None)
+        .unwrap();
+    let _ = engine.drain_system_requests();
+
+    // Edit the mem:// buffer so it becomes dirty and emits WAL snapshot+tx
+    type_ex_keys(&mut engine, "ihello\x1b", 10.0);
+    assert!(engine.pending_wal_op_count() > 0);
+    while engine.pop_wal_op().is_some() {}
+
+    // Save to disk via `:w saved.rs`
+    type_ex_keys(&mut engine, ":w saved.rs\n", 100.0);
+    let reqs = engine.drain_system_requests();
+    assert_eq!(reqs.len(), 1);
+    let req = reqs.first().unwrap();
+    let saved_uri = Uri::parse("file:///workspace/saved.rs").unwrap();
+    let rev1 = BaseRevision::new(5, "h1");
+    let resp = SystemResponseEnvelope::new(
+        Some(req.id.clone()),
+        SystemResponse::WriteCasOk {
+            uri: saved_uri.clone(),
+            base_revision: rev1.clone(),
+            metadata: FileMetadata {
+                uri: saved_uri,
+                byte_len: 5,
+                modified_unix_ms: None,
+                base_revision: Some(rev1),
+                is_dir: false,
+                readonly: false,
+            },
+        },
+    );
+    engine
+        .handle_system_response_json(&serde_json::to_string(&resp).unwrap())
+        .unwrap();
+
+    let mut clear_ops = Vec::new();
+    while let Some(op) = engine.pop_wal_op() {
+        clear_ops.push((op.kind, op.uri));
+    }
+    assert!(
+        clear_ops
+            .iter()
+            .any(|(kind, uri)| *kind == "clear" && uri == "mem://untitled-1"),
+        "expected WAL clear op for old mem://untitled-1 URI, got: {clear_ops:?}"
+    );
+    assert_eq!(engine.active_uri().as_deref(), Some("file:///workspace/saved.rs"));
+
+    // `conflict.save` on a mem:// buffer returns E32 status message
+    type_ex_keys(&mut engine, ":enew\n", 200.0);
+    assert!(
+        engine
+            .active_uri()
+            .as_deref()
+            .is_some_and(|u| u.starts_with("mem://untitled-"))
+    );
+    engine
+        .dispatch_conflict_command("conflict.save", &[])
+        .unwrap();
+    assert_eq!(
+        engine.status_message(),
+        Some("E32: No file name (use :w <path>)")
+    );
+    assert!(engine.drain_system_requests().is_empty());
+}

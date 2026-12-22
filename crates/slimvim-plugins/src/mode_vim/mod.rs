@@ -72,7 +72,7 @@ use slimvim_core::{
     TransactionReceipt, ViewId, Viewport, Workspace, clamp_byte_to_char_boundary, next_char_byte,
     prev_char_byte,
 };
-use slimvim_protocol::{RequestId, SystemRequest, SystemResponse, Uri};
+use slimvim_protocol::{ErrorCode, RequestId, SystemRequest, SystemResponse, Uri};
 use text_object::{resolve_paragraph_lines, resolve_text_object};
 
 const CMDLINE_OVERLAY_ID: &str = "mode_vim.cmdline";
@@ -350,6 +350,7 @@ struct PendingWrite {
     request_id: RequestId,
     buffer_id: BufferId,
     view_id: Option<ViewId>,
+    target_uri: Uri,
     close_on_ok: bool,
 }
 
@@ -436,6 +437,7 @@ pub struct ModeVimPlugin {
     block_dollar: bool,
     block_insert: Option<BlockInsertSession>,
     last_active_view_buffer: Option<(ViewId, BufferId)>,
+    untitled_counter: u64,
 }
 
 impl Default for ModeVimPlugin {
@@ -478,6 +480,7 @@ impl ModeVimPlugin {
             block_dollar: false,
             block_insert: None,
             last_active_view_buffer: None,
+            untitled_counter: 1,
         }
     }
 
@@ -1003,10 +1006,18 @@ impl ModeVimPlugin {
     fn execute_ex_command(&mut self, cmd: &ExCommand, ctx: &mut PluginContext<'_>) {
         match cmd {
             ExCommand::Noop => {}
-            ExCommand::Write => self.start_write_cas(false, ctx),
-            ExCommand::WriteQuit => self.start_write_cas(true, ctx),
+            ExCommand::Write { path } => self.start_write_cas(path.as_deref(), false, ctx),
+            ExCommand::WriteQuit { path } => self.start_write_cas(path.as_deref(), true, ctx),
+            ExCommand::SaveAs { path } => self.start_write_cas(Some(path), false, ctx),
             ExCommand::Quit { force } => self.handle_quit(*force, ctx),
             ExCommand::Edit { path } => self.start_read_path(path, ctx),
+            ExCommand::Enew { force } => self.handle_enew(*force, ctx),
+            ExCommand::New { path } => {
+                self.handle_split_new(SplitDirection::Horizontal, path.as_deref(), ctx);
+            }
+            ExCommand::Vnew { path } => {
+                self.handle_split_new(SplitDirection::Vertical, path.as_deref(), ctx);
+            }
             ExCommand::Split { direction, path } => {
                 ctx.queue_view_action(ViewAction::Split {
                     target_view: None,
@@ -1668,24 +1679,127 @@ impl ModeVimPlugin {
         }
     }
 
-    fn start_write_cas(&mut self, close_on_ok: bool, ctx: &mut PluginContext<'_>) {
+    fn next_untitled_uri(&mut self, ws: &Workspace) -> Option<Uri> {
+        loop {
+            let n = self.untitled_counter;
+            self.untitled_counter = self.untitled_counter.saturating_add(1);
+            let uri = Uri::mem(&format!("untitled-{n}")).ok()?;
+            if ws.buffer_id_for_uri(&uri).is_none() {
+                return Some(uri);
+            }
+        }
+    }
+
+    fn handle_enew(&mut self, force: bool, ctx: &mut PluginContext<'_>) {
+        if !force
+            && let Some(view) = ctx.active_view()
+            && let Some(buf) = ctx.workspace().buffer(view.buffer_id)
+            && buf.is_dirty()
+            && !another_view_displays_buffer(ctx.workspace(), view.id, buf.id())
+        {
+            ctx.set_status_message(Some(
+                "E37: No write since last change (add ! to override)".to_owned(),
+            ));
+            return;
+        }
+        let Some(uri) = self.next_untitled_uri(ctx.workspace()) else {
+            return;
+        };
+        ctx.queue_view_action(ViewAction::Open {
+            uri,
+            text: String::new(),
+            base_revision: None,
+            language_id: None,
+        });
+        ctx.set_status_message(Some("New buffer".to_owned()));
+    }
+
+    fn handle_split_new(
+        &mut self,
+        direction: SplitDirection,
+        path: Option<&str>,
+        ctx: &mut PluginContext<'_>,
+    ) {
+        if let Some(target_path) = path {
+            ctx.queue_view_action(ViewAction::Split {
+                target_view: None,
+                direction,
+                buffer_id: None,
+            });
+            self.start_read_path(target_path, ctx);
+        } else {
+            let Some(uri) = self.next_untitled_uri(ctx.workspace()) else {
+                return;
+            };
+            ctx.queue_view_action(ViewAction::OpenInSplit {
+                direction,
+                uri,
+                text: String::new(),
+                base_revision: None,
+                language_id: None,
+            });
+            ctx.set_status_message(Some("New buffer".to_owned()));
+        }
+    }
+
+    fn start_write_cas(
+        &mut self,
+        target_path: Option<&str>,
+        close_on_ok: bool,
+        ctx: &mut PluginContext<'_>,
+    ) {
         let Some(view) = ctx.active_view() else {
             return;
         };
         let Some(buf) = ctx.workspace().buffer(view.buffer_id) else {
             return;
         };
-        if buf.uri().is_mem() {
-            ctx.set_status_message(Some(format!("Cannot write mem:// buffer {}", buf.uri())));
-            return;
-        }
+        let (target_uri, expected_base) = match target_path {
+            None => {
+                if buf.uri().is_mem() {
+                    ctx.set_status_message(Some("E32: No file name (use :w <path>)".to_owned()));
+                    return;
+                }
+                (buf.uri().clone(), buf.base_revision().cloned())
+            }
+            Some(raw) => {
+                let resolved = match resolve_path_to_uri(
+                    raw,
+                    Some(buf.uri()),
+                    self.workspace_root.as_ref(),
+                ) {
+                    Ok(uri) => uri,
+                    Err(err) => {
+                        ctx.set_status_message(Some(format!("Invalid path '{raw}': {err}")));
+                        return;
+                    }
+                };
+                if resolved.is_mem() {
+                    ctx.set_status_message(Some("E32: No file name (use :w <path>)".to_owned()));
+                    return;
+                }
+                if resolved != *buf.uri()
+                    && ctx.workspace().buffer_id_for_uri(&resolved).is_some()
+                {
+                    ctx.set_status_message(Some(format!(
+                        "E139: File is loaded in another buffer: {}",
+                        resolved.path()
+                    )));
+                    return;
+                }
+                let base = if resolved == *buf.uri() {
+                    buf.base_revision().cloned()
+                } else {
+                    None
+                };
+                (resolved, base)
+            }
+        };
         let buffer_id = buf.id();
         let view_id = view.id;
-        let uri = buf.uri().clone();
-        let expected_base = buf.base_revision().cloned();
         let content = buf.text();
         let request_id = ctx.send_system_request(SystemRequest::WriteCas {
-            uri,
+            uri: target_uri.clone(),
             expected_base,
             content,
         });
@@ -1693,6 +1807,7 @@ impl ModeVimPlugin {
             request_id,
             buffer_id,
             view_id: Some(view_id),
+            target_uri,
             close_on_ok,
         });
     }
@@ -5477,8 +5592,25 @@ impl ModeVimPlugin {
                 }
                 PluginDispatch::Pass
             }
+            "vim.ex_prefill" => {
+                self.clear_pending(ctx);
+                if self.mode == VimMode::Insert {
+                    self.finish_insert_session();
+                    self.repeat.clear_session();
+                }
+                self.cmdline_input = args.first().cloned().unwrap_or_default();
+                self.cmdline_kind = CmdlineKind::Ex;
+                self.transition_mode(VimMode::Command, ctx);
+                self.open_cmdline_overlay(":", "Command", ctx);
+                PluginDispatch::Handled
+            }
             "vim.write" | "w" => {
-                self.execute_ex_command(&ExCommand::Write, ctx);
+                self.execute_ex_command(
+                    &ExCommand::Write {
+                        path: args.first().cloned(),
+                    },
+                    ctx,
+                );
                 PluginDispatch::Handled
             }
             "vim.quit" | "q" => {
@@ -5486,7 +5618,45 @@ impl ModeVimPlugin {
                 PluginDispatch::Handled
             }
             "vim.write_quit" | "wq" => {
-                self.execute_ex_command(&ExCommand::WriteQuit, ctx);
+                self.execute_ex_command(
+                    &ExCommand::WriteQuit {
+                        path: args.first().cloned(),
+                    },
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            "vim.saveas" | "saveas" => {
+                let Some(path) = args.first() else {
+                    return PluginDispatch::Pass;
+                };
+                self.execute_ex_command(
+                    &ExCommand::SaveAs { path: path.clone() },
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            "vim.enew" | "enew" => {
+                let force = args.first().is_some_and(|a| a == "!" || a == "force");
+                self.execute_ex_command(&ExCommand::Enew { force }, ctx);
+                PluginDispatch::Handled
+            }
+            "vim.new" | "new" => {
+                self.execute_ex_command(
+                    &ExCommand::New {
+                        path: args.first().cloned(),
+                    },
+                    ctx,
+                );
+                PluginDispatch::Handled
+            }
+            "vim.vnew" | "vnew" => {
+                self.execute_ex_command(
+                    &ExCommand::Vnew {
+                        path: args.first().cloned(),
+                    },
+                    ctx,
+                );
                 PluginDispatch::Handled
             }
             "vim.edit" | "e" => {
@@ -6210,19 +6380,29 @@ impl Plugin for ModeVimPlugin {
                 base_revision,
                 ..
             } => {
-                let Some(idx) = self
-                    .pending_writes
-                    .iter()
-                    .position(|w| id.is_some_and(|rid| &w.request_id == rid))
-                else {
+                let Some(idx) = self.pending_writes.iter().position(|w| {
+                    id.is_some_and(|rid| &w.request_id == rid)
+                        || (id.is_none() && &w.target_uri == uri)
+                }) else {
                     return;
                 };
                 let pending = self.pending_writes.remove(idx);
-                let target_buf = ctx
-                    .workspace()
-                    .buffer_id_for_uri(uri)
-                    .unwrap_or(pending.buffer_id);
-                if ctx.workspace().buffer(target_buf).is_some() {
+                let target_buf = if ctx.workspace().buffer(pending.buffer_id).is_some() {
+                    pending.buffer_id
+                } else if let Some(by_uri) = ctx.workspace().buffer_id_for_uri(uri) {
+                    by_uri
+                } else {
+                    return;
+                };
+                if let Some(buf) = ctx.workspace().buffer(target_buf) {
+                    if buf.uri() != uri {
+                        let language_id = infer_language_id(uri.path()).map(str::to_owned);
+                        ctx.queue_view_action(ViewAction::RenameBufferUri {
+                            buffer_id: target_buf,
+                            new_uri: uri.clone(),
+                            language_id,
+                        });
+                    }
                     let tx = Transaction::builder(target_buf)
                         .origin(self.origin())
                         .record_undo(false)
@@ -6246,11 +6426,10 @@ impl Plugin for ModeVimPlugin {
                 }
             }
             SystemResponse::WriteCasConflict(conflict) => {
-                let Some(idx) = self
-                    .pending_writes
-                    .iter()
-                    .position(|w| id.is_some_and(|rid| &w.request_id == rid))
-                else {
+                let Some(idx) = self.pending_writes.iter().position(|w| {
+                    id.is_some_and(|rid| &w.request_id == rid)
+                        || (id.is_none() && w.target_uri == conflict.uri)
+                }) else {
                     return;
                 };
                 self.pending_writes.remove(idx);
@@ -6367,7 +6546,23 @@ impl Plugin for ModeVimPlugin {
                         .iter()
                         .position(|r| &r.request_id == rid)
                     {
-                        self.pending_reads.remove(idx);
+                        let pending = self.pending_reads.remove(idx);
+                        if err.code == ErrorCode::NotFound {
+                            if let Some((vid, from_uri, from_byte)) = pending.record_jump_from {
+                                self.nav.record_jump(vid, from_uri, from_byte);
+                            }
+                            let language_id =
+                                infer_language_id(pending.uri.path()).map(str::to_owned);
+                            let status_path = pending.uri.path().to_owned();
+                            ctx.queue_view_action(ViewAction::Open {
+                                uri: pending.uri,
+                                text: String::new(),
+                                base_revision: None,
+                                language_id,
+                            });
+                            ctx.set_status_message(Some(format!("\"{status_path}\" [New File]")));
+                            return;
+                        }
                         matched = true;
                     }
                     if let Some(idx) = self

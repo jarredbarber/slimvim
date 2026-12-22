@@ -294,7 +294,11 @@ impl ConflictPlugin {
         };
 
         if !target_uri.is_file() {
-            let msg = format!("Cannot save non-file buffer {target_uri}");
+            let msg = if target_uri.is_mem() {
+                "E32: No file name (use :w <path>)".to_owned()
+            } else {
+                format!("Cannot save non-file buffer {target_uri}")
+            };
             self.lock_state().push_notice(
                 ErrorCode::InvalidRequest,
                 msg.clone(),

@@ -2208,8 +2208,9 @@ fn inject_workspace_root_settings(cfg: &mut ConfigFile, root_uri: &str) {
 fn is_ex_command_mutating(raw: &str) -> bool {
     matches!(
         ExCommand::parse(raw),
-        ExCommand::Write
-            | ExCommand::WriteQuit
+        ExCommand::Write { .. }
+            | ExCommand::WriteQuit { .. }
+            | ExCommand::SaveAs { .. }
             | ExCommand::Substitute { .. }
             | ExCommand::RepeatSubstitute { .. }
             | ExCommand::Global { .. }

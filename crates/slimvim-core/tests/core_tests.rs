@@ -1381,3 +1381,44 @@ fn replace_or_open_buffer_resets_scroll_offsets_on_reused_view() {
     assert_eq!(view.viewport.scroll_line, 0);
     assert_eq!(view.viewport.scroll_col, 0);
 }
+
+#[test]
+fn rename_buffer_uri_and_ensure_buffer() {
+    let mut ws = Workspace::new();
+    let mem_uri = Uri::mem("untitled-1").unwrap_or_else(|e| panic!("mem uri: {e}"));
+    let file_uri = Uri::parse("file:///tmp/hello.rs").unwrap_or_else(|e| panic!("file uri: {e}"));
+    let other_uri = Uri::parse("file:///tmp/other.txt").unwrap_or_else(|e| panic!("other uri: {e}"));
+
+    let (buf1, v1) = ws
+        .open_buffer(mem_uri.clone(), "fn main() {}\n", None, None)
+        .unwrap_or_else(|e| panic!("open: {e}"));
+    assert!(ws.buffer(buf1).is_some_and(|b| b.syntax().is_none()));
+
+    // ensure_buffer creates a detached buffer without altering v1's buffer
+    let buf2 = ws
+        .ensure_buffer(other_uri.clone(), "other", None, None)
+        .unwrap_or_else(|e| panic!("ensure: {e}"));
+    assert_ne!(buf1, buf2);
+    assert_eq!(ws.view(v1).map(|v| v.buffer_id), Some(buf1));
+    assert_eq!(ws.buffer_id_for_uri(&other_uri), Some(buf2));
+
+    // Cannot rename buf1 onto a URI already owned by buf2
+    let dup_err = ws.rename_buffer_uri(buf1, other_uri.clone(), None);
+    assert!(matches!(dup_err, Err(CoreError::UriAlreadyOpen(u)) if u == other_uri));
+    assert_eq!(ws.buffer_id_for_uri(&mem_uri), Some(buf1));
+
+    // Missing buffer returns BufferNotFound
+    assert!(matches!(
+        ws.rename_buffer_uri(BufferId(999), file_uri.clone(), None),
+        Err(CoreError::BufferNotFound(BufferId(999)))
+    ));
+
+    // Rename mem_uri -> file_uri with language_id="rust" updates uri_index, buffer.uri(), and syntax
+    ws.rename_buffer_uri(buf1, file_uri.clone(), Some("rust"))
+        .unwrap_or_else(|e| panic!("rename: {e}"));
+    assert_eq!(ws.buffer_id_for_uri(&mem_uri), None);
+    assert_eq!(ws.buffer_id_for_uri(&file_uri), Some(buf1));
+    let buf = ws.buffer(buf1).unwrap_or_else(|| panic!("buf1 missing"));
+    assert_eq!(buf.uri(), &file_uri);
+    assert!(buf.syntax().is_some());
+}

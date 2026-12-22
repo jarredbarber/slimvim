@@ -4640,3 +4640,411 @@ fn ex_command_aliases_parse_and_viewport_options_sync() {
             .is_some_and(|v| !v.viewport.relativenumber)
     );
 }
+
+#[test]
+fn new_buffer_commands_enew_new_vnew_and_edit_nonexistent() {
+    assert_eq!(ExCommand::parse(":ene"), ExCommand::Enew { force: false });
+    assert_eq!(ExCommand::parse(":enew"), ExCommand::Enew { force: false });
+    assert_eq!(ExCommand::parse(":ene!"), ExCommand::Enew { force: true });
+    assert_eq!(ExCommand::parse(":enew!"), ExCommand::Enew { force: true });
+    assert_eq!(ExCommand::parse(":new"), ExCommand::New { path: None });
+    assert_eq!(
+        ExCommand::parse(":new foo.rs"),
+        ExCommand::New {
+            path: Some("foo.rs".to_owned())
+        }
+    );
+    assert_eq!(ExCommand::parse(":vne"), ExCommand::Vnew { path: None });
+    assert_eq!(ExCommand::parse(":vnew"), ExCommand::Vnew { path: None });
+    assert_eq!(
+        ExCommand::parse(":vnew bar.ts"),
+        ExCommand::Vnew {
+            path: Some("bar.ts".to_owned())
+        }
+    );
+
+    let base_uri = Uri::parse("file:///workspace/init.txt").unwrap_or_else(|e| panic!("uri: {e}"));
+    let mut host = setup_host_with_text(base_uri.clone(), "initial");
+
+    // `:enew` on clean buffer opens mem://untitled-1
+    type_str(&mut host, ":enew\n", 10);
+    let u1 = Uri::mem("untitled-1").unwrap_or_else(|e| panic!("u1: {e}"));
+    assert_eq!(
+        host.workspace()
+            .active_view()
+            .and_then(|v| host.workspace().buffer(v.buffer_id))
+            .map(|b| b.uri()),
+        Some(&u1)
+    );
+    assert_eq!(active_text(&host), "");
+    assert_eq!(host.status_message(), Some("New buffer"));
+
+    // Dirty the buffer; `:enew` without `!` must be blocked with E37
+    type_str(&mut host, "iunsaved\x1b", 40);
+    assert!(
+        host.workspace()
+            .active_view()
+            .and_then(|v| host.workspace().buffer(v.buffer_id))
+            .is_some_and(Buffer::is_dirty)
+    );
+    type_str(&mut host, ":enew\n", 70);
+    assert_eq!(
+        host.workspace()
+            .active_view()
+            .and_then(|v| host.workspace().buffer(v.buffer_id))
+            .map(|b| b.uri()),
+        Some(&u1)
+    );
+    assert_eq!(
+        host.status_message(),
+        Some("E37: No write since last change (add ! to override)")
+    );
+
+    // `:enew!` overrides dirty check and opens mem://untitled-2
+    type_str(&mut host, ":enew!\n", 100);
+    let u2 = Uri::mem("untitled-2").unwrap_or_else(|e| panic!("u2: {e}"));
+    assert_eq!(
+        host.workspace()
+            .active_view()
+            .and_then(|v| host.workspace().buffer(v.buffer_id))
+            .map(|b| b.uri()),
+        Some(&u2)
+    );
+
+    // `:new` creates a split with mem://untitled-3 without clobbering the previous view's buffer
+    let prev_view = host.workspace().active_view_id().unwrap_or_else(|| panic!("active view"));
+    type_str(&mut host, ":new\n", 130);
+    let u3 = Uri::mem("untitled-3").unwrap_or_else(|e| panic!("u3: {e}"));
+    let new_view = host.workspace().active_view_id().unwrap_or_else(|| panic!("new view"));
+    assert_ne!(new_view, prev_view);
+    assert_eq!(
+        host.workspace()
+            .view(prev_view)
+            .and_then(|v| host.workspace().buffer(v.buffer_id))
+            .map(|b| b.uri()),
+        Some(&u2)
+    );
+    assert_eq!(
+        host.workspace()
+            .view(new_view)
+            .and_then(|v| host.workspace().buffer(v.buffer_id))
+            .map(|b| b.uri()),
+        Some(&u3)
+    );
+
+    // `:vnew` creates a vertical split with mem://untitled-4
+    type_str(&mut host, ":vnew\n", 160);
+    let u4 = Uri::mem("untitled-4").unwrap_or_else(|e| panic!("u4: {e}"));
+    assert_eq!(
+        host.workspace()
+            .active_view()
+            .and_then(|v| host.workspace().buffer(v.buffer_id))
+            .map(|b| b.uri()),
+        Some(&u4)
+    );
+    assert_eq!(host.workspace().view_count(), 3);
+
+    // `:e /workspace/fresh.rs` where file does not exist on disk -> ErrorCode::NotFound opens clean empty buffer
+    type_str(&mut host, ":e /workspace/fresh.rs\n", 200);
+    let reqs = host.drain_system_requests();
+    assert_eq!(reqs.len(), 1);
+    let read_req = reqs.first().unwrap_or_else(|| panic!("read req"));
+    let fresh_uri = Uri::parse("file:///workspace/fresh.rs").unwrap_or_else(|e| panic!("fresh: {e}"));
+    assert!(matches!(
+        &read_req.request,
+        SystemRequest::Read { uri } if uri == &fresh_uri
+    ));
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(read_req.id.clone()),
+            SystemResponse::Error(slimvim_protocol::ProtocolError {
+                code: slimvim_protocol::ErrorCode::NotFound,
+                message: "not found".to_owned(),
+                retryable: false,
+            }),
+        ),
+        240,
+    )
+    .unwrap_or_else(|e| panic!("notfound resp: {e}"));
+
+    let fresh_buf = host
+        .workspace()
+        .active_view()
+        .and_then(|v| host.workspace().buffer(v.buffer_id))
+        .unwrap_or_else(|| panic!("fresh buf"));
+    assert_eq!(fresh_buf.uri(), &fresh_uri);
+    assert!(!fresh_buf.is_dirty());
+    assert_eq!(fresh_buf.text(), "");
+    assert_eq!(fresh_buf.base_revision(), None);
+    assert!(fresh_buf.syntax().is_some());
+    assert_eq!(host.status_message(), Some("\"/workspace/fresh.rs\" [New File]"));
+
+    // `:vnew /workspace/split_new.rs` splits and handles NotFound
+    let before_vnew_view = host.workspace().active_view_id().unwrap_or_else(|| panic!("v"));
+    type_str(&mut host, ":vnew /workspace/split_new.rs\n", 280);
+    let vnew_view = host.workspace().active_view_id().unwrap_or_else(|| panic!("v2"));
+    assert_ne!(vnew_view, before_vnew_view);
+    assert_eq!(
+        host.workspace()
+            .view(before_vnew_view)
+            .and_then(|v| host.workspace().buffer(v.buffer_id))
+            .map(|b| b.uri()),
+        Some(&fresh_uri)
+    );
+    let vnew_reqs = host.drain_system_requests();
+    assert_eq!(vnew_reqs.len(), 1);
+    let vnew_req = vnew_reqs.first().unwrap_or_else(|| panic!("vnew req"));
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(vnew_req.id.clone()),
+            SystemResponse::Error(slimvim_protocol::ProtocolError {
+                code: slimvim_protocol::ErrorCode::NotFound,
+                message: "missing".to_owned(),
+                retryable: false,
+            }),
+        ),
+        310,
+    )
+    .unwrap_or_else(|e| panic!("vnew notfound: {e}"));
+    let split_new_uri =
+        Uri::parse("file:///workspace/split_new.rs").unwrap_or_else(|e| panic!("split_new: {e}"));
+    assert_eq!(
+        host.workspace()
+            .view(vnew_view)
+            .and_then(|v| host.workspace().buffer(v.buffer_id))
+            .map(|b| b.uri()),
+        Some(&split_new_uri)
+    );
+}
+
+#[test]
+fn write_path_saveas_reanchors_mem_buffer_and_ex_prefill() {
+    assert_eq!(
+        ExCommand::parse(":w out.rs"),
+        ExCommand::Write {
+            path: Some("out.rs".to_owned())
+        }
+    );
+    assert_eq!(
+        ExCommand::parse(":write out.rs"),
+        ExCommand::Write {
+            path: Some("out.rs".to_owned())
+        }
+    );
+    assert_eq!(
+        ExCommand::parse(":wq out.rs"),
+        ExCommand::WriteQuit {
+            path: Some("out.rs".to_owned())
+        }
+    );
+    assert_eq!(
+        ExCommand::parse(":sav copy.rs"),
+        ExCommand::SaveAs {
+            path: "copy.rs".to_owned()
+        }
+    );
+    assert_eq!(
+        ExCommand::parse(":saveas copy.rs"),
+        ExCommand::SaveAs {
+            path: "copy.rs".to_owned()
+        }
+    );
+
+    let mem_uri = Uri::mem("untitled-1").unwrap_or_else(|e| panic!("mem: {e}"));
+    let mut host = setup_host_with_text(mem_uri.clone(), "");
+    let mut cfg = ConfigFile::default();
+    cfg.plugin_settings.insert(
+        "mode_vim".to_owned(),
+        serde_json::json!({ "workspace_root": "file:///workspace" }),
+    );
+    host.apply_config(cfg, 1)
+        .unwrap_or_else(|e| panic!("apply config: {e}"));
+
+    type_str(&mut host, "ifn main() {}\x1b", 10);
+
+    // `:w` without path on mem:// shows E32 and sends no WriteCas
+    type_str(&mut host, ":w\n", 40);
+    assert!(host.drain_system_requests().is_empty());
+    assert_eq!(
+        host.status_message(),
+        Some("E32: No file name (use :w <path>)")
+    );
+
+    // `vim.ex_prefill` opens command line pre-populated with "w "
+    host.dispatch_command("vim.ex_prefill", &["w ".to_owned()], 60)
+        .unwrap_or_else(|e| panic!("ex_prefill: {e}"));
+    assert_eq!(host.active_mode(), "command");
+    let ov = host.active_overlay().unwrap_or_else(|| panic!("overlay"));
+    assert_eq!(ov.prompt, ":");
+    assert_eq!(ov.input, "w ");
+
+    // Completing the path with `out.rs\n` writes to file:///workspace/out.rs
+    type_str(&mut host, "out.rs\n", 80);
+    let reqs = host.drain_system_requests();
+    assert_eq!(reqs.len(), 1);
+    let req = reqs.first().unwrap_or_else(|| panic!("write req"));
+    let out_uri = Uri::parse("file:///workspace/out.rs").unwrap_or_else(|e| panic!("out: {e}"));
+    assert!(matches!(
+        &req.request,
+        SystemRequest::WriteCas {
+            uri,
+            expected_base: None,
+            content
+        } if uri == &out_uri && content == "fn main() {}"
+    ));
+
+    let rev1 = BaseRevision::new(12, "hash1");
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(req.id.clone()),
+            SystemResponse::WriteCasOk {
+                uri: out_uri.clone(),
+                base_revision: rev1.clone(),
+                metadata: FileMetadata {
+                    uri: out_uri.clone(),
+                    byte_len: 12,
+                    modified_unix_ms: None,
+                    base_revision: Some(rev1.clone()),
+                    is_dir: false,
+                    readonly: false,
+                },
+            },
+        ),
+        120,
+    )
+    .unwrap_or_else(|e| panic!("write ok: {e}"));
+
+    assert_eq!(host.workspace().buffer_id_for_uri(&mem_uri), None);
+    let out_buf_id = host
+        .workspace()
+        .buffer_id_for_uri(&out_uri)
+        .unwrap_or_else(|| panic!("out_uri not indexed"));
+    let out_buf = host
+        .workspace()
+        .buffer(out_buf_id)
+        .unwrap_or_else(|| panic!("out_buf missing"));
+    assert_eq!(out_buf.uri(), &out_uri);
+    assert!(!out_buf.is_dirty());
+    assert_eq!(out_buf.base_revision(), Some(&rev1));
+    assert!(out_buf.syntax().is_some());
+
+    // Subsequent `:w` uses the new URI and new BaseRevision
+    type_str(&mut host, "A;\x1b:w\n", 150);
+    let reqs2 = host.drain_system_requests();
+    assert_eq!(reqs2.len(), 1);
+    let req2 = reqs2.first().unwrap_or_else(|| panic!("write req2"));
+    assert!(matches!(
+        &req2.request,
+        SystemRequest::WriteCas {
+            uri,
+            expected_base: Some(base),
+            content
+        } if uri == &out_uri && base == &rev1 && content == "fn main() {};"
+    ));
+
+    let rev2 = BaseRevision::new(13, "hash2");
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(req2.id.clone()),
+            SystemResponse::WriteCasOk {
+                uri: out_uri.clone(),
+                base_revision: rev2.clone(),
+                metadata: FileMetadata {
+                    uri: out_uri.clone(),
+                    byte_len: 13,
+                    modified_unix_ms: None,
+                    base_revision: Some(rev2.clone()),
+                    is_dir: false,
+                    readonly: false,
+                },
+            },
+        ),
+        180,
+    )
+    .unwrap_or_else(|e| panic!("write ok2: {e}"));
+
+    // `:saveas copy.txt` writes with expected_base: None and re-anchors buffer URI
+    type_str(&mut host, ":saveas copy.txt\n", 210);
+    let reqs3 = host.drain_system_requests();
+    assert_eq!(reqs3.len(), 1);
+    let req3 = reqs3.first().unwrap_or_else(|| panic!("saveas req"));
+    let copy_uri = Uri::parse("file:///workspace/copy.txt").unwrap_or_else(|e| panic!("copy: {e}"));
+    assert!(matches!(
+        &req3.request,
+        SystemRequest::WriteCas {
+            uri,
+            expected_base: None,
+            content
+        } if uri == &copy_uri && content == "fn main() {};"
+    ));
+
+    let rev3 = BaseRevision::new(13, "hash3");
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(req3.id.clone()),
+            SystemResponse::WriteCasOk {
+                uri: copy_uri.clone(),
+                base_revision: rev3.clone(),
+                metadata: FileMetadata {
+                    uri: copy_uri.clone(),
+                    byte_len: 13,
+                    modified_unix_ms: None,
+                    base_revision: Some(rev3.clone()),
+                    is_dir: false,
+                    readonly: false,
+                },
+            },
+        ),
+        240,
+    )
+    .unwrap_or_else(|e| panic!("saveas ok: {e}"));
+
+    assert_eq!(host.workspace().buffer_id_for_uri(&out_uri), None);
+    let copy_buf = host
+        .workspace()
+        .buffer(out_buf_id)
+        .unwrap_or_else(|| panic!("copy buf"));
+    assert_eq!(copy_buf.uri(), &copy_uri);
+    assert!(!copy_buf.is_dirty());
+    assert_eq!(copy_buf.base_revision(), Some(&rev3));
+
+    // `:wq out2.txt` on a split `mem://` buffer renames buffer, marks clean, and closes split
+    type_str(&mut host, ":new\n", 260);
+    assert_eq!(host.workspace().view_count(), 2);
+    type_str(&mut host, "isplit text\x1b:wq out2.txt\n", 290);
+    let reqs4 = host.drain_system_requests();
+    assert_eq!(reqs4.len(), 1);
+    let req4 = reqs4.first().unwrap_or_else(|| panic!("wq req4"));
+    let out2_uri = Uri::parse("file:///workspace/out2.txt").unwrap_or_else(|e| panic!("out2: {e}"));
+    let rev4 = BaseRevision::new(10, "hash4");
+    host.handle_system_response(
+        SystemResponseEnvelope::new(
+            Some(req4.id.clone()),
+            SystemResponse::WriteCasOk {
+                uri: out2_uri.clone(),
+                base_revision: rev4.clone(),
+                metadata: FileMetadata {
+                    uri: out2_uri.clone(),
+                    byte_len: 10,
+                    modified_unix_ms: None,
+                    base_revision: Some(rev4.clone()),
+                    is_dir: false,
+                    readonly: false,
+                },
+            },
+        ),
+        330,
+    )
+    .unwrap_or_else(|e| panic!("wq ok4: {e}"));
+    assert_eq!(host.workspace().view_count(), 1);
+    let out2_id = host
+        .workspace()
+        .buffer_id_for_uri(&out2_uri)
+        .unwrap_or_else(|| panic!("out2_uri missing"));
+    let out2_buf = host
+        .workspace()
+        .buffer(out2_id)
+        .unwrap_or_else(|| panic!("out2_buf missing"));
+    assert!(!out2_buf.is_dirty());
+    assert_eq!(out2_buf.base_revision(), Some(&rev4));
+}
