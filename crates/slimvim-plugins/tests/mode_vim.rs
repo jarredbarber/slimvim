@@ -4609,6 +4609,10 @@ fn ex_command_aliases_parse_and_viewport_options_sync() {
     assert_eq!(ExCommand::parse(":Ex"), ExCommand::Explore);
     assert_eq!(ExCommand::parse(":Explore"), ExCommand::Explore);
     assert_eq!(ExCommand::parse(":Settings"), ExCommand::Settings);
+    assert_eq!(ExCommand::parse(":Commands"), ExCommand::Commands);
+    assert_eq!(ExCommand::parse(":commands"), ExCommand::Commands);
+    assert_eq!(ExCommand::parse(":Palette"), ExCommand::Commands);
+    assert_eq!(ExCommand::parse(":palette"), ExCommand::Commands);
     assert_eq!(ExCommand::parse(":colorscheme"), ExCommand::Colorscheme(None));
     assert_eq!(
         ExCommand::parse(":colo tokyonight-night"),

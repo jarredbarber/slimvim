@@ -48,6 +48,10 @@ test('WebGL2View full desktop UX: Vim typing/operators, splits, pointer/wheel, s
     expect(toolbarBox).not.toBeNull();
     expect(toolbarBox!.height).toBeLessThanOrEqual(30);
     await expect(page.locator('#file-uri')).toHaveText('main.rs');
+    await expect(page.locator('#files-btn')).toHaveCount(0);
+    await expect(page.locator('#settings-btn')).toHaveCount(0);
+    await expect(page.locator('#view-toggle-btn')).toHaveCount(0);
+    await expect(page.locator('#save-btn')).toHaveCount(0);
     const fetchedFonts = await page.evaluate(() => window.__slimvim!.fontUrlsFetched());
     expect(fetchedFonts).toContain('/fonts/JetBrainsMono-Bold.ttf');
     expect(fetchedFonts).toContain('/fonts/JetBrainsMono-Italic.ttf');

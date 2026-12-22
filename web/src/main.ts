@@ -169,14 +169,10 @@ async function bootstrap(): Promise<void> {
   const appRoot = document.getElementById('app');
   const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
   const domTouchRoot = document.getElementById('dom-touch-root');
-  const viewToggleBtn = document.getElementById('view-toggle-btn') as HTMLButtonElement | null;
-  const filesBtn = document.getElementById('files-btn') as HTMLButtonElement | null;
   const fileUriEl = document.getElementById('file-uri');
   const dirtyBadgeEl = document.getElementById('dirty-badge');
   const readonlyBadgeEl = document.getElementById('readonly-badge');
   const wsStatusEl = document.getElementById('ws-status');
-  const settingsBtn = document.getElementById('settings-btn') as HTMLButtonElement | null;
-  const saveBtn = document.getElementById('save-btn') as HTMLButtonElement | null;
   const readonlyBannerEl = document.getElementById('readonly-banner');
   const takeoverBtn = document.getElementById('takeover-btn') as HTMLButtonElement | null;
   const recoveryBannerEl = document.getElementById('recovery-banner');
@@ -319,13 +315,6 @@ async function bootstrap(): Promise<void> {
     if (readonlyBadgeEl) readonlyBadgeEl.hidden = !readOnly;
     if (readonlyBannerEl) readonlyBannerEl.hidden = !readOnly;
     if (recoveryBannerEl) recoveryBannerEl.hidden = !recoveryActive;
-    if (viewToggleBtn) {
-      viewToggleBtn.textContent = activeViewKind === 'dom-touch' ? 'Desktop' : 'Touch';
-    }
-    if (saveBtn) {
-      const canSave = !readOnly && uri.startsWith('file://') && client.isConnected() && dirty;
-      saveBtn.disabled = !canSave;
-    }
     conflictModal.setReadOnly(readOnly);
   };
 
@@ -925,7 +914,21 @@ async function bootstrap(): Promise<void> {
       return false;
     }
     const uri = editor.active_uri();
-    if (!uri || !uri.startsWith('file://') || !client.isConnected()) {
+    if (!uri) {
+      return false;
+    }
+    if (uri.startsWith('mem://')) {
+      editor.apply_edit_intent(
+        JSON.stringify({ Command: { name: 'vim.ex_prefill', args: ['w '] } }),
+      );
+      flushPostDispatch();
+      scheduleRender();
+      if (activeViewKind === 'webgl2' || !editor.active_overlay_json()) {
+        focusActiveView();
+      }
+      return false;
+    }
+    if (!uri.startsWith('file://') || !client.isConnected()) {
       return false;
     }
     lastSaveOutcome.delete(uri);
@@ -1125,32 +1128,6 @@ async function bootstrap(): Promise<void> {
     },
   };
 
-  settingsBtn?.addEventListener('click', () => {
-    editor.apply_edit_intent(
-      JSON.stringify({ Command: { name: 'settings.toggle', args: [] } }),
-    );
-    flushPostDispatch();
-    scheduleRender();
-    if (activeViewKind === 'webgl2' || !editor.active_overlay_json()) {
-      focusActiveView();
-    }
-  });
-  saveBtn?.addEventListener('click', () => {
-    void saveActiveDocument();
-  });
-  viewToggleBtn?.addEventListener('click', () => {
-    setActiveViewKind(activeViewKind === 'dom-touch' ? 'webgl2' : 'dom-touch');
-  });
-  filesBtn?.addEventListener('click', () => {
-    editor.apply_edit_intent(
-      JSON.stringify({ Command: { name: 'file_browser.toggle', args: [] } }),
-    );
-    flushPostDispatch();
-    scheduleRender();
-    if (!editor.active_overlay_json()) {
-      focusActiveView();
-    }
-  });
   takeoverBtn?.addEventListener('click', () => {
     void performTakeOver();
   });

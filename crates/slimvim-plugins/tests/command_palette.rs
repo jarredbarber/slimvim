@@ -401,4 +401,21 @@ fn settings_live_adjust_omits_status_spam_and_oneshot_status_clears_on_next_acti
     assert_eq!(host.status_message(), Some("recording @a"));
     send_key(&mut host, char_chord('q'), 70);
     assert_eq!(host.status_message(), None);
+
+    // 4. `:Commands` and `:Palette` open the Command Palette overlay
+    host.dispatch_command("vim.ex", &["Commands".to_owned()], 80)
+        .unwrap_or_else(|e| panic!(":Commands: {e}"));
+    assert_eq!(
+        host.active_overlay().map(|o| o.id.as_str()),
+        Some(COMMAND_PALETTE_OVERLAY_ID)
+    );
+    send_key(&mut host, chord(KeyCode::Escape), 90);
+    assert!(host.active_overlay().is_none());
+
+    host.dispatch_command("vim.ex", &["Palette".to_owned()], 100)
+        .unwrap_or_else(|e| panic!(":Palette: {e}"));
+    assert_eq!(
+        host.active_overlay().map(|o| o.id.as_str()),
+        Some(COMMAND_PALETTE_OVERLAY_ID)
+    );
 }

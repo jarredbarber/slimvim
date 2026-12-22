@@ -1235,6 +1235,9 @@ impl ModeVimPlugin {
             ExCommand::Settings => {
                 ctx.queue_command("settings.open", Vec::new());
             }
+            ExCommand::Commands => {
+                ctx.queue_command("palette.open", Vec::new());
+            }
             ExCommand::Colorscheme(Some(name)) => {
                 ctx.queue_command("colorscheme.set", vec![name.clone()]);
             }
