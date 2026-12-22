@@ -2553,6 +2553,16 @@ fn editor_engine_readonly_blocks_write_with_path_and_saveas_ex_commands() {
 
     engine.set_read_only(true);
 
+    for cmd_name in ["vim.saveas", "saveas"] {
+        assert!(
+            !engine
+                .dispatch_command(cmd_name, &["foo.txt".to_owned()], 40.0)
+                .unwrap(),
+            "{cmd_name} must be blocked in read-only mode"
+        );
+        assert!(engine.drain_system_requests().is_empty());
+    }
+
     for ex_cmd in ["w foo.txt", "wq foo.txt", "saveas foo.txt"] {
         assert!(
             !engine

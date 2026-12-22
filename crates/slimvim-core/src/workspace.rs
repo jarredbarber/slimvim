@@ -381,9 +381,7 @@ impl Workspace {
             .get_mut(&buffer_id)
             .ok_or(CoreError::BufferNotFound(buffer_id))?;
 
-        if let Some(id) = language_id {
-            buf.set_language(SyntaxLanguage::from_id(id))?;
-        }
+        buf.set_language(language_id.and_then(SyntaxLanguage::from_id))?;
         if old_uri != new_uri {
             self.uri_index.remove(&old_uri);
             buf.set_uri(new_uri.clone());

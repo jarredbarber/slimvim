@@ -6396,6 +6396,17 @@ impl Plugin for ModeVimPlugin {
                 };
                 if let Some(buf) = ctx.workspace().buffer(target_buf) {
                     if buf.uri() != uri {
+                        if ctx
+                            .workspace()
+                            .buffer_id_for_uri(uri)
+                            .is_some_and(|existing| existing != target_buf)
+                        {
+                            ctx.set_status_message(Some(format!(
+                                "E139: File is loaded in another buffer: {}",
+                                uri.path()
+                            )));
+                            return;
+                        }
                         let language_id = infer_language_id(uri.path()).map(str::to_owned);
                         ctx.queue_view_action(ViewAction::RenameBufferUri {
                             buffer_id: target_buf,

@@ -5007,6 +5007,7 @@ fn write_path_saveas_reanchors_mem_buffer_and_ex_prefill() {
     assert_eq!(copy_buf.uri(), &copy_uri);
     assert!(!copy_buf.is_dirty());
     assert_eq!(copy_buf.base_revision(), Some(&rev3));
+    assert!(copy_buf.syntax().is_none());
 
     // `:wq out2.txt` on a split `mem://` buffer renames buffer, marks clean, and closes split
     type_str(&mut host, ":new\n", 260);
@@ -5047,4 +5048,12 @@ fn write_path_saveas_reanchors_mem_buffer_and_ex_prefill() {
         .unwrap_or_else(|| panic!("out2_buf missing"));
     assert!(!out2_buf.is_dirty());
     assert_eq!(out2_buf.base_revision(), Some(&rev4));
+
+    // `:saveas` onto an already-open buffer's URI is rejected with E139 before sending WriteCas
+    type_str(&mut host, ":saveas out2.txt\n", 360);
+    assert!(host.drain_system_requests().is_empty());
+    assert!(
+        host.status_message()
+            .is_some_and(|m| m.starts_with("E139: File is loaded in another buffer"))
+    );
 }

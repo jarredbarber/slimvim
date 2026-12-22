@@ -2147,6 +2147,8 @@ impl EditorEngine {
                 | "w"
                 | "vim.write_quit"
                 | "wq"
+                | "vim.saveas"
+                | "saveas"
                 | "vim.undo"
                 | "vim.redo"
                 | "conflict.save"

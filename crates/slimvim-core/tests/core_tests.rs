@@ -1421,4 +1421,14 @@ fn rename_buffer_uri_and_ensure_buffer() {
     let buf = ws.buffer(buf1).unwrap_or_else(|| panic!("buf1 missing"));
     assert_eq!(buf.uri(), &file_uri);
     assert!(buf.syntax().is_some());
+
+    // Renaming foo.rs -> notes.txt (language_id: None) clears the old syntax tree
+    let txt_uri = Uri::parse("file:///tmp/notes.txt").unwrap_or_else(|e| panic!("txt uri: {e}"));
+    ws.rename_buffer_uri(buf1, txt_uri.clone(), None)
+        .unwrap_or_else(|e| panic!("rename to txt: {e}"));
+    assert_eq!(ws.buffer_id_for_uri(&file_uri), None);
+    assert_eq!(ws.buffer_id_for_uri(&txt_uri), Some(buf1));
+    let buf = ws.buffer(buf1).unwrap_or_else(|| panic!("buf1 missing after txt rename"));
+    assert_eq!(buf.uri(), &txt_uri);
+    assert!(buf.syntax().is_none());
 }
