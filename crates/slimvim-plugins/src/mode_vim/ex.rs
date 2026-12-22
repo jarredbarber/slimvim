@@ -442,6 +442,7 @@ pub enum ExCommand {
     FoldClose,
     Explore,
     Settings,
+    Commands,
     Colorscheme(Option<String>),
     ParseError(String),
     Noop,
@@ -710,6 +711,7 @@ impl ExCommand {
             "diffupdate" | "diffu" => Self::DiffUpdate,
             "Ex" | "Explore" => Self::Explore,
             "Settings" => Self::Settings,
+            "Commands" | "commands" | "Palette" | "palette" => Self::Commands,
             "colo" | "colorscheme" => Self::Colorscheme(rest.map(ToOwned::to_owned)),
             _ => Self::Unknown(trimmed.to_owned()),
         }

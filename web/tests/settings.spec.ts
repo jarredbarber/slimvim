@@ -44,6 +44,11 @@ test('Desktop WebGL2 settings panel (<Space>,), live colorscheme/UI/viewport pre
       return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.endsWith('main.rs'));
     });
 
+    await expect(page.locator('#files-btn')).toHaveCount(0);
+    await expect(page.locator('#settings-btn')).toHaveCount(0);
+    await expect(page.locator('#view-toggle-btn')).toHaveCount(0);
+    await expect(page.locator('#save-btn')).toHaveCount(0);
+
     await waitForAnimationFrames(page, 2);
     const initialCornerRgb = await sampleCanvasCornerRgb();
     const initialCellHeight = await page.evaluate(() => window.__slimvim!.cellHeight());
@@ -140,12 +145,12 @@ test('Desktop WebGL2 settings panel (<Space>,), live colorscheme/UI/viewport pre
     expect(savedToml).toContain('soft_wrap = true');
     expect(savedToml).toContain('relativenumber = true');
 
-    // Close overlay via `q`, then verify `#settings-btn` toggles open/close
+    // Close overlay via `q`, then verify `settings.toggle` toggles open/close
     await page.keyboard.press('q');
     await page.waitForFunction(() => window.__slimvim?.activeOverlay() === null);
-    await page.locator('#settings-btn').click();
+    await page.evaluate(() => window.__slimvim!.dispatchCommand('settings.toggle'));
     await page.waitForFunction(() => window.__slimvim?.activeOverlay()?.id === 'settings.overlay');
-    await page.locator('#settings-btn').click();
+    await page.evaluate(() => window.__slimvim!.dispatchCommand('settings.toggle'));
     await page.waitForFunction(() => window.__slimvim?.activeOverlay() === null);
 
     // Clear localStorage to prove persistence comes from `.slimvim.toml` via daemon across reload
@@ -201,7 +206,12 @@ test('DomTouchView settings panel renders touch controls, updates live, and save
       return Boolean(s && s.isReady() && s.isConnected() && s.viewKind() === 'dom-touch');
     });
 
-    await page.locator('#settings-btn').click();
+    await expect(page.locator('#files-btn')).toHaveCount(0);
+    await expect(page.locator('#settings-btn')).toHaveCount(0);
+    await expect(page.locator('#view-toggle-btn')).toHaveCount(0);
+    await expect(page.locator('#save-btn')).toHaveCount(0);
+
+    await page.evaluate(() => window.__slimvim!.dispatchCommand('settings.toggle'));
     const panel = page.locator('.touch-overlay-panel[data-overlay-id="settings.overlay"]');
     await expect(panel).toBeVisible();
 

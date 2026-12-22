@@ -320,29 +320,6 @@
       .ws-status.is-error {
         color: var(--danger);
       }
-      .toolbar-btn,
-      .save-btn,
-      .view-toggle-btn {
-        height: 20px;
-        padding: 0 8px;
-        border-radius: 4px;
-        border: 1px solid var(--border);
-        background: var(--bg);
-        color: var(--text);
-        font-size: 11px;
-        font-weight: 600;
-        cursor: pointer;
-      }
-      .toolbar-btn:hover:not(:disabled),
-      .save-btn:hover:not(:disabled),
-      .view-toggle-btn:hover:not(:disabled) {
-        border-color: var(--accent);
-        color: var(--accent);
-      }
-      .save-btn:disabled {
-        opacity: 0.5;
-        cursor: not-allowed;
-      }
       .canvas-wrap {
         flex: 1 1 auto;
         min-height: 0;
@@ -655,10 +632,6 @@
         </div>
         <div class="toolbar-right">
           <span id="ws-status" class="ws-status">connecting</span>
-          <button id="files-btn" class="toolbar-btn" type="button">Files</button>
-          <button id="settings-btn" class="toolbar-btn" type="button">Settings</button>
-          <button id="view-toggle-btn" class="view-toggle-btn" type="button">Touch</button>
-          <button id="save-btn" class="save-btn" type="button" disabled>Save</button>
         </div>
       </header>
       <div id="readonly-banner" class="banner banner--readonly" role="status" hidden>

@@ -29,6 +29,11 @@ test('Desktop WebGL2 file browser (<Space>e), filter, mouse click/scroll, create
       return Boolean(s && s.isReady() && s.isConnected() && s.activeUri()?.endsWith('/alpha.txt'));
     });
 
+    await expect(page.locator('#files-btn')).toHaveCount(0);
+    await expect(page.locator('#settings-btn')).toHaveCount(0);
+    await expect(page.locator('#view-toggle-btn')).toHaveCount(0);
+    await expect(page.locator('#save-btn')).toHaveCount(0);
+
     // Focus canvas and open file browser via `<Space> e`
     await page.locator('#editor-canvas').click({ position: { x: 20, y: 20 } });
     await page.keyboard.press(' ');
@@ -217,8 +222,13 @@ test('DomTouchView renders touch-friendly floating file browser with filter, bro
       );
     });
 
-    // Open touch file browser via toolbar Files button
-    await page.locator('#files-btn').click();
+    await expect(page.locator('#files-btn')).toHaveCount(0);
+    await expect(page.locator('#settings-btn')).toHaveCount(0);
+    await expect(page.locator('#view-toggle-btn')).toHaveCount(0);
+    await expect(page.locator('#save-btn')).toHaveCount(0);
+
+    // Open touch file browser via `file_browser.toggle`
+    await page.evaluate(() => window.__slimvim!.dispatchCommand('file_browser.toggle'));
     const touchOverlay = page.locator('#lsp-overlay');
     await expect(touchOverlay).toBeVisible();
     await expect(touchOverlay).toHaveClass(/lsp-overlay--touch/);
@@ -248,7 +258,7 @@ test('DomTouchView renders touch-friendly floating file browser with filter, bro
     expect(fs.existsSync(path.join(daemon.workdir, 'mobile.txt'))).toBe(true);
 
     // Reopen, rename `mobile.txt` -> `mobile2.txt` via row Ren button
-    await page.locator('#files-btn').click();
+    await page.evaluate(() => window.__slimvim!.dispatchCommand('file_browser.toggle'));
     await expect(touchOverlay).toBeVisible();
     await touchOverlay.locator('.touch-overlay-item[data-item-label="mobile.txt"] [data-row-action="rename"]').click();
     await touchOverlay.locator('.touch-overlay-input').fill('mobile2.txt');

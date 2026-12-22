@@ -63,6 +63,10 @@ test('mobile coarse-pointer activates DomTouchView, toggles with WebGL2View, app
     const surface = page.locator('.dom-touch-surface');
     await expect(surface).toBeVisible();
     await expect(page.locator('#editor-canvas')).toBeHidden();
+    await expect(page.locator('#files-btn')).toHaveCount(0);
+    await expect(page.locator('#settings-btn')).toHaveCount(0);
+    await expect(page.locator('#view-toggle-btn')).toHaveCount(0);
+    await expect(page.locator('#save-btn')).toHaveCount(0);
 
     // Verify ThemeTokens CSS variables are applied
     const themeVars = await page.evaluate(() => {
@@ -138,13 +142,37 @@ test('mobile coarse-pointer activates DomTouchView, toggles with WebGL2View, app
     });
     expect(activeRowInView).toBe(true);
 
-    // Toggle to WebGL2View and back
-    await page.locator('#view-toggle-btn').click();
+    // Toggle to WebGL2View via Command Palette (`Control+k` -> `view.toggle_touch`) and back
+    await page.keyboard.press('Control+k');
+    const paletteInput = page.locator(
+      '.touch-overlay-panel[data-overlay-id="command_palette.overlay"] .touch-overlay-input',
+    );
+    await expect(paletteInput).toBeVisible();
+    await paletteInput.fill('Toggle Touch');
+    await page.waitForFunction(() => {
+      const ov = window.__slimvim?.activeOverlay();
+      return Boolean(
+        ov && ov.id === 'command_palette.overlay' && ov.items[0]?.id === 'view.toggle_touch',
+      );
+    });
+    await paletteInput.press('Enter');
     await page.waitForFunction(() => window.__slimvim?.viewKind() === 'webgl2');
     await expect(page.locator('#editor-canvas')).toBeVisible();
     await expect(surface).toBeHidden();
 
-    await page.locator('#view-toggle-btn').click();
+    await page.locator('#editor-canvas').focus();
+    await page.keyboard.press('Control+k');
+    await page.waitForFunction(
+      () => window.__slimvim?.activeOverlay()?.id === 'command_palette.overlay',
+    );
+    await page.keyboard.type('Toggle Touch');
+    await page.waitForFunction(() => {
+      const ov = window.__slimvim?.activeOverlay();
+      return Boolean(
+        ov && ov.id === 'command_palette.overlay' && ov.items[0]?.id === 'view.toggle_touch',
+      );
+    });
+    await page.keyboard.press('Enter');
     await page.waitForFunction(() => window.__slimvim?.viewKind() === 'dom-touch');
     await expect(surface).toBeVisible();
 
