@@ -79,6 +79,8 @@ fn validates_versions_themes_and_keymaps() {
     ));
 
     assert_eq!(validate_key_sequence("<C-w> v"), Ok(()));
+    assert_eq!(validate_key_sequence("<leader> f f"), Ok(()));
+    assert_eq!(validate_key_sequence("<LocalLeader> h"), Ok(()));
     assert_eq!(
         validate_key_sequence("   "),
         Err(KeymapError::EmptySequence)

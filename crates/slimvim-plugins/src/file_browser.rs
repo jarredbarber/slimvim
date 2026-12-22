@@ -2,9 +2,9 @@ use crate::context::{OverlayItem, OverlayKind, OverlaySpec, PluginContext, ViewA
 use crate::fuzzy::{FuzzyScratch, PreparedCandidate, PreparedQuery};
 use crate::host::FocusTarget;
 use crate::plugin::{
-    Plugin, PluginDispatch, clamp_index_delta, infer_language_id, normalized_dir_path,
-    parent_dir_uri, parse_dir_uri, relative_path_from_root, resolve_workspace_dir,
-    wrap_index_delta,
+    CommandDescriptor, Plugin, PluginDispatch, clamp_index_delta, infer_language_id,
+    normalized_dir_path, parent_dir_uri, parse_dir_uri, relative_path_from_root,
+    resolve_workspace_dir, wrap_index_delta,
 };
 use slimvim_core::{DeleteDirection, EditIntent, KeyCode, SplitDirection, TextIntent};
 use slimvim_protocol::{FileMetadata, KeymapBinding, RequestId, SystemRequest, SystemResponse, Uri};
@@ -681,10 +681,25 @@ impl Plugin for FileBrowserPlugin {
     fn default_keymaps(&self) -> Vec<KeymapBinding> {
         vec![KeymapBinding {
             mode: "normal".to_owned(),
-            sequence: "<Space> e".to_owned(),
+            sequence: "<leader> e".to_owned(),
             command: "file_browser.open".to_owned(),
             args: Vec::new(),
         }]
+    }
+
+    fn commands(&self) -> Vec<CommandDescriptor> {
+        vec![
+            CommandDescriptor {
+                id: "file_browser.open".to_owned(),
+                title: "Open File Browser".to_owned(),
+                category: "File".to_owned(),
+            },
+            CommandDescriptor {
+                id: "file_browser.toggle".to_owned(),
+                title: "Toggle File Browser".to_owned(),
+                category: "File".to_owned(),
+            },
+        ]
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) {

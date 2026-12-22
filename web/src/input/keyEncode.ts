@@ -125,6 +125,7 @@ export interface KeyboardControllerOptions {
   onKeyChord: (intent: EditIntentKeyChordJson, nowMs: number) => void;
   onTextCommit: (intent: EditIntentTextInsertJson, nowMs: number) => void;
   onSave?: () => void;
+  onCommandPalette?: () => void;
   onCopy?: () => string | null;
   onPasteText?: (text: string, nowMs: number) => void;
 }
@@ -151,6 +152,18 @@ export class KeyboardController {
     if (this.disposed) return;
 
     const lower = ev.key.toLowerCase();
+    if (
+      (ev.ctrlKey || ev.metaKey) &&
+      !ev.altKey &&
+      lower === 'k' &&
+      this.options.onCommandPalette
+    ) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      this.options.onCommandPalette();
+      return;
+    }
+
     if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && lower === 's' && this.options.onSave) {
       ev.preventDefault();
       this.options.onSave();

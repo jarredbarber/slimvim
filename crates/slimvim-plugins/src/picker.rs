@@ -2,7 +2,7 @@ use crate::context::{OverlayItem, OverlayKind, OverlaySpec, PluginContext, ViewA
 use crate::fuzzy::{FuzzyScratch, PreparedCandidate, PreparedQuery};
 use crate::host::FocusTarget;
 use crate::plugin::{
-    Plugin, PluginDispatch, clamp_index_delta, infer_language_id, parse_dir_uri,
+    CommandDescriptor, Plugin, PluginDispatch, clamp_index_delta, infer_language_id, parse_dir_uri,
     relative_path_from_root, resolve_workspace_dir, wrap_index_delta,
 };
 use slimvim_core::{DeleteDirection, EditIntent, KeyCode, TextIntent};
@@ -441,12 +441,52 @@ impl Plugin for PickerPlugin {
     }
 
     fn default_keymaps(&self) -> Vec<KeymapBinding> {
-        vec![KeymapBinding {
-            mode: "normal".to_owned(),
-            sequence: "<C-p>".to_owned(),
-            command: "picker.files".to_owned(),
-            args: Vec::new(),
-        }]
+        vec![
+            KeymapBinding {
+                mode: "normal".to_owned(),
+                sequence: "<C-p>".to_owned(),
+                command: "picker.files".to_owned(),
+                args: Vec::new(),
+            },
+            KeymapBinding {
+                mode: "normal".to_owned(),
+                sequence: "<leader> f f".to_owned(),
+                command: "picker.files".to_owned(),
+                args: Vec::new(),
+            },
+            KeymapBinding {
+                mode: "normal".to_owned(),
+                sequence: "<leader> f g".to_owned(),
+                command: "picker.search".to_owned(),
+                args: Vec::new(),
+            },
+            KeymapBinding {
+                mode: "normal".to_owned(),
+                sequence: "<leader> f b".to_owned(),
+                command: "picker.buffers".to_owned(),
+                args: Vec::new(),
+            },
+        ]
+    }
+
+    fn commands(&self) -> Vec<CommandDescriptor> {
+        vec![
+            CommandDescriptor {
+                id: "picker.files".to_owned(),
+                title: "Find Files".to_owned(),
+                category: "Picker".to_owned(),
+            },
+            CommandDescriptor {
+                id: "picker.search".to_owned(),
+                title: "Live Grep".to_owned(),
+                category: "Picker".to_owned(),
+            },
+            CommandDescriptor {
+                id: "picker.buffers".to_owned(),
+                title: "Switch Buffer".to_owned(),
+                category: "Picker".to_owned(),
+            },
+        ]
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) {
@@ -570,7 +610,7 @@ impl Plugin for PickerPlugin {
                 self.open_with_mode(mode, q, ctx);
                 PluginDispatch::Handled
             }
-            "picker.files" => {
+            "picker.files" | "picker.open_files" => {
                 if let Some(arg) = args.first()
                     && let Some(uri) = parse_dir_uri(arg)
                 {
@@ -579,11 +619,11 @@ impl Plugin for PickerPlugin {
                 self.open_with_mode(PickerMode::Files, None, ctx);
                 PluginDispatch::Handled
             }
-            "picker.buffers" => {
+            "picker.buffers" | "picker.open_buffers" => {
                 self.open_with_mode(PickerMode::Buffers, None, ctx);
                 PluginDispatch::Handled
             }
-            "picker.search" => {
+            "picker.search" | "picker.open_grep" => {
                 let q = args.first().map(String::as_str);
                 self.open_with_mode(PickerMode::Search, q, ctx);
                 PluginDispatch::Handled

@@ -1,6 +1,6 @@
 use crate::context::{PluginContext, ViewAction};
 use crate::mode_vim::ex::resolve_path_to_uri;
-use crate::plugin::{Plugin, PluginDispatch, infer_language_id};
+use crate::plugin::{CommandDescriptor, Plugin, PluginDispatch, infer_language_id};
 use serde::{Deserialize, Serialize};
 use slimvim_core::{BufferId, EditOrigin, SelectionSet, Transaction};
 use slimvim_protocol::{
@@ -776,6 +776,31 @@ impl ConflictPlugin {
 impl Plugin for ConflictPlugin {
     fn id(&self) -> &'static str {
         "conflict"
+    }
+
+    fn commands(&self) -> Vec<CommandDescriptor> {
+        vec![
+            CommandDescriptor {
+                id: "conflict.save".to_owned(),
+                title: "Save Active Buffer (CAS)".to_owned(),
+                category: "File".to_owned(),
+            },
+            CommandDescriptor {
+                id: "conflict.diff".to_owned(),
+                title: "Diff Active Conflict".to_owned(),
+                category: "Conflict".to_owned(),
+            },
+            CommandDescriptor {
+                id: "conflict.keep_local".to_owned(),
+                title: "Keep Local Version".to_owned(),
+                category: "Conflict".to_owned(),
+            },
+            CommandDescriptor {
+                id: "conflict.adopt_remote".to_owned(),
+                title: "Adopt Remote Version".to_owned(),
+                category: "Conflict".to_owned(),
+            },
+        ]
     }
 
     fn handle_command(

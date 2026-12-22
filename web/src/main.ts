@@ -473,13 +473,16 @@ async function bootstrap(): Promise<void> {
     if (timeoutTimerId !== null) {
       window.clearTimeout(timeoutTimerId);
     }
+    const overlayRaw = editor.active_overlay_json();
+    const isWhichKey = overlayRaw ? (JSON.parse(overlayRaw) as OverlaySpecDto).id === 'which_key.overlay' : false;
+    const delayMs = isWhichKey ? 5016 : CHORD_TIMEOUT_MS + 16;
     timeoutTimerId = window.setTimeout(() => {
       timeoutTimerId = null;
       if (editor.tick_timeouts(performance.now())) {
         flushPostDispatch();
         scheduleRender();
       }
-    }, CHORD_TIMEOUT_MS + 16);
+    }, delayMs);
   };
 
   const focusActiveView = (): void => {
@@ -641,6 +644,13 @@ async function bootstrap(): Promise<void> {
     const clipWrite = editor.take_pending_clipboard_write();
     if (clipWrite !== undefined) {
       void navigator.clipboard?.writeText?.(clipWrite).catch(() => {});
+    }
+    const hostCmdsRaw = editor.take_host_commands_json();
+    const hostCmds = JSON.parse(hostCmdsRaw) as Array<[string, string[]]>;
+    for (const [cmdId] of hostCmds) {
+      if (cmdId === 'view.toggle_touch') {
+        setActiveViewKind(activeViewKind === 'dom-touch' ? 'webgl2' : 'dom-touch');
+      }
     }
     if (!editor.is_read_only()) {
       void drainWalOps(false);
@@ -1153,6 +1163,17 @@ async function bootstrap(): Promise<void> {
     updateToolbar();
   });
 
+  const toggleCommandPalette = (): void => {
+    editor.apply_edit_intent(
+      JSON.stringify({ Command: { name: 'palette.toggle', args: [] } }),
+    );
+    flushPostDispatch();
+    scheduleRender();
+    if (activeViewKind === 'webgl2' || !editor.active_overlay_json()) {
+      focusActiveView();
+    }
+  };
+
   const keyboard = new KeyboardController({
     target: canvas,
     onKeyChord: (intent, nowMs) => {
@@ -1177,6 +1198,7 @@ async function bootstrap(): Promise<void> {
     onSave: () => {
       void saveActiveDocument();
     },
+    onCommandPalette: toggleCommandPalette,
     onCopy: () => editor.copy_selection_text() ?? null,
     onPasteText: (text, nowMs) => {
       if (editor.paste_clipboard_text(text, nowMs)) {
@@ -1185,6 +1207,15 @@ async function bootstrap(): Promise<void> {
       }
     },
   });
+
+  const handleGlobalKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.defaultPrevented) return;
+    if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === 'k') {
+      ev.preventDefault();
+      toggleCommandPalette();
+    }
+  };
+  window.addEventListener('keydown', handleGlobalKeyDown);
 
   const mouse = new MouseController({
     canvas,
@@ -1234,6 +1265,7 @@ async function bootstrap(): Promise<void> {
   window.addEventListener('resize', syncLayout);
   window.addEventListener('pagehide', (ev) => {
     if (!ev.persisted) {
+      window.removeEventListener('keydown', handleGlobalKeyDown);
       window.removeEventListener('focus', syncClipboardFromBrowser);
       canvas.removeEventListener('focus', syncClipboardFromBrowser);
       keyboard.dispose();

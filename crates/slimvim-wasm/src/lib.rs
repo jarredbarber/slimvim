@@ -151,6 +151,12 @@ impl SlimVimEditor {
         self.inner.take_pending_clipboard_write()
     }
 
+    pub fn take_host_commands_json(&mut self) -> Result<String, JsValue> {
+        self.inner
+            .take_host_commands_json()
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
     pub fn dispatch_conflict_command(
         &mut self,
         command: &str,

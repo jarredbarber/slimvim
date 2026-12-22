@@ -5,6 +5,7 @@
 
 pub mod baseline;
 pub mod clipboard;
+pub mod command_palette;
 pub mod config;
 pub mod conflict;
 pub mod context;
@@ -22,6 +23,9 @@ pub mod theme;
 
 pub use baseline::BaselineOutcome;
 pub use clipboard::ClipboardPlugin;
+pub use command_palette::{
+    COMMAND_PALETTE_OVERLAY_ID, CommandPalettePlugin, WHICH_KEY_OVERLAY_ID,
+};
 pub use config::{
     ConfigCache, ConfigError, MemoryConfigCache, parse_config_auto, parse_config_json,
     parse_config_or_default, parse_config_toml, serialize_config_toml, validate_config,
@@ -42,7 +46,8 @@ pub use fuzzy::{
 pub use host::{CommittedWalTx, DispatchReport, FocusRouter, FocusTarget, HostBootstrap, HostError};
 pub use keymap::{
     ChordOutcome, KeymapEntry, KeymapError, KeymapResolver, KeymapSource, PendingOperator,
-    PendingOperatorSpec, ResolvedBinding, normalize_key_chord, parse_key_sequence,
+    PendingOperatorSpec, ResolvedBinding, format_key_chord, format_key_sequence,
+    normalize_key_chord, parse_key_sequence, parse_key_sequence_with_leaders,
 };
 pub use lsp_client::{LspClientPlugin, LspFrameError, LspFramer, LspServerConfig, PositionEncoding};
 pub use mode_touch::ModeTouchPlugin;
@@ -52,8 +57,8 @@ pub use mode_vim::{
 };
 pub use picker::{DEFAULT_MAX_SEARCH_RESULTS, PICKER_OVERLAY_ID, PickerMode, PickerPlugin};
 pub use plugin::{
-    DisplayOptions, Plugin, PluginDescriptor, PluginDispatch, PluginState, TimeoutEvent,
-    infer_language_id,
+    CommandDescriptor, DisplayOptions, Plugin, PluginDescriptor, PluginDispatch, PluginState,
+    TimeoutEvent, infer_language_id,
 };
 pub use settings::{SETTINGS_OVERLAY_ID, SettingsPlugin, UiSettings};
 pub use theme::{ResolvedTheme, RgbaColor, ThemeError};

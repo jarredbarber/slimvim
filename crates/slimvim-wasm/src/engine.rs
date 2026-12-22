@@ -10,11 +10,12 @@ use slimvim_core::{
     diff_utf8_strings, line_content_col_utf16_to_utf8_byte, rope_line_content_byte_len,
 };
 use slimvim_plugins::{
-    ClipboardPlugin, CommittedWalTx, ConflictHandle, ConflictPlugin, DispatchReport, ExCommand,
+    COMMAND_PALETTE_OVERLAY_ID, ClipboardPlugin, CommandDescriptor, CommandPalettePlugin,
+    CommittedWalTx, ConflictHandle, ConflictPlugin, DispatchReport, ExCommand,
     FILE_BROWSER_OVERLAY_ID, FileBrowserPlugin, FocusTarget, HostBootstrap, HostError,
     LspClientPlugin, ModeTouchPlugin, ModeVimPlugin, OverlayKind, OverlaySpec, PICKER_OVERLAY_ID,
     PickerPlugin, PluginDispatch, QF_OVERLAY_ID, ResolvedTheme, SETTINGS_OVERLAY_ID,
-    SPELL_OVERLAY_ID, SettingsPlugin, UiSettings,
+    SPELL_OVERLAY_ID, SettingsPlugin, UiSettings, WHICH_KEY_OVERLAY_ID,
 };
 use slimvim_protocol::{
     BaseRevision, ConfigFile, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope,
@@ -154,6 +155,12 @@ impl EditorEngine {
         host.register_plugin(Box::new(ModeVimPlugin::new()), 20)?;
         host.register_plugin(Box::new(ClipboardPlugin::new()), 30)?;
         host.register_plugin(Box::new(SettingsPlugin::new()), 35)?;
+        host.register_plugin(Box::new(CommandPalettePlugin::new()), 40)?;
+        host.register_host_command(CommandDescriptor {
+            id: "view.toggle_touch".to_owned(),
+            title: "Toggle Touch / Desktop View".to_owned(),
+            category: "View".to_owned(),
+        });
         let mut engine = Self {
             host,
             conflict,
@@ -564,6 +571,11 @@ impl EditorEngine {
 
     pub fn take_pending_clipboard_write(&mut self) -> Option<String> {
         self.pending_clipboard_write.take()
+    }
+
+    pub fn take_host_commands_json(&mut self) -> Result<String, EngineError> {
+        let cmds = self.host.take_host_command_outbox();
+        Ok(serde_json::to_string(&cmds)?)
     }
 
     fn drain_host_clipboard_outbox(&mut self) {
@@ -1155,7 +1167,9 @@ impl EditorEngine {
             return false;
         }
         if let Some(overlay) = self.host.active_overlay().cloned() {
-            if overlay.captures_focus && overlay.kind != OverlayKind::CommandLine {
+            if (overlay.captures_focus || overlay.id == WHICH_KEY_OVERLAY_ID)
+                && overlay.kind != OverlayKind::CommandLine
+            {
                 return self.handle_overlay_pointer_down(&overlay, x_px, y_px);
             }
             return false;
@@ -1258,7 +1272,9 @@ impl EditorEngine {
             return false;
         }
         if let Some(overlay) = self.host.active_overlay().cloned() {
-            if overlay.captures_focus && overlay.kind != OverlayKind::CommandLine {
+            if (overlay.captures_focus || overlay.id == WHICH_KEY_OVERLAY_ID)
+                && overlay.kind != OverlayKind::CommandLine
+            {
                 return self.handle_overlay_wheel_scroll(&overlay, delta_rows);
             }
             return false;
@@ -1330,6 +1346,10 @@ impl EditorEngine {
                 Some("picker.close")
             } else if overlay.id == SETTINGS_OVERLAY_ID {
                 Some("settings.close")
+            } else if overlay.id == COMMAND_PALETTE_OVERLAY_ID {
+                Some("palette.close")
+            } else if overlay.id == WHICH_KEY_OVERLAY_ID {
+                Some("which_key.close")
             } else if overlay.id.starts_with("lsp.") || overlay.id.starts_with("lsp_client.") {
                 Some("lsp.dismiss")
             } else {
@@ -1387,6 +1407,14 @@ impl EditorEngine {
             let _ = self.dispatch_command_internal("settings.select_index", &idx_arg, now_ms, false);
             let activate_ms = self.next_clock_ms();
             let _ = self.dispatch_command_internal("settings.activate", &[], activate_ms, false);
+        } else if overlay.id == COMMAND_PALETTE_OVERLAY_ID {
+            let _ = self.dispatch_command_internal("palette.select_index", &idx_arg, now_ms, false);
+            let confirm_ms = self.next_clock_ms();
+            let _ = self.dispatch_command_internal("palette.confirm", &[], confirm_ms, false);
+        } else if overlay.id == WHICH_KEY_OVERLAY_ID {
+            let _ = self.dispatch_command_internal("which_key.select_index", &idx_arg, now_ms, false);
+            let activate_ms = self.next_clock_ms();
+            let _ = self.dispatch_command_internal("which_key.activate", &[], activate_ms, false);
         } else if overlay.id == QF_OVERLAY_ID {
             let _ = self.dispatch_command_internal(
                 "mode_vim.quickfix.select_index",
@@ -1455,6 +1483,16 @@ impl EditorEngine {
         if overlay.id == SETTINGS_OVERLAY_ID {
             return self
                 .dispatch_command_internal("settings.scroll", &delta_arg, now_ms, false)
+                .unwrap_or(false);
+        }
+        if overlay.id == COMMAND_PALETTE_OVERLAY_ID {
+            return self
+                .dispatch_command_internal("palette.scroll", &delta_arg, now_ms, false)
+                .unwrap_or(false);
+        }
+        if overlay.id == WHICH_KEY_OVERLAY_ID {
+            return self
+                .dispatch_command_internal("which_key.scroll", &delta_arg, now_ms, false)
                 .unwrap_or(false);
         }
         if overlay.id == QF_OVERLAY_ID {

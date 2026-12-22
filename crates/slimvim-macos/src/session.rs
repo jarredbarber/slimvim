@@ -7,9 +7,10 @@ use slimvim_core::{
     KeyModifiers, TextIntent, Transaction, ViewId, Workspace,
 };
 use slimvim_plugins::{
-    ClipboardPlugin, FILE_BROWSER_OVERLAY_ID, FileBrowserPlugin, HostBootstrap, HostError,
-    ModeVimPlugin, OverlayKind, PICKER_OVERLAY_ID, PickerPlugin, PluginDispatch, QF_OVERLAY_ID,
-    SETTINGS_OVERLAY_ID, SPELL_OVERLAY_ID, SettingsPlugin, UiSettings,
+    COMMAND_PALETTE_OVERLAY_ID, ClipboardPlugin, CommandPalettePlugin, FILE_BROWSER_OVERLAY_ID,
+    FileBrowserPlugin, HostBootstrap, HostError, ModeVimPlugin, OverlayKind, PICKER_OVERLAY_ID,
+    PickerPlugin, PluginDispatch, QF_OVERLAY_ID, SETTINGS_OVERLAY_ID, SPELL_OVERLAY_ID,
+    SettingsPlugin, UiSettings, WHICH_KEY_OVERLAY_ID,
 };
 use slimvim_protocol::{
     BaseRevision, ConflictInfo, ErrorCode, RequestId, SystemRequest, SystemRequestEnvelope,
@@ -148,6 +149,7 @@ impl EditorSession {
         host.register_plugin(Box::new(file_browser), 0)?;
         host.register_plugin(Box::new(ClipboardPlugin::new()), 0)?;
         host.register_plugin(Box::new(settings), 0)?;
+        host.register_plugin(Box::new(CommandPalettePlugin::new()), 0)?;
 
         let bridge = match (&runtime, &provider) {
             (Some(handle), Some(prov)) => {
@@ -402,7 +404,10 @@ impl EditorSession {
         if self
             .host
             .active_overlay()
-            .is_some_and(|ov| ov.captures_focus && ov.kind != OverlayKind::CommandLine)
+            .is_some_and(|ov| {
+                (ov.captures_focus || ov.id == WHICH_KEY_OVERLAY_ID)
+                    && ov.kind != OverlayKind::CommandLine
+            })
         {
             let _ = self.wheel_scroll(delta_lines, 0);
             return;
@@ -434,7 +439,7 @@ impl EditorSession {
             return Ok(false);
         }
         if let Some(overlay) = self.host.active_overlay().cloned()
-            && overlay.captures_focus
+            && (overlay.captures_focus || overlay.id == WHICH_KEY_OVERLAY_ID)
             && overlay.kind != OverlayKind::CommandLine
         {
             if overlay.items.is_empty() {
@@ -447,6 +452,10 @@ impl EditorSession {
                 self.dispatch_host_command("picker.scroll", &delta_arg, now_ms)?
             } else if overlay.id == SETTINGS_OVERLAY_ID {
                 self.dispatch_host_command("settings.scroll", &delta_arg, now_ms)?
+            } else if overlay.id == COMMAND_PALETTE_OVERLAY_ID {
+                self.dispatch_host_command("palette.scroll", &delta_arg, now_ms)?
+            } else if overlay.id == WHICH_KEY_OVERLAY_ID {
+                self.dispatch_host_command("which_key.scroll", &delta_arg, now_ms)?
             } else if overlay.id == QF_OVERLAY_ID {
                 self.dispatch_host_command("mode_vim.quickfix.scroll", &delta_arg, now_ms)?
             } else if overlay.id == SPELL_OVERLAY_ID {
@@ -506,7 +515,9 @@ impl EditorSession {
         let Some(overlay) = self.host.active_overlay().cloned() else {
             return Ok(false);
         };
-        if !overlay.captures_focus || overlay.kind == OverlayKind::CommandLine {
+        if (!overlay.captures_focus && overlay.id != WHICH_KEY_OVERLAY_ID)
+            || overlay.kind == OverlayKind::CommandLine
+        {
             return Ok(false);
         }
         if !self.frame.layers.iter().any(|l| l.kind == LayerKind::Overlay) {
@@ -535,6 +546,10 @@ impl EditorSession {
                 Some("picker.close")
             } else if overlay.id == SETTINGS_OVERLAY_ID {
                 Some("settings.close")
+            } else if overlay.id == COMMAND_PALETTE_OVERLAY_ID {
+                Some("palette.close")
+            } else if overlay.id == WHICH_KEY_OVERLAY_ID {
+                Some("which_key.close")
             } else if overlay.id.starts_with("lsp.") || overlay.id.starts_with("lsp_client.") {
                 Some("lsp.dismiss")
             } else {
@@ -577,6 +592,12 @@ impl EditorSession {
         } else if overlay.id == SETTINGS_OVERLAY_ID {
             let _ = self.dispatch_host_command("settings.select_index", &idx_arg, now_ms)?;
             let _ = self.dispatch_host_command("settings.activate", &[], now_ms)?;
+        } else if overlay.id == COMMAND_PALETTE_OVERLAY_ID {
+            let _ = self.dispatch_host_command("palette.select_index", &idx_arg, now_ms)?;
+            let _ = self.dispatch_host_command("palette.confirm", &[], now_ms)?;
+        } else if overlay.id == WHICH_KEY_OVERLAY_ID {
+            let _ = self.dispatch_host_command("which_key.select_index", &idx_arg, now_ms)?;
+            let _ = self.dispatch_host_command("which_key.activate", &[], now_ms)?;
         } else if overlay.id == QF_OVERLAY_ID {
             let _ = self.dispatch_host_command("mode_vim.quickfix.select_index", &idx_arg, now_ms)?;
             let _ = self.dispatch_host_command("mode_vim.quickfix.confirm", &[], now_ms)?;

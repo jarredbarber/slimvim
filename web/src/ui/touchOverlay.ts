@@ -76,6 +76,8 @@ export class TouchOverlayController {
 
     const isFileBrowser = spec.id === 'file_browser.overlay';
     const isPicker = spec.id === 'picker.overlay';
+    const isCommandPalette = spec.id === 'command_palette.overlay';
+    const isWhichKey = spec.id === 'which_key.overlay';
     const isSettings = spec.id === 'settings.overlay';
     const isCmdLine = spec.kind === 'command_line';
     const fbSubMode = isFileBrowser ? detectFileBrowserSubMode(spec) : 'browse';
@@ -86,7 +88,16 @@ export class TouchOverlayController {
         : `${spec.id}:${spec.kind}`;
 
     if (modeKey !== this.activeModeKey) {
-      this.rebuildStructure(modeKey, spec, isFileBrowser, isPicker, isSettings, isCmdLine, fbSubMode);
+      this.rebuildStructure(
+        modeKey,
+        spec,
+        isFileBrowser,
+        isPicker,
+        isCommandPalette,
+        isSettings,
+        isCmdLine,
+        fbSubMode,
+      );
     }
 
     if (this.titleEl) {
@@ -114,7 +125,16 @@ export class TouchOverlayController {
     }
 
     if (this.listEl) {
-      this.renderListItems(spec, isFileBrowser, isPicker, isSettings, fbSubMode, isReadOnly);
+      this.renderListItems(
+        spec,
+        isFileBrowser,
+        isPicker,
+        isCommandPalette,
+        isWhichKey,
+        isSettings,
+        fbSubMode,
+        isReadOnly,
+      );
     }
   }
 
@@ -146,6 +166,10 @@ export class TouchOverlayController {
       this.callbacks.onCommand('file_browser.close');
     } else if (this.activeSpec.id === 'picker.overlay') {
       this.callbacks.onCommand('picker.close');
+    } else if (this.activeSpec.id === 'command_palette.overlay') {
+      this.callbacks.onCommand('palette.close');
+    } else if (this.activeSpec.id === 'which_key.overlay') {
+      this.callbacks.onCommand('which_key.close');
     } else if (this.activeSpec.id === 'settings.overlay') {
       this.callbacks.onCommand('settings.close');
     } else {
@@ -159,6 +183,7 @@ export class TouchOverlayController {
     spec: OverlaySpecDto,
     isFileBrowser: boolean,
     isPicker: boolean,
+    isCommandPalette: boolean,
     isSettings: boolean,
     isCmdLine: boolean,
     fbSubMode: FileBrowserSubMode,
@@ -195,8 +220,8 @@ export class TouchOverlayController {
       this.buildFileBrowserControls(panel, fbSubMode);
     } else if (isSettings) {
       this.buildSettingsControls(panel);
-    } else if (isPicker || isCmdLine) {
-      this.buildGenericInputControls(panel, spec, isPicker, isCmdLine);
+    } else if (isPicker || isCommandPalette || isCmdLine) {
+      this.buildGenericInputControls(panel, spec, isPicker, isCommandPalette, isCmdLine);
     }
 
     if (!(isFileBrowser && fbSubMode === 'delete') && spec.kind !== 'popup' && !isCmdLine) {
@@ -377,6 +402,7 @@ export class TouchOverlayController {
     panel: HTMLElement,
     spec: OverlaySpecDto,
     isPicker: boolean,
+    isCommandPalette: boolean,
     isCmdLine: boolean,
   ): void {
     const inputRow = document.createElement('div');
@@ -387,11 +413,17 @@ export class TouchOverlayController {
     const inputEl = document.createElement('input');
     inputEl.type = 'text';
     inputEl.className = 'touch-overlay-input';
-    inputEl.placeholder = isPicker ? 'Filter...' : 'Command...';
+    inputEl.placeholder = isCommandPalette
+      ? 'Filter commands...'
+      : isPicker
+        ? 'Filter...'
+        : 'Command...';
     inputEl.value = spec.input;
     inputEl.addEventListener('input', () => {
       if (isPicker) {
         this.callbacks.onCommand('picker.set_query', [inputEl.value]);
+      } else if (isCommandPalette) {
+        this.callbacks.onCommand('palette.set_query', [inputEl.value]);
       }
     });
     inputEl.addEventListener('keydown', (ev) => {
@@ -399,6 +431,8 @@ export class TouchOverlayController {
         ev.preventDefault();
         if (isPicker) {
           this.callbacks.onCommand('picker.confirm');
+        } else if (isCommandPalette) {
+          this.callbacks.onCommand('palette.confirm');
         } else {
           this.callbacks.onKeyChord('Enter');
         }
@@ -471,6 +505,8 @@ export class TouchOverlayController {
     spec: OverlaySpecDto,
     isFileBrowser: boolean,
     isPicker: boolean,
+    isCommandPalette: boolean,
+    isWhichKey: boolean,
     isSettings: boolean,
     fbSubMode: FileBrowserSubMode,
     isReadOnly: boolean,
@@ -522,6 +558,16 @@ export class TouchOverlayController {
           this.dispatchCommands([
             ['picker.select_index', [String(idx)]],
             ['picker.confirm'],
+          ]);
+        } else if (isCommandPalette) {
+          this.dispatchCommands([
+            ['palette.select_index', [String(idx)]],
+            ['palette.confirm'],
+          ]);
+        } else if (isWhichKey) {
+          this.dispatchCommands([
+            ['which_key.select_index', [String(idx)]],
+            ['which_key.activate'],
           ]);
         } else if (isSettings) {
           if (item.id === 'save') {
