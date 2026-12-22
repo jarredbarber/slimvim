@@ -23,39 +23,181 @@ pub fn normalize_key_chord(mut chord: KeyChord) -> KeyChord {
     chord
 }
 
-/// Parse a declarative key sequence (e.g., `"g g"`, `"jk"`, `"<Space> f f"`, `"<C-w> v"`, `"<Esc>"`).
+/// Parse a declarative key sequence (e.g., `"g g"`, `"jk"`, `"<Space> f f"`, `"<C-w> v"`, `"<Esc>"`),
+/// expanding `<leader>` to `<Space>` and `<localleader>` to `\`.
 pub fn parse_key_sequence(sequence: &str) -> Result<Vec<KeyChord>, KeymapError> {
+    let default_leader = [KeyChord {
+        key: KeyCode::Char(' '),
+        modifiers: KeyModifiers::default(),
+    }];
+    let default_local = [KeyChord {
+        key: KeyCode::Char('\\'),
+        modifiers: KeyModifiers::default(),
+    }];
+    parse_key_sequence_with_leaders(sequence, &default_leader, &default_local)
+}
+
+/// Parse a declarative key sequence, expanding `<leader>` and `<localleader>` to the
+/// provided chord sequences.
+pub fn parse_key_sequence_with_leaders(
+    sequence: &str,
+    leader: &[KeyChord],
+    localleader: &[KeyChord],
+) -> Result<Vec<KeyChord>, KeymapError> {
+    let default_leader = [KeyChord {
+        key: KeyCode::Char(' '),
+        modifiers: KeyModifiers::default(),
+    }];
+    let default_local = [KeyChord {
+        key: KeyCode::Char('\\'),
+        modifiers: KeyModifiers::default(),
+    }];
+    let eff_leader = if leader.is_empty() {
+        &default_leader[..]
+    } else {
+        leader
+    };
+    let eff_local = if localleader.is_empty() {
+        &default_local[..]
+    } else {
+        localleader
+    };
+
     let mut chords = Vec::new();
-    parse_key_sequence_tokens(sequence, |key, mods| {
-        let key_code = match key {
-            ParsedKey::Char(ch) => KeyCode::Char(ch),
-            ParsedKey::Enter => KeyCode::Enter,
-            ParsedKey::Tab => KeyCode::Tab,
-            ParsedKey::Backspace => KeyCode::Backspace,
-            ParsedKey::Delete => KeyCode::Delete,
-            ParsedKey::Escape => KeyCode::Escape,
-            ParsedKey::Up => KeyCode::Up,
-            ParsedKey::Down => KeyCode::Down,
-            ParsedKey::Left => KeyCode::Left,
-            ParsedKey::Right => KeyCode::Right,
-            ParsedKey::Home => KeyCode::Home,
-            ParsedKey::End => KeyCode::End,
-            ParsedKey::PageUp => KeyCode::PageUp,
-            ParsedKey::PageDown => KeyCode::PageDown,
-            ParsedKey::F(n) => KeyCode::F(n),
-        };
-        let modifiers = KeyModifiers {
-            ctrl: mods.ctrl,
-            alt: mods.alt,
-            shift: mods.shift,
-            meta: mods.meta,
-        };
-        chords.push(normalize_key_chord(KeyChord {
-            key: key_code,
-            modifiers,
-        }));
+    parse_key_sequence_tokens(sequence, |key, mods| match key {
+        ParsedKey::Leader => {
+            for c in eff_leader {
+                chords.push(normalize_key_chord(combine_chord_modifiers(c, mods)));
+            }
+        }
+        ParsedKey::LocalLeader => {
+            for c in eff_local {
+                chords.push(normalize_key_chord(combine_chord_modifiers(c, mods)));
+            }
+        }
+        other => {
+            let key_code = match other {
+                ParsedKey::Char(ch) => KeyCode::Char(ch),
+                ParsedKey::Enter => KeyCode::Enter,
+                ParsedKey::Tab => KeyCode::Tab,
+                ParsedKey::Backspace => KeyCode::Backspace,
+                ParsedKey::Delete => KeyCode::Delete,
+                ParsedKey::Escape => KeyCode::Escape,
+                ParsedKey::Up => KeyCode::Up,
+                ParsedKey::Down => KeyCode::Down,
+                ParsedKey::Left => KeyCode::Left,
+                ParsedKey::Right => KeyCode::Right,
+                ParsedKey::Home => KeyCode::Home,
+                ParsedKey::End => KeyCode::End,
+                ParsedKey::PageUp => KeyCode::PageUp,
+                ParsedKey::PageDown => KeyCode::PageDown,
+                ParsedKey::F(n) => KeyCode::F(n),
+                ParsedKey::Leader | ParsedKey::LocalLeader => return,
+            };
+            let modifiers = KeyModifiers {
+                ctrl: mods.ctrl,
+                alt: mods.alt,
+                shift: mods.shift,
+                meta: mods.meta,
+            };
+            chords.push(normalize_key_chord(KeyChord {
+                key: key_code,
+                modifiers,
+            }));
+        }
     })?;
     Ok(chords)
+}
+
+/// Parse a literal key sequence (rejecting `<leader>` / `<localleader>` tokens to prevent recursion).
+pub(crate) fn parse_literal_key_sequence(sequence: &str) -> Result<Vec<KeyChord>, KeymapError> {
+    let mut has_leader_token = false;
+    parse_key_sequence_tokens(sequence, |key, _| {
+        if matches!(key, ParsedKey::Leader | ParsedKey::LocalLeader) {
+            has_leader_token = true;
+        }
+    })?;
+    if has_leader_token {
+        return Err(KeymapError::UnknownKey("leader".to_owned()));
+    }
+    parse_key_sequence(sequence)
+}
+
+fn combine_chord_modifiers(
+    base: &KeyChord,
+    extra: slimvim_config::ParsedModifiers,
+) -> KeyChord {
+    KeyChord {
+        key: base.key.clone(),
+        modifiers: KeyModifiers {
+            ctrl: base.modifiers.ctrl || extra.ctrl,
+            alt: base.modifiers.alt || extra.alt,
+            shift: base.modifiers.shift || extra.shift,
+            meta: base.modifiers.meta || extra.meta,
+        },
+    }
+}
+
+/// Format a `KeyChord` into a human-readable key token (e.g., `<Space>`, `<C-k>`, `<M-k>`, `\`, `f`).
+#[must_use]
+pub fn format_key_chord(chord: &KeyChord) -> String {
+    let chord = normalize_key_chord(chord.clone());
+    let has_non_shift_mod = chord.modifiers.ctrl || chord.modifiers.alt || chord.modifiers.meta;
+    let printable_non_space = matches!(chord.key, KeyCode::Char(c) if c != ' ' && c != '<' && !c.is_control());
+
+    if !has_non_shift_mod
+        && !chord.modifiers.shift
+        && printable_non_space
+        && let KeyCode::Char(c) = chord.key
+    {
+        return c.to_string();
+    }
+
+    let key_name = match chord.key {
+        KeyCode::Char(' ') => "Space".to_owned(),
+        KeyCode::Char('<') => "lt".to_owned(),
+        KeyCode::Char(c) => c.to_string(),
+        KeyCode::Enter => "CR".to_owned(),
+        KeyCode::Tab => "Tab".to_owned(),
+        KeyCode::Backspace => "BS".to_owned(),
+        KeyCode::Delete => "Del".to_owned(),
+        KeyCode::Escape => "Esc".to_owned(),
+        KeyCode::Up => "Up".to_owned(),
+        KeyCode::Down => "Down".to_owned(),
+        KeyCode::Left => "Left".to_owned(),
+        KeyCode::Right => "Right".to_owned(),
+        KeyCode::Home => "Home".to_owned(),
+        KeyCode::End => "End".to_owned(),
+        KeyCode::PageUp => "PageUp".to_owned(),
+        KeyCode::PageDown => "PageDown".to_owned(),
+        KeyCode::F(n) => format!("F{n}"),
+    };
+
+    let mut prefix = String::new();
+    if chord.modifiers.ctrl {
+        prefix.push_str("C-");
+    }
+    if chord.modifiers.alt {
+        prefix.push_str("A-");
+    }
+    if chord.modifiers.shift && (has_non_shift_mod || !printable_non_space) {
+        prefix.push_str("S-");
+    }
+    if chord.modifiers.meta {
+        prefix.push_str("M-");
+    }
+
+    format!("<{prefix}{key_name}>")
+}
+
+/// Format a slice of `KeyChord`s into a space-separated readable sequence.
+#[must_use]
+pub fn format_key_sequence(sequence: &[KeyChord]) -> String {
+    sequence
+        .iter()
+        .map(format_key_chord)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Precedence tier for a keymap binding.
@@ -123,6 +265,8 @@ pub enum ChordOutcome {
 #[derive(Debug, Clone)]
 pub struct KeymapResolver {
     timeout_ms: u64,
+    leader_timeout_ms: u64,
+    leader_prefixes: Vec<Vec<KeyChord>>,
     entries: Vec<KeymapEntry>,
     active_overlay_id: Option<String>,
     pending_sequence: Vec<KeyChord>,
@@ -139,11 +283,14 @@ impl Default for KeymapResolver {
 
 impl KeymapResolver {
     pub const DEFAULT_TIMEOUT_MS: u64 = 500;
+    pub const DEFAULT_LEADER_TIMEOUT_MS: u64 = 5000;
 
     #[must_use]
     pub const fn new(timeout_ms: u64) -> Self {
         Self {
             timeout_ms,
+            leader_timeout_ms: Self::DEFAULT_LEADER_TIMEOUT_MS,
+            leader_prefixes: Vec::new(),
             entries: Vec::new(),
             active_overlay_id: None,
             pending_sequence: Vec::new(),
@@ -164,6 +311,28 @@ impl KeymapResolver {
 
     pub const fn set_timeout_ms(&mut self, timeout_ms: u64) {
         self.timeout_ms = timeout_ms;
+    }
+
+    #[must_use]
+    pub const fn leader_timeout_ms(&self) -> u64 {
+        self.leader_timeout_ms
+    }
+
+    pub const fn set_leader_timeout_ms(&mut self, leader_timeout_ms: u64) {
+        self.leader_timeout_ms = leader_timeout_ms;
+    }
+
+    pub fn set_leader_prefixes(&mut self, prefixes: Vec<Vec<KeyChord>>) {
+        self.leader_prefixes = prefixes
+            .into_iter()
+            .map(|seq| seq.into_iter().map(normalize_key_chord).collect::<Vec<_>>())
+            .filter(|seq| !seq.is_empty())
+            .collect();
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[KeymapEntry] {
+        &self.entries
     }
 
     pub fn set_entries(&mut self, entries: Vec<KeymapEntry>) {
@@ -190,6 +359,11 @@ impl KeymapResolver {
         self.pending_operator = op;
     }
 
+    pub fn clear_pending_sequence(&mut self) {
+        self.pending_sequence.clear();
+        self.pending_started_ms = None;
+    }
+
     pub fn clear_pending(&mut self) {
         self.pending_sequence.clear();
         self.pending_started_ms = None;
@@ -213,6 +387,21 @@ impl KeymapResolver {
         if let Some(timeout_outcome) = self.tick(mode, focus, now_ms) {
             self.pending_replay.push_back(chord);
             return timeout_outcome;
+        }
+
+        if !self.pending_sequence.is_empty()
+            && chord.key == KeyCode::Escape
+            && chord.modifiers == KeyModifiers::default()
+        {
+            let mut with_esc = self.pending_sequence.clone();
+            with_esc.push(chord.clone());
+            if !self.has_longer_prefix(mode, focus, &with_esc)
+                && self.best_exact_match(mode, focus, &with_esc).is_none()
+            {
+                self.pending_sequence.clear();
+                self.pending_started_ms = None;
+                return ChordOutcome::Pass { chords: Vec::new() };
+            }
         }
 
         self.pending_sequence.push(chord.clone());
@@ -250,9 +439,23 @@ impl KeymapResolver {
         ChordOutcome::Pass { chords }
     }
 
+    fn is_leader_pending(&self) -> bool {
+        !self.pending_sequence.is_empty()
+            && self
+                .leader_prefixes
+                .iter()
+                .any(|prefix| !prefix.is_empty() && self.pending_sequence.starts_with(prefix))
+    }
+
     pub fn tick(&mut self, mode: &str, focus: &FocusTarget, now_ms: u64) -> Option<ChordOutcome> {
+        let effective_timeout_ms = if self.is_leader_pending() {
+            self.leader_timeout_ms
+        } else {
+            self.timeout_ms
+        };
         let chord_expired = self.pending_started_ms.is_some_and(|started| {
-            !self.pending_sequence.is_empty() && now_ms.saturating_sub(started) >= self.timeout_ms
+            !self.pending_sequence.is_empty()
+                && now_ms.saturating_sub(started) >= effective_timeout_ms
         });
         let op_expired = self
             .pending_operator

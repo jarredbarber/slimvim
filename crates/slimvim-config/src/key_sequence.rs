@@ -33,6 +33,8 @@ pub enum ParsedKey {
     PageUp,
     PageDown,
     F(u8),
+    Leader,
+    LocalLeader,
 }
 
 /// Modifier flags parsed from a declarative `<...>` key token.
@@ -149,6 +151,8 @@ fn parse_key_name(token: &str) -> Result<ParsedKey, KeymapError> {
         "pageup" | "pgup" => Ok(ParsedKey::PageUp),
         "pagedown" | "pgdn" => Ok(ParsedKey::PageDown),
         "lt" => Ok(ParsedKey::Char('<')),
+        "leader" => Ok(ParsedKey::Leader),
+        "localleader" => Ok(ParsedKey::LocalLeader),
         _ => {
             if let Some(num_str) = lower.strip_prefix('f')
                 && let Ok(n) = num_str.parse::<u8>()

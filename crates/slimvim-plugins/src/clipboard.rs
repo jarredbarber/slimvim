@@ -1,5 +1,5 @@
 use crate::context::{PluginContext, ViewAction};
-use crate::plugin::{Plugin, PluginDispatch, build_selection_replacement_tx};
+use crate::plugin::{CommandDescriptor, Plugin, PluginDispatch, build_selection_replacement_tx};
 use slimvim_core::EditOrigin;
 use slimvim_protocol::KeymapBinding;
 
@@ -136,6 +136,26 @@ impl Plugin for ClipboardPlugin {
                 sequence: "<C-v>".to_owned(),
                 command: "clipboard.paste".to_owned(),
                 args: Vec::new(),
+            },
+        ]
+    }
+
+    fn commands(&self) -> Vec<CommandDescriptor> {
+        vec![
+            CommandDescriptor {
+                id: "clipboard.copy".to_owned(),
+                title: "Copy Selection".to_owned(),
+                category: "Edit".to_owned(),
+            },
+            CommandDescriptor {
+                id: "clipboard.cut".to_owned(),
+                title: "Cut Selection".to_owned(),
+                category: "Edit".to_owned(),
+            },
+            CommandDescriptor {
+                id: "clipboard.paste".to_owned(),
+                title: "Paste Clipboard".to_owned(),
+                category: "Edit".to_owned(),
             },
         ]
     }

@@ -1,6 +1,6 @@
 use crate::context::{OverlayItem, OverlayKind, OverlaySpec, PluginContext, ViewAction};
 use crate::host::FocusTarget;
-use crate::plugin::{Plugin, PluginDispatch, parent_dir_uri};
+use crate::plugin::{CommandDescriptor, Plugin, PluginDispatch, parent_dir_uri};
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
 use slimvim_core::{
@@ -1269,6 +1269,26 @@ impl Plugin for LspClientPlugin {
         ]
     }
 
+    fn commands(&self) -> Vec<CommandDescriptor> {
+        vec![
+            CommandDescriptor {
+                id: "lsp.hover".to_owned(),
+                title: "Hover Symbol".to_owned(),
+                category: "LSP".to_owned(),
+            },
+            CommandDescriptor {
+                id: "lsp.goto_definition".to_owned(),
+                title: "Go to Definition".to_owned(),
+                category: "LSP".to_owned(),
+            },
+            CommandDescriptor {
+                id: "lsp.completion".to_owned(),
+                title: "Trigger Completion".to_owned(),
+                category: "LSP".to_owned(),
+            },
+        ]
+    }
+
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) {
         self.configs = parse_lsp_configs(ctx.settings());
         self.sync_existing_workspace_buffers(ctx);
@@ -1513,10 +1533,10 @@ impl Plugin for LspClientPlugin {
     ) -> PluginDispatch {
         match name {
             "lsp.hover" | "hover" => self.trigger_buffer_request(LspRequestKind::Hover, ctx),
-            "lsp.completion" | "completion" => {
+            "lsp.completion" | "lsp.complete" | "completion" => {
                 self.trigger_buffer_request(LspRequestKind::Completion, ctx)
             }
-            "lsp.definition" | "definition" => {
+            "lsp.definition" | "lsp.goto_definition" | "definition" => {
                 self.trigger_buffer_request(LspRequestKind::Definition, ctx)
             }
             "lsp.completion_select" => {
@@ -1813,6 +1833,8 @@ mod tests {
                 &theme,
                 &config_file,
                 &[],
+                &[],
+                &[],
                 &focus,
                 None,
                 None,
@@ -1837,6 +1859,8 @@ mod tests {
                 "",
                 &theme,
                 &config_file,
+                &[],
+                &[],
                 &[],
                 &focus,
                 None,

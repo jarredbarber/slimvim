@@ -1,8 +1,8 @@
 use crate::context::{OverlayItem, OverlayKind, OverlaySpec, PluginContext, ViewAction};
 use crate::host::FocusTarget;
 use crate::plugin::{
-    Plugin, PluginDispatch, clamp_index_delta, parse_dir_uri, resolve_workspace_dir,
-    wrap_index_delta,
+    CommandDescriptor, Plugin, PluginDispatch, clamp_index_delta, parse_dir_uri,
+    resolve_workspace_dir, wrap_index_delta,
 };
 use serde::{Deserialize, Serialize};
 use slimvim_config::serialize_config_toml;
@@ -238,6 +238,7 @@ const SETTINGS_ROWS: &[SettingRow] = &[
     SettingRow::PluginToggle("clipboard"),
     SettingRow::PluginToggle("conflict"),
     SettingRow::PluginToggle("file_browser"),
+    SettingRow::PluginToggle("command_palette"),
     SettingRow::Save,
 ];
 
@@ -366,7 +367,6 @@ impl SettingsPlugin {
                 {
                     cfg.theme = tokens.clone();
                     ctx.set_theme(tokens);
-                    ctx.set_status_message(Some(format!("Colorscheme: {next_name}")));
                     ctx.set_config(cfg.clone());
                 }
             }
@@ -382,7 +382,6 @@ impl SettingsPlugin {
                 ui.font_size = next as f32;
                 ui.apply_to_config(&mut cfg);
                 ctx.set_config(cfg.clone());
-                ctx.set_status_message(Some(format!("Font size: {next} px")));
             }
             SettingRow::LineHeight => {
                 let cur = ui.line_height_hundredths();
@@ -402,7 +401,6 @@ impl SettingsPlugin {
                 ui.line_height = (next as f32) / 100.0;
                 ui.apply_to_config(&mut cfg);
                 ctx.set_config(cfg.clone());
-                ctx.set_status_message(Some(format!("Line height: {:.2}", (next as f64) / 100.0)));
             }
             SettingRow::FloatingOpacity => {
                 let cur = ui.floating_opacity_hundredths();
@@ -422,19 +420,11 @@ impl SettingsPlugin {
                 ui.floating_opacity = (next as f32) / 100.0;
                 ui.apply_to_config(&mut cfg);
                 ctx.set_config(cfg.clone());
-                ctx.set_status_message(Some(format!(
-                    "Floating opacity: {:.2}",
-                    (next as f64) / 100.0
-                )));
             }
             SettingRow::BackdropBlur => {
                 ui.backdrop_blur = !ui.backdrop_blur;
                 ui.apply_to_config(&mut cfg);
                 ctx.set_config(cfg.clone());
-                ctx.set_status_message(Some(format!(
-                    "Backdrop blur: {}",
-                    if ui.backdrop_blur { "on" } else { "off" }
-                )));
             }
             SettingRow::SoftWrap => {
                 ui.soft_wrap = !ui.soft_wrap;
@@ -446,10 +436,6 @@ impl SettingsPlugin {
                     relativenumber: None,
                 });
                 ctx.set_config(cfg.clone());
-                ctx.set_status_message(Some(format!(
-                    "Soft wrap: {}",
-                    if ui.soft_wrap { "on" } else { "off" }
-                )));
             }
             SettingRow::Scrolloff => {
                 let cur = ui.scrolloff;
@@ -467,7 +453,6 @@ impl SettingsPlugin {
                     relativenumber: None,
                 });
                 ctx.set_config(cfg.clone());
-                ctx.set_status_message(Some(format!("Scrolloff: {next}")));
             }
             SettingRow::Relativenumber => {
                 ui.relativenumber = !ui.relativenumber;
@@ -479,10 +464,6 @@ impl SettingsPlugin {
                     relativenumber: Some(ui.relativenumber),
                 });
                 ctx.set_config(cfg.clone());
-                ctx.set_status_message(Some(format!(
-                    "Relative number: {}",
-                    if ui.relativenumber { "on" } else { "off" }
-                )));
             }
             SettingRow::PluginToggle(plugin_id) => {
                 let cur = ctx.is_plugin_enabled(plugin_id).unwrap_or(false);
@@ -496,10 +477,6 @@ impl SettingsPlugin {
                 }
                 plugin_override = Some((plugin_id, next));
                 ctx.set_config(cfg.clone());
-                ctx.set_status_message(Some(format!(
-                    "Plugin {plugin_id}: {}",
-                    if next { "enabled" } else { "disabled" }
-                )));
             }
             SettingRow::Save => {}
         }
@@ -692,10 +669,25 @@ impl Plugin for SettingsPlugin {
     fn default_keymaps(&self) -> Vec<KeymapBinding> {
         vec![KeymapBinding {
             mode: "normal".to_owned(),
-            sequence: "<Space> ,".to_owned(),
+            sequence: "<leader> ,".to_owned(),
             command: "settings.open".to_owned(),
             args: Vec::new(),
         }]
+    }
+
+    fn commands(&self) -> Vec<CommandDescriptor> {
+        vec![
+            CommandDescriptor {
+                id: "settings.open".to_owned(),
+                title: "Open Settings".to_owned(),
+                category: "Settings".to_owned(),
+            },
+            CommandDescriptor {
+                id: "settings.save".to_owned(),
+                title: "Save Settings to .slimvim.toml".to_owned(),
+                category: "Settings".to_owned(),
+            },
+        ]
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) {

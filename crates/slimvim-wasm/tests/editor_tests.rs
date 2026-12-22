@@ -2650,3 +2650,77 @@ fn editor_engine_saving_dirty_mem_buffer_clears_old_wal_uri() {
     );
     assert!(engine.drain_system_requests().is_empty());
 }
+
+#[test]
+fn editor_engine_command_palette_which_key_pointer_wheel_and_host_commands() {
+    let primary = load_primary_font();
+    let mut engine = EditorEngine::new(&primary, None, 14.0, 1.25, 1.0).unwrap();
+    engine.resize(900, 600);
+    engine
+        .open_document("file:///workspace/main.rs", "alpha\nbeta\n", None, None)
+        .unwrap();
+
+    // 1. `<Space>` opens Which-Key popup, wheel scroll moves selection, clicking row drills/activates, outside click closes
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Char(' ')), 10.0)
+            .unwrap()
+    );
+    assert_eq!(
+        engine.active_overlay().map(|o| o.id.as_str()),
+        Some("which_key.overlay")
+    );
+    assert!(engine.wheel_scroll(450.0, 240.0, 1, 0));
+    assert_eq!(
+        engine.active_overlay().map(|o| o.selected_index),
+        Some(1)
+    );
+    assert!(engine.wheel_scroll(450.0, 240.0, -1, 0));
+    assert_eq!(
+        engine.active_overlay().map(|o| o.selected_index),
+        Some(0)
+    );
+
+    // Click outside Which-Key closes it cleanly without moving cursor
+    assert!(engine.pointer_down(2.0, 2.0, 0, false, false, false));
+    assert!(engine.active_overlay().is_none());
+    assert_eq!(engine.cursor_byte(), Some(0));
+
+    // 2. `<M-k>` opens Command Palette, wheel scroll & pointer click work, and `view.toggle_touch` emits host command JSON
+    let cmd_k = serde_json::to_string(&EditIntent::KeyChord(KeyChord {
+        key: KeyCode::Char('k'),
+        modifiers: KeyModifiers {
+            meta: true,
+            ..KeyModifiers::default()
+        },
+    }))
+    .unwrap();
+    assert!(engine.apply_key_chord_json(&cmd_k, 20.0).unwrap());
+    assert_eq!(
+        engine.active_overlay().map(|o| o.id.as_str()),
+        Some("command_palette.overlay")
+    );
+    assert!(engine.wheel_scroll(450.0, 240.0, 1, 0));
+    assert_eq!(
+        engine.active_overlay().map(|o| o.selected_index),
+        Some(1)
+    );
+
+    // Filter to `toggle touch` and confirm via Enter -> `take_host_commands_json` returns `[["view.toggle_touch",[]]]`
+    assert!(
+        engine
+            .apply_text_intent_json(&insert_intent_json("toggle touch"), 30.0)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_key_chord_json(&key_intent_json(KeyCode::Enter), 40.0)
+            .unwrap()
+    );
+    assert!(engine.active_overlay().is_none());
+    assert_eq!(
+        engine.take_host_commands_json().unwrap(),
+        r#"[["view.toggle_touch",[]]]"#
+    );
+    assert_eq!(engine.take_host_commands_json().unwrap(), "[]");
+}

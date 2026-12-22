@@ -2,6 +2,7 @@ use crate::context::{PluginContext, ViewAction};
 use crate::host::FocusTarget;
 use crate::keymap::PendingOperator;
 use ropey::Rope;
+use serde::{Deserialize, Serialize};
 use slimvim_core::{
     BufferId, DeleteDirection, EditIntent, EditOrigin, KeyChord, KeyCode, Selection, SelectionSet,
     TextChange, TextIntent, Transaction, TransactionReceipt, ViewId, apply_signed_shift,
@@ -14,6 +15,13 @@ pub enum PluginDispatch {
     Handled,
     Pending,
     Pass,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandDescriptor {
+    pub id: String,
+    pub title: String,
+    pub category: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +80,10 @@ pub trait Plugin {
         Vec::new()
     }
 
+    fn commands(&self) -> Vec<CommandDescriptor> {
+        Vec::new()
+    }
+
     fn on_register(&mut self, _ctx: &mut PluginContext<'_>) {}
     fn on_enable(&mut self, _ctx: &mut PluginContext<'_>) {}
     fn on_disable(&mut self, _ctx: &mut PluginContext<'_>) {}
@@ -111,6 +123,7 @@ pub trait Plugin {
     ) {
     }
     fn on_timeout(&mut self, _event: &TimeoutEvent, _ctx: &mut PluginContext<'_>) {}
+    fn on_pending_keys(&mut self, _prefix: &[KeyChord], _ctx: &mut PluginContext<'_>) {}
 
     fn display_options(&self) -> Option<DisplayOptions> {
         None

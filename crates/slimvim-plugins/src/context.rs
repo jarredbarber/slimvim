@@ -1,5 +1,6 @@
 use crate::host::FocusTarget;
-use crate::keymap::{PendingOperator, PendingOperatorSpec};
+use crate::keymap::{KeymapEntry, PendingOperator, PendingOperatorSpec};
+use crate::plugin::CommandDescriptor;
 use crate::theme::ResolvedTheme;
 use serde::{Deserialize, Serialize};
 use slimvim_core::{
@@ -135,6 +136,7 @@ pub(crate) struct PluginEffects {
     pub system_requests: Vec<SystemRequestEnvelope>,
     pub replay_intents: Vec<EditIntent>,
     pub commands: Vec<(String, Vec<String>)>,
+    pub clear_pending_keys: bool,
 }
 
 pub struct PluginContext<'a> {
@@ -145,6 +147,8 @@ pub struct PluginContext<'a> {
     theme: &'a ResolvedTheme,
     config: &'a ConfigFile,
     plugin_states: &'a [(String, bool)],
+    registered_commands: &'a [CommandDescriptor],
+    active_keymaps: &'a [KeymapEntry],
     focus_target: &'a FocusTarget,
     pending_operator: Option<&'a PendingOperator>,
     active_overlay: Option<&'a OverlaySpec>,
@@ -163,6 +167,8 @@ impl<'a> PluginContext<'a> {
         theme: &'a ResolvedTheme,
         config: &'a ConfigFile,
         plugin_states: &'a [(String, bool)],
+        registered_commands: &'a [CommandDescriptor],
+        active_keymaps: &'a [KeymapEntry],
         focus_target: &'a FocusTarget,
         pending_operator: Option<&'a PendingOperator>,
         active_overlay: Option<&'a OverlaySpec>,
@@ -177,6 +183,8 @@ impl<'a> PluginContext<'a> {
             theme,
             config,
             plugin_states,
+            registered_commands,
+            active_keymaps,
             focus_target,
             pending_operator,
             active_overlay,
@@ -260,6 +268,16 @@ impl<'a> PluginContext<'a> {
         self.plugin_id
     }
 
+    #[must_use]
+    pub const fn registered_commands(&self) -> &[CommandDescriptor] {
+        self.registered_commands
+    }
+
+    #[must_use]
+    pub const fn active_keymaps(&self) -> &[KeymapEntry] {
+        self.active_keymaps
+    }
+
     pub fn queue_transaction(&mut self, tx: Transaction) {
         self.effects.transactions.push(tx);
     }
@@ -315,5 +333,9 @@ impl<'a> PluginContext<'a> {
 
     pub fn queue_command(&mut self, name: impl Into<String>, args: Vec<String>) {
         self.effects.commands.push((name.into(), args));
+    }
+
+    pub fn clear_pending_keys(&mut self) {
+        self.effects.clear_pending_keys = true;
     }
 }

@@ -1,10 +1,13 @@
+use crate::command_palette::{WHICH_KEY_OVERLAY_ID, resolve_leader_chords_from_settings};
 use crate::config::ConfigError;
 use crate::context::{OverlayKind, OverlaySpec, OverlayUpdate, PluginContext, PluginEffects, ViewAction};
 use crate::keymap::{
     ChordOutcome, KeymapEntry, KeymapError, KeymapResolver, KeymapSource, PendingOperator,
-    parse_key_sequence,
+    parse_key_sequence, parse_key_sequence_with_leaders,
 };
-use crate::plugin::{DisplayOptions, Plugin, PluginDispatch, PluginState, TimeoutEvent};
+use crate::plugin::{
+    CommandDescriptor, DisplayOptions, Plugin, PluginDispatch, PluginState, TimeoutEvent,
+};
 use crate::settings::UiSettings;
 use crate::theme::{ResolvedTheme, ThemeError};
 use slimvim_core::wal::WalTxKind;
@@ -186,6 +189,10 @@ struct HostState {
     status_message: Option<String>,
     clipboard_text: String,
     clipboard_outbox: Vec<String>,
+    extra_commands: Vec<CommandDescriptor>,
+    registered_commands_cache: Vec<CommandDescriptor>,
+    active_keymaps_cache: Vec<KeymapEntry>,
+    host_command_outbox: Vec<(String, Vec<String>)>,
     next_request_id: u64,
     outbound_requests: Vec<SystemRequestEnvelope>,
 }
@@ -202,7 +209,7 @@ impl HostBootstrap {
         let mut focus_router = FocusRouter::new();
         focus_router.sync_active_view(workspace.active_view_id());
 
-        Self {
+        let mut host = Self {
             state: HostState {
                 workspace,
                 active_mode: "normal".to_owned(),
@@ -217,11 +224,17 @@ impl HostBootstrap {
                 status_message: None,
                 clipboard_text: String::new(),
                 clipboard_outbox: Vec::new(),
+                extra_commands: Vec::new(),
+                registered_commands_cache: Vec::new(),
+                active_keymaps_cache: Vec::new(),
+                host_command_outbox: Vec::new(),
                 next_request_id: 1,
                 outbound_requests: Vec::new(),
             },
             plugins: Vec::new(),
-        }
+        };
+        host.rebuild_command_catalog();
+        host
     }
 
     #[must_use]
@@ -419,6 +432,29 @@ impl HostBootstrap {
         std::mem::take(&mut self.state.clipboard_outbox)
     }
 
+    pub fn register_host_command(&mut self, desc: CommandDescriptor) {
+        if let Some(existing) = self
+            .state
+            .extra_commands
+            .iter_mut()
+            .find(|c| c.id == desc.id)
+        {
+            *existing = desc;
+        } else {
+            self.state.extra_commands.push(desc);
+        }
+        self.rebuild_command_catalog();
+    }
+
+    pub fn take_host_command_outbox(&mut self) -> Vec<(String, Vec<String>)> {
+        std::mem::take(&mut self.state.host_command_outbox)
+    }
+
+    #[must_use]
+    pub fn registered_commands(&self) -> &[CommandDescriptor] {
+        &self.state.registered_commands_cache
+    }
+
     pub fn set_clipboard_text(&mut self, text: impl Into<String>) {
         let next = text.into();
         self.state.clipboard_text = next.clone();
@@ -446,6 +482,8 @@ impl HostBootstrap {
             &self.state.theme,
             &self.state.config,
             &self.state.plugin_states,
+            &self.state.registered_commands_cache,
+            &self.state.active_keymaps_cache,
             self.state.focus_router.current(),
             self.state.keymap_resolver.pending_operator(),
             self.state.active_overlay.as_ref(),
@@ -700,6 +738,7 @@ impl HostBootstrap {
         now_ms: u64,
         report: &mut DispatchReport,
     ) -> Result<Option<TimeoutEvent>, HostError> {
+        let prev_pending = self.state.keymap_resolver.pending_sequence().to_vec();
         let outcome = self.state.keymap_resolver.tick(
             &self.state.active_mode,
             self.state.focus_router.current(),
@@ -713,6 +752,10 @@ impl HostBootstrap {
         else {
             return Ok(None);
         };
+
+        if self.state.keymap_resolver.pending_sequence() != prev_pending.as_slice() {
+            self.notify_pending_keys(now_ms, report, 0)?;
+        }
 
         let event = TimeoutEvent {
             expired_sequence,
@@ -777,6 +820,21 @@ impl HostBootstrap {
             return Err(HostError::EffectRecursionLimit);
         }
 
+        if depth == 0
+            && match &intent {
+                EditIntent::KeyChord(_) => true,
+                EditIntent::Text(t) => !matches!(t, slimvim_core::TextIntent::SetSelections { .. }),
+                EditIntent::Command { .. } => false,
+            }
+            && self
+                .state
+                .status_message
+                .as_deref()
+                .is_some_and(|msg| !msg.starts_with("recording @"))
+        {
+            self.state.status_message = None;
+        }
+
         match intent {
             EditIntent::Command { name, args } => {
                 report.dispatch =
@@ -790,6 +848,7 @@ impl HostBootstrap {
                     report.timed_out = Some(timeout);
                 }
 
+                let prev_pending = self.state.keymap_resolver.pending_sequence().to_vec();
                 let outcome = self.state.keymap_resolver.resolve_key(
                     &self.state.active_mode,
                     self.state.focus_router.current(),
@@ -797,6 +856,9 @@ impl HostBootstrap {
                     now_ms,
                 );
                 let replay = self.state.keymap_resolver.take_replay();
+                if self.state.keymap_resolver.pending_sequence() != prev_pending.as_slice() {
+                    self.notify_pending_keys(now_ms, report, depth)?;
+                }
 
                 match outcome {
                     ChordOutcome::Matched(binding) => {
@@ -816,14 +878,18 @@ impl HostBootstrap {
                         report.dispatch = PluginDispatch::Pending;
                     }
                     ChordOutcome::Pass { chords } => {
-                        for c in chords {
-                            let d = self.dispatch_intent_to_plugins(
-                                &EditIntent::KeyChord(c),
-                                now_ms,
-                                report,
-                                depth,
-                            )?;
-                            report.dispatch = d;
+                        if chords.is_empty() {
+                            report.dispatch = PluginDispatch::Handled;
+                        } else {
+                            for c in chords {
+                                let d = self.dispatch_intent_to_plugins(
+                                    &EditIntent::KeyChord(c),
+                                    now_ms,
+                                    report,
+                                    depth,
+                                )?;
+                                report.dispatch = d;
+                            }
                         }
                     }
                     ChordOutcome::TimedOut {
@@ -939,6 +1005,12 @@ impl HostBootstrap {
             }
             return Ok(PluginDispatch::Handled);
         }
+        if self.state.extra_commands.iter().any(|cmd| cmd.id == name) {
+            self.state
+                .host_command_outbox
+                .push((name.to_owned(), args.to_vec()));
+            return Ok(PluginDispatch::Handled);
+        }
         Ok(PluginDispatch::Pass)
     }
 
@@ -1007,6 +1079,8 @@ impl HostBootstrap {
                 &self.state.theme,
                 &self.state.config,
                 &self.state.plugin_states,
+                &self.state.registered_commands_cache,
+                &self.state.active_keymaps_cache,
                 self.state.focus_router.current(),
                 self.state.keymap_resolver.pending_operator(),
                 self.state.active_overlay.as_ref(),
@@ -1317,8 +1391,28 @@ impl HostBootstrap {
         if let Some(mode) = effects.mode_update
             && self.state.active_mode != mode
         {
+            let had_pending = !self.state.keymap_resolver.pending_sequence().is_empty();
             self.state.active_mode = mode;
             self.state.keymap_resolver.clear_pending();
+            if had_pending {
+                self.notify_pending_keys(now_ms, report, next_depth)?;
+            }
+        }
+
+        if effects.clear_pending_keys {
+            self.state.keymap_resolver.clear_pending_sequence();
+            if self
+                .state
+                .active_overlay
+                .as_ref()
+                .is_some_and(|o| o.id == WHICH_KEY_OVERLAY_ID)
+                && effects.overlay_update.is_none()
+            {
+                self.state.active_overlay = None;
+                self.state.overlay_owner = None;
+                self.state.focus_router.pop_overlay();
+                self.state.keymap_resolver.set_active_overlay_id(None);
+            }
         }
 
         if let Some(op_update) = effects.pending_operator_update {
@@ -1529,6 +1623,18 @@ impl HostBootstrap {
         self.notify_enabled_plugins(now_ms, report, depth, |p, ctx| p.on_timeout(event, ctx))
     }
 
+    fn notify_pending_keys(
+        &mut self,
+        now_ms: u64,
+        report: &mut DispatchReport,
+        depth: usize,
+    ) -> Result<(), HostError> {
+        let prefix = self.state.keymap_resolver.pending_sequence().to_vec();
+        self.notify_enabled_plugins(now_ms, report, depth, |p, ctx| {
+            p.on_pending_keys(&prefix, ctx);
+        })
+    }
+
     fn sync_plugin_states(&mut self) {
         self.state.plugin_states.clear();
         self.state.plugin_states.extend(
@@ -1580,13 +1686,20 @@ impl HostBootstrap {
     }
 
     fn rebuild_keymaps(&mut self) -> Result<(), HostError> {
+        let (leader_chords, localleader_chords) = resolve_leader_chords_from_settings(
+            self.state.config.plugin_settings.get("command_palette"),
+        );
         let mut entries = Vec::new();
 
         for rec in &self.state.overlay_keymaps {
             entries.push(KeymapEntry {
                 source: KeymapSource::Overlay(rec.overlay_id.clone()),
                 mode: rec.binding.mode.clone(),
-                sequence: parse_key_sequence(&rec.binding.sequence)?,
+                sequence: parse_key_sequence_with_leaders(
+                    &rec.binding.sequence,
+                    &leader_chords,
+                    &localleader_chords,
+                )?,
                 command: rec.binding.command.clone(),
                 args: rec.binding.args.clone(),
             });
@@ -1596,7 +1709,11 @@ impl HostBootstrap {
             entries.push(KeymapEntry {
                 source: KeymapSource::User,
                 mode: kb.mode.clone(),
-                sequence: parse_key_sequence(&kb.sequence)?,
+                sequence: parse_key_sequence_with_leaders(
+                    &kb.sequence,
+                    &leader_chords,
+                    &localleader_chords,
+                )?,
                 command: kb.command.clone(),
                 args: kb.args.clone(),
             });
@@ -1613,15 +1730,52 @@ impl HostBootstrap {
                         plugin_id: plugin_id.clone(),
                     },
                     mode: kb.mode,
-                    sequence: parse_key_sequence(&kb.sequence)?,
+                    sequence: parse_key_sequence_with_leaders(
+                        &kb.sequence,
+                        &leader_chords,
+                        &localleader_chords,
+                    )?,
                     command: kb.command,
                     args: kb.args,
                 });
             }
         }
 
+        self.state
+            .keymap_resolver
+            .set_leader_prefixes(vec![leader_chords, localleader_chords]);
+        self.state.active_keymaps_cache = entries.clone();
         self.state.keymap_resolver.set_entries(entries);
+        self.rebuild_command_catalog();
         Ok(())
+    }
+
+    fn rebuild_command_catalog(&mut self) {
+        let mut catalog: Vec<CommandDescriptor> = Vec::new();
+        for slot in &self.plugins {
+            if !slot.enabled {
+                continue;
+            }
+            for cmd in slot.plugin.commands() {
+                if !catalog.iter().any(|existing| existing.id == cmd.id) {
+                    catalog.push(cmd);
+                }
+            }
+        }
+        let colorscheme_list = CommandDescriptor {
+            id: "colorscheme.list".to_owned(),
+            title: "List Colorschemes".to_owned(),
+            category: "Theme".to_owned(),
+        };
+        if !catalog.iter().any(|c| c.id == colorscheme_list.id) {
+            catalog.push(colorscheme_list);
+        }
+        for cmd in &self.state.extra_commands {
+            if !catalog.iter().any(|c| c.id == cmd.id) {
+                catalog.push(cmd.clone());
+            }
+        }
+        self.state.registered_commands_cache = catalog;
     }
 }
 

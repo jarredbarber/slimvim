@@ -35,8 +35,8 @@ use crate::context::{OverlayKind, OverlaySpec, PluginContext, ViewAction};
 use crate::host::FocusTarget;
 use crate::keymap::PendingOperatorSpec;
 use crate::plugin::{
-    DisplayOptions, Plugin, PluginDispatch, TimeoutEvent, build_text_intent_outcome,
-    infer_language_id, queue_text_intent_outcome, wrap_index_delta,
+    CommandDescriptor, DisplayOptions, Plugin, PluginDispatch, TimeoutEvent,
+    build_text_intent_outcome, infer_language_id, queue_text_intent_outcome, wrap_index_delta,
 };
 use edit::{
     CaseTransform, IndentAction, PlannedEdit, char_range_to_indent_lines,
@@ -5666,7 +5666,7 @@ impl ModeVimPlugin {
                 self.execute_ex_command(&ExCommand::Edit { path: path.clone() }, ctx);
                 PluginDispatch::Handled
             }
-            "vim.split" | "sp" => {
+            "vim.split" | "vim.split_horizontal" | "sp" => {
                 self.execute_ex_command(
                     &ExCommand::Split {
                         direction: SplitDirection::Horizontal,
@@ -5676,7 +5676,7 @@ impl ModeVimPlugin {
                 );
                 PluginDispatch::Handled
             }
-            "vim.vsplit" | "vsp" => {
+            "vim.vsplit" | "vim.split_vertical" | "vsp" => {
                 self.execute_ex_command(
                     &ExCommand::Split {
                         direction: SplitDirection::Vertical,
@@ -5694,7 +5694,7 @@ impl ModeVimPlugin {
                 self.execute_ex_command(&ExCommand::BufferPrev { count: 1 }, ctx);
                 PluginDispatch::Handled
             }
-            "vim.tabnew" | "tabnew" => {
+            "vim.tabnew" | "vim.tab_new" | "tabnew" => {
                 self.execute_ex_command(
                     &ExCommand::TabNew {
                         path: args.first().cloned(),
@@ -5707,11 +5707,11 @@ impl ModeVimPlugin {
                 self.execute_ex_command(&ExCommand::TabClose { force: false }, ctx);
                 PluginDispatch::Handled
             }
-            "vim.tabnext" | "tabnext" | "tabn" => {
+            "vim.tabnext" | "vim.tab_next" | "tabnext" | "tabn" => {
                 self.execute_ex_command(&ExCommand::TabNext { count: 1 }, ctx);
                 PluginDispatch::Handled
             }
-            "vim.tabprev" | "tabprev" | "tabp" => {
+            "vim.tabprev" | "vim.tab_prev" | "tabprev" | "tabp" => {
                 self.execute_ex_command(&ExCommand::TabPrev { count: 1 }, ctx);
                 PluginDispatch::Handled
             }
@@ -6263,6 +6263,91 @@ impl Plugin for ModeVimPlugin {
         ctx: &mut PluginContext<'_>,
     ) -> PluginDispatch {
         self.handle_vim_command(name, args, ctx)
+    }
+
+    fn commands(&self) -> Vec<CommandDescriptor> {
+        vec![
+            CommandDescriptor {
+                id: "vim.enew".to_owned(),
+                title: "New Buffer".to_owned(),
+                category: "File".to_owned(),
+            },
+            CommandDescriptor {
+                id: "vim.write".to_owned(),
+                title: "Save File".to_owned(),
+                category: "File".to_owned(),
+            },
+            CommandDescriptor {
+                id: "vim.quit".to_owned(),
+                title: "Close Window".to_owned(),
+                category: "Window".to_owned(),
+            },
+            CommandDescriptor {
+                id: "vim.write_quit".to_owned(),
+                title: "Save and Close".to_owned(),
+                category: "File".to_owned(),
+            },
+            CommandDescriptor {
+                id: "vim.undo".to_owned(),
+                title: "Undo".to_owned(),
+                category: "Edit".to_owned(),
+            },
+            CommandDescriptor {
+                id: "vim.redo".to_owned(),
+                title: "Redo".to_owned(),
+                category: "Edit".to_owned(),
+            },
+            CommandDescriptor {
+                id: "vim.split".to_owned(),
+                title: "Split Horizontal".to_owned(),
+                category: "Window".to_owned(),
+            },
+            CommandDescriptor {
+                id: "vim.vsplit".to_owned(),
+                title: "Split Vertical".to_owned(),
+                category: "Window".to_owned(),
+            },
+            CommandDescriptor {
+                id: "vim.bnext".to_owned(),
+                title: "Next Buffer".to_owned(),
+                category: "Buffer".to_owned(),
+            },
+            CommandDescriptor {
+                id: "vim.bprev".to_owned(),
+                title: "Previous Buffer".to_owned(),
+                category: "Buffer".to_owned(),
+            },
+            CommandDescriptor {
+                id: "vim.tabnew".to_owned(),
+                title: "New Tab".to_owned(),
+                category: "Tab".to_owned(),
+            },
+            CommandDescriptor {
+                id: "vim.tabclose".to_owned(),
+                title: "Close Tab".to_owned(),
+                category: "Tab".to_owned(),
+            },
+            CommandDescriptor {
+                id: "vim.tabnext".to_owned(),
+                title: "Next Tab".to_owned(),
+                category: "Tab".to_owned(),
+            },
+            CommandDescriptor {
+                id: "vim.tabprev".to_owned(),
+                title: "Previous Tab".to_owned(),
+                category: "Tab".to_owned(),
+            },
+            CommandDescriptor {
+                id: "vim.tabonly".to_owned(),
+                title: "Close Other Tabs".to_owned(),
+                category: "Tab".to_owned(),
+            },
+            CommandDescriptor {
+                id: "vim.toggle_wrap".to_owned(),
+                title: "Toggle Soft Wrap".to_owned(),
+                category: "View".to_owned(),
+            },
+        ]
     }
 
     fn on_transaction(&mut self, receipt: &TransactionReceipt, ctx: &mut PluginContext<'_>) {
